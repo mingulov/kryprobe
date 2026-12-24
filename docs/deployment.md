@@ -116,11 +116,6 @@ pinning demonstrates live kernel attachment.
   Day-to-day `watch`/`report`/`check` run as a normal user.
 - Root runs are supported but unnecessary past install; env-capsule
   hygiene still applies (see below).
-- Token-pin capture is not qualified: upstream Linux's BPF object-pin
-  lookup does not retrieve token FDs. `--token` fails closed, even when
-  file capabilities are available. `token status` and `doctor` report
-  the selected pin candidate for diagnosis, without claiming it works.
-  The user-namespace `selftest token-smoke` is separate from live capture.
 
 ## Deploy / upgrade runbook
 
@@ -280,10 +275,6 @@ via `kryprobe boot units`.
 ## Elevated-mode hygiene
 
 - Never run elevated with a poisoned environment: `KRYPROBE_BPF_DIR`,
-  `KRYPROBE_BPF_OBJ`, `KRYPROBE_FIXTURE`, and `KRYPROBE_TOKEN_WORKER`
-  are dev-only overrides and are ignored when elevated, but prefer a
-  clean env and a neutral CWD for root runs anyway. `KRYPROBE_TOKEN`
-  selects a diagnostic pin candidate; it does not establish a supported
-  token transport.
-- `selftest token-smoke` is a root-only serial lane (no concurrent
-  BPF activity on the host); see `docs/commands.md`.
+  `KRYPROBE_BPF_OBJ` and `KRYPROBE_FIXTURE` are dev-only overrides and are
+  ignored when elevated, but prefer a clean env and a neutral CWD for root
+  runs anyway.

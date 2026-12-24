@@ -9,12 +9,11 @@
 //! the resolved artifact,
 //! attach via a real [`load_kcrypto_configured`] load+attach+RAII drop,
 //! lockdown via a file parse, fips via the `fips_enabled` read,
-//! `token_delegated` via selected-pin diagnostics + CapEff. Lockdown,
+//! `token_delegated` via CapEff. Lockdown,
 //! fips, and `token_delegated` are informational and never block the
 //! verdict.
 
 use crate::cmd_backends::{backend_rows, human_row};
-use crate::token::{DEFAULT_TOKEN_PIN, PinState, probe_selected_pin};
 use kryprobe_privilege::bpfloader::PointStatus;
 use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredPoint, HookCoverage, KCRYPTO_ROUTE_PROGRAMS,
@@ -115,60 +114,15 @@ fn is_privileged(caps: &[String]) -> bool {
     crate::runtime_facts::caps_allow_bpf_bringup(caps)
 }
 
-/// K5 delegation probe over its inputs (pin state + effective caps):
-/// `pass` when a qualified pin or an effective BPF capability is
-/// present; an unverified pin is a semantic failure rather than a
-/// fabricated kernel errno. Never feeds the coverage verdict.
+/// Whether this process has the capabilities that `token mint` gives to the
+/// program file. The name of the row is older than its meaning: up to 0.9 it
+/// also looked for a BPF token. Never feeds the coverage verdict.
 #[must_use]
-pub fn token_delegated_outcome(pin: &PinState, caps: &[String]) -> ProbeOutcome {
-    token_delegated_outcome_at(pin, caps, std::path::Path::new(DEFAULT_TOKEN_PIN))
-}
-
-fn token_delegated_outcome_at(
-    pin: &PinState,
-    caps: &[String],
-    path: &std::path::Path,
-) -> ProbeOutcome {
-    if matches!(pin, PinState::Usable) {
-        return ProbeOutcome::pass(format!(
-            "token pin {} verified; load unproven",
-            path.display()
-        ));
-    }
+pub fn token_delegated_outcome(caps: &[String]) -> ProbeOutcome {
     if crate::runtime_facts::caps_allow_bpf_bringup(caps) {
-        return ProbeOutcome::pass(format!(
-            "effective BPF capability; token candidate {} is not qualified",
-            path.display()
-        ));
-    }
-    match pin {
-        // 1B-M7: the REAL retrieval errno rides the pin state — the
-        // fabricated EIO is gone.
-        PinState::PresentUnusable { reason, errno } => ProbeOutcome::denied(
-            format!("token pin {} unusable: {reason}", path.display()),
-            *errno,
-        ),
-        PinState::PresentUnverified { reason } => {
-            ProbeOutcome::failed(format!("token pin {} unverified: {reason}", path.display()))
-        }
-        PinState::Unknown { reason } => ProbeOutcome::skipped(format!(
-            "cannot see whether a token is pinned at {}: {reason}",
-            path.display()
-        )),
-        PinState::Usable | PinState::Absent => ProbeOutcome::skipped(format!(
-            "no token pin at {}; no effective BPF capability",
-            path.display()
-        )),
-    }
-}
-
-/// `token_delegated` row over one pin path (the hermetic seam: tests
-/// feed fixture paths; production passes the default pin).
-#[cfg(test)]
-fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeRow {
-    ProbeRow {
-        name: "token_delegated",
-        outcome: token_delegated_outcome_at(&crate::token::probe_pin(pin_path), caps, pin_path),
+        ProbeOutcome::pass("effective BPF capability")
+    } else {
+        ProbeOutcome::skipped("no effective BPF capability")
     }
 }
 
@@ -664,7 +618,7 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
         }
     };
     let mut kind = None;
-    let outcome = match load_kcrypto_configured(&bytes, None) {
+    let outcome = match load_kcrypto_configured(&bytes) {
         Ok(sensor) => {
             kind = Some(sensor.loaded.kind);
             // D4.2: pass iff every point attached or was never
@@ -837,10 +791,9 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
     matrix.rows.push(probe_kind_row(attach.kind));
     matrix.rows.push(lockdown);
     matrix.rows.push(fips_row());
-    let (pin_path, pin_state) = probe_selected_pin();
     matrix.rows.push(ProbeRow {
         name: "token_delegated",
-        outcome: token_delegated_outcome_at(&pin_state, &caps, &pin_path),
+        outcome: token_delegated_outcome(&caps),
     });
     let (status, missing) = coverage_verdict(
         symbols_ok,
@@ -1463,46 +1416,12 @@ mod tests {
     }
 
     #[test]
-    fn token_delegated_row_probes_fixture_pin() {
-        // Hermetic over fixture paths (no default-pin touch): a missing
-        // path skips, a regular file denies (never a BPF object — the
-        // kernel refuses retrieval on every host, with or without bpf()).
-        let pin_scratch = kryprobe_testkit::TempDir::named("k5-pin").expect("scratch dir");
-        let dir = pin_scratch.path();
-        let missing = dir.join("absent");
-        let row = token_delegated_row_at(&missing, &[]);
-        assert_eq!(row.name, "token_delegated");
-        assert!(
-            matches!(row.outcome, ProbeOutcome::Skipped { .. }),
-            "absent pin skips: {}",
-            human_outcome(&row.outcome)
-        );
-        let file = dir.join("regular");
-        std::fs::write(&file, b"not a token").expect("write fixture");
-        let row = token_delegated_row_at(&file, &[]);
-        assert!(
-            matches!(row.outcome, ProbeOutcome::Denied { .. }),
-            "regular file denies: {}",
-            human_outcome(&row.outcome)
-        );
-        // The place cannot be looked at, as `/sys/fs/bpf` for an ordinary
-        // user: nothing was tested, so nothing failed.
-        let row = token_delegated_row_at(&file.join("token"), &[]);
-        assert!(
-            matches!(row.outcome, ProbeOutcome::Skipped { .. }),
-            "uninspectable place skips: {}",
-            human_outcome(&row.outcome)
-        );
-        // Caps rescue either shape (the pass arm is pin-independent).
-        let caps = vec!["CAP_BPF".to_owned()];
-        for path in [&missing, &file] {
-            let row = token_delegated_row_at(path, &caps);
-            assert!(
-                matches!(row.outcome, ProbeOutcome::Pass { .. }),
-                "caps pass over {}: {}",
-                path.display(),
-                human_outcome(&row.outcome)
-            );
-        }
+    fn the_capability_row_passes_with_the_capability_only() {
+        let row = |caps: &[&str]| {
+            let caps: Vec<String> = caps.iter().map(|cap| (*cap).to_owned()).collect();
+            token_delegated_outcome(&caps)
+        };
+        assert!(matches!(row(&["CAP_BPF"]), ProbeOutcome::Pass { .. }));
+        assert!(matches!(row(&[]), ProbeOutcome::Skipped { .. }));
     }
 }

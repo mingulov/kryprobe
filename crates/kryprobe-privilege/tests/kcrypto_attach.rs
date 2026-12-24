@@ -631,7 +631,7 @@ fn attach_all_points() {
         println!("SKIP: attach matrix needs ≥1 validated hook (none on this kernel)");
         return;
     }
-    let (loaded, statuses) = match load_kcrypto(&bytes, &entries, None) {
+    let (loaded, statuses) = match load_kcrypto(&bytes, &entries) {
         Ok(pair) => pair,
         // Tier-1 round-13 S-MAJOR-2: a total staged refusal (the
         // loader preserves the first per-point `LoadFailed` when
@@ -823,7 +823,7 @@ fn pin_roundtrip_proves_r2_and_cleanup() {
         println!("SKIP: pin roundtrip needs ≥1 validated hook (none on this kernel)");
         return;
     }
-    let (loaded, _) = match load_kcrypto(&bytes, &entries, None) {
+    let (loaded, _) = match load_kcrypto(&bytes, &entries) {
         Ok(pair) => pair,
         // Total staged refusal: production refuses with
         // `NoPointAttached`, so the roundtrip skips (tier-1

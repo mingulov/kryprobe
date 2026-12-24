@@ -1595,14 +1595,13 @@ fn print_env_gate_skip(test: &str, prereq: &str) {
 
 /// Spawn `args` on `binary` as `nobody` (root-only path): options
 /// first, then the program — `setpriv` passes our explicit env through
-/// (the dir-or-file `bpf_dir` tier + no token, hermetic either way).
+/// (the dir-or-file `bpf_dir` tier, hermetic either way).
 fn spawn_as_nobody(binary: &std::path::Path, args: &[&str], bpf_dir: &std::path::Path) -> Child {
     let mut cmd = Command::new("setpriv");
     cmd.args(["--reuid", "nobody", "--regid", "nogroup", "--clear-groups"]);
     cmd.arg(binary);
     cmd.args(args);
     cmd.env("KRYPROBE_BPF_DIR", bpf_dir);
-    cmd.env_remove("KRYPROBE_TOKEN");
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2272,7 +2271,6 @@ fn attribution_golden_python() {
         Command::new(kryprobe())
             .args(["report", "--system", "--duration", "20", "--format", "json"])
             .env("KRYPROBE_BPF_DIR", &object)
-            .env_remove("KRYPROBE_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2880,7 +2878,6 @@ fn stack_symbol_smoke() {
                 "--expose-stack-ips",
             ])
             .env("KRYPROBE_BPF_DIR", &object)
-            .env_remove("KRYPROBE_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -3043,14 +3040,14 @@ fn stack_symbol_smoke() {
 }
 
 // ---------------------------------------------------------------------------
-// Test 4: explicit missing token is authoritative even without caps:
-// exit 4 names that path, never a fallback. Refuses pre-load (never
-// attaches): runs as `nobody` under root or directly unprivileged.
+// Test 4: without capabilities the capture is refused before anything is
+// loaded, with exit 4 and the remedy. Runs as `nobody` under root or directly
+// unprivileged.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn explicit_missing_token_honest() {
-    const TEST: &str = "explicit_missing_token_honest";
+fn capture_without_capabilities_names_the_remedy() {
+    const TEST: &str = "capture_without_capabilities_names_the_remedy";
     let object = kcrypto_object_path();
     if !object.is_file() {
         println!("SKIP: {TEST} requires the prebuilt BPF object");
@@ -3068,15 +3065,8 @@ fn explicit_missing_token_honest() {
     );
 
     // Real object in env (so the refusal is at the authority stage, not
-    // the artifact stage), while the selected token path is absent.
-    let args = [
-        "watch",
-        "--system",
-        "--duration",
-        "3",
-        "--token",
-        "/nonexistent",
-    ];
+    // the artifact stage).
+    let args = ["watch", "--system", "--duration", "3"];
     let output = if is_root() {
         if !setpriv_nobody_ready() {
             println!("SKIP: {TEST} requires setpriv + the nobody user");
@@ -3089,7 +3079,6 @@ fn explicit_missing_token_honest() {
         Command::new(&copy)
             .args(args)
             .env("KRYPROBE_BPF_DIR", &object)
-            .env_remove("KRYPROBE_TOKEN")
             .output()
             .expect("run unpriv watch")
     };
@@ -3099,10 +3088,10 @@ fn explicit_missing_token_honest() {
         "{TEST}: exit={:?} stdout={stdout:?} stderr={stderr:?}",
         output.status.code()
     );
-    assert_eq!(output.status.code(), Some(4), "unusable token exits 4");
+    assert_eq!(output.status.code(), Some(4), "no capability exits 4");
     assert!(
-        stderr.contains("--token /nonexistent unusable"),
-        "stderr names the selected token"
+        stderr.contains("kryprobe token mint"),
+        "stderr names the remedy"
     );
 
     remove_and_check(dir.path(), TEST);

@@ -3,7 +3,7 @@
 """Installed-product acceptance journeys (Task05 Stage 4, G11b/A25).
 
 Installed watch/report/scoped-policy paths, deterministic replay,
-v1-legacy migration, saturation, unavailable-metadata, and
+saturation, unavailable-metadata, and
 faulted-pipe (EPIPE) cases — each against an independent oracle
 (exit-code table per F06, fixture self-counts, byte-identical
 replay, recomputed ledger math, typed refusal markers). Runs ONLY
@@ -34,8 +34,8 @@ sys.path.insert(0, str(HERE))
 import common as lab  # noqa: E402
 from docker_lab import LabError, run, utcnow, write_receipt  # noqa: E402
 
-JOURNEYS = ("watch", "report", "policy", "replay", "migration",
-            "saturation", "unavailable-metadata", "epipe")
+JOURNEYS = ("watch", "report", "policy", "replay", "saturation",
+            "unavailable-metadata", "epipe")
 
 # F06 exit-code family for workload-qualified report/check ops,
 # plus the truncated-stdout member (docs/commands.md "Truncated
@@ -254,11 +254,6 @@ DRY_RUN_STEPS = {
     "replay": [
         "report FILE twice over stored workload-json bytes",
         "oracle: byte-identical render; tampered copy refuses 2",
-    ],
-    "migration": [
-        "report over stored v1 bytes (valid, scoped, truncated)",
-        "oracle: limitations render (3), scope refusal (2), "
-        "invalid refusal (2)",
     ],
     "saturation": [
         "churn_full-shaped load under workload-json capture",
@@ -798,41 +793,6 @@ def journey_replay(args) -> int:
     return 0
 
 
-def journey_migration(args) -> int:
-    caps = a25_preflight()
-    if not args.v1_file:
-        raise LabError("--v1-file is required (stage "
-                       "tests/fixtures/workload_report_v1_sample.json)")
-    v1 = Path(args.v1_file)
-    if not v1.is_file():
-        raise LabError(f"v1 sample {v1} missing in guest")
-    proc = run(["kryprobe", "report", str(v1)], 60)
-    if proc.returncode != EXPECTED_EXITS["cannot-establish"]:
-        raise LabError(f"v1 render rc={proc.returncode}, want 3")
-    if "limitations" not in proc.stdout:
-        raise LabError("v1 render names no limitations")
-    scoped = json.loads(v1.read_text())
-    scoped["selectors"] = {"kind": "cgroup-id",
-                           "cgroup_id": "43812"}
-    scoped_path = args.out / "v1-scoped.json"
-    scoped_path.write_text(json.dumps(scoped))
-    proc = run(["kryprobe", "report", str(scoped_path)], 60)
-    if proc.returncode != EXPECTED_EXITS["usage"]:
-        raise LabError(f"scoped v1 rc={proc.returncode}, want 2")
-    truncated = args.out / "v1-truncated.json"
-    truncated.write_bytes(v1.read_bytes()[:-50])
-    proc = run(["kryprobe", "report", str(truncated)], 60)
-    if proc.returncode != EXPECTED_EXITS["usage"]:
-        raise LabError(f"truncated v1 rc={proc.returncode}, want 2")
-    write_receipt(args.out, "a25-migration",
-                  {"started_utc": utcnow(), "caps": caps,
-                   "render_rc": 3, "scoped_rc": 2,
-                   "truncated_rc": 2, "verdict": "PASS"})
-    print("migration PASS: v1 renders with limitations (3), scope "
-          "+ truncation refuse (2)")
-    return 0
-
-
 def journey_saturation(args) -> int:
     caps = a25_preflight()
     driver = need_driver(args)
@@ -1093,8 +1053,6 @@ def main(argv=None) -> int:
                         help="M1 driver path in guest")
     parser.add_argument("--metadata", default="",
                         help="metadata file in guest")
-    parser.add_argument("--v1-file", default="",
-                        help="stored v1 bytes (migration leg)")
     parser.add_argument("--seal-file", default="",
                         help="staged pins.env (epipe leg seal)")
     parser.add_argument("journey", choices=JOURNEYS)
@@ -1110,7 +1068,6 @@ def main(argv=None) -> int:
     try:
         legs = {"watch": journey_watch, "report": journey_report,
                 "policy": journey_policy, "replay": journey_replay,
-                "migration": journey_migration,
                 "saturation": journey_saturation,
                 "unavailable-metadata":
                     journey_unavailable_metadata,

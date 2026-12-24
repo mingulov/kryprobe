@@ -198,7 +198,7 @@ fn assert_validated_point_shape(point: &ConfiguredPoint, symbol: &str) {
 /// `SessionBusy`, and structural `Load` variants (a corrupt repo
 /// object is our defect) still panic.
 fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
-    match load_kcrypto_configured(bytes, None) {
+    match load_kcrypto_configured(bytes) {
         Ok(sensor) => Some(sensor),
         Err(ConfiguredError::NoPointAttached { points }) => {
             println!(

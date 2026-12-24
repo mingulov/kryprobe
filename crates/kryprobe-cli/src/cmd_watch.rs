@@ -122,7 +122,6 @@ fn finish_watch(
 pub fn run_watch(
     source: &str,
     duration: Option<u64>,
-    token: Option<&Path>,
     profile: LifecycleProfile,
     filter: &FilterArgs,
     group_by: GroupBy,
@@ -147,7 +146,6 @@ pub fn run_watch(
         source: source.to_owned(),
         duration_secs: duration,
         tick_ms: DEFAULT_TICK_MS,
-        token: token.map(Path::to_owned),
         json_audit: false,
         profile,
         workload: workload_mode,

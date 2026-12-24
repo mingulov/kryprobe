@@ -1091,13 +1091,13 @@ class LabJourneyTests(unittest.TestCase):
         proc = self._run(str(WORKLOAD_LAB / "a25.py"), "--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for journey in ("watch", "report", "policy", "replay",
-                        "migration", "saturation",
+                        "saturation",
                         "unavailable-metadata", "epipe"):
             self.assertIn(journey, proc.stdout)
 
     def test_a25_dry_run(self):
         for journey in ("watch", "report", "policy", "replay",
-                        "migration", "saturation",
+                        "saturation",
                         "unavailable-metadata", "epipe"):
             proc = self._run(str(WORKLOAD_LAB / "a25.py"),
                              "--dry-run", journey)

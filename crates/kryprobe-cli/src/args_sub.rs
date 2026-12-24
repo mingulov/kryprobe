@@ -304,7 +304,7 @@ pub(crate) fn parse_inspect(args: &[String], json: bool) -> Result<Command, Args
     Ok(Command::Inspect { pid, json })
 }
 
-/// Parses `selftest synthetic|bpf|token-smoke` plus each lane's flags.
+/// Parses `selftest synthetic|bpf` plus each lane's flags.
 pub(crate) fn parse_selftest(args: &[String]) -> Result<Command, ArgsError> {
     let Some((target, rest)) = args.split_first() else {
         return Err(usage("selftest: missing target"));
@@ -339,12 +339,6 @@ pub(crate) fn parse_selftest(args: &[String]) -> Result<Command, ArgsError> {
                 }
             }
             Ok(Command::SelftestBpf { calls, out })
-        }
-        "token-smoke" => {
-            if let Some((arg, _)) = rest.split_first() {
-                return Err(usage(format!("selftest token-smoke: unexpected '{arg}'")));
-            }
-            Ok(Command::SelftestToken)
         }
         other => Err(usage(format!("selftest: unknown target '{other}'"))),
     }
@@ -611,7 +605,7 @@ fn check_workload_filters(
     Ok(())
 }
 
-/// `watch --system [--source S] [--duration N] [--token PATH]`:
+/// `watch --system [--source S] [--duration N]`:
 /// continuous system-wide observe. `--system` is required (select-all
 /// is the only v0.1 scope). M1 workload flags (`--group-by`,
 /// `--filter-cgroup-id`, `--workload-metadata`) select the typed
@@ -620,7 +614,6 @@ pub(crate) fn parse_watch(args: &[String]) -> Result<Command, ArgsError> {
     let mut system = false;
     let mut source = KERNEL_CRYPTO_SOURCE.to_owned();
     let mut duration = None;
-    let mut token = None;
     let mut profile = LifecycleProfile::default();
     let mut filter = FilterArgs::default();
     let mut group_by = kryprobe_report::workload::GroupBy::None;
@@ -641,11 +634,6 @@ pub(crate) fn parse_watch(args: &[String]) -> Result<Command, ArgsError> {
             "--duration" => {
                 let (value, next) = take_value(tail, "--duration", "watch")?;
                 duration = Some(parse_duration(value, "watch")?);
-                rest = next;
-            }
-            "--token" => {
-                let (value, next) = take_value(tail, "--token", "watch")?;
-                token = Some(PathBuf::from(value));
                 rest = next;
             }
             "--kcrypto-profile" => {
@@ -700,7 +688,6 @@ pub(crate) fn parse_watch(args: &[String]) -> Result<Command, ArgsError> {
     Ok(Command::Watch {
         source,
         duration,
-        token,
         profile,
         filter,
         group_by,
@@ -710,7 +697,7 @@ pub(crate) fn parse_watch(args: &[String]) -> Result<Command, ArgsError> {
 }
 
 /// `report --system [--duration N] [--format human|json] [--out F]
-/// [--source S] [--token PATH]`: bounded system-wide capture + render.
+/// [--source S]`: bounded system-wide capture + render.
 /// M1 workload flags (`--group-by`, `--filter-cgroup-id`,
 /// `--workload-metadata`, `--format workload-json`) select the typed
 /// workload report instead of the historical formats.
@@ -721,7 +708,6 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
     let mut interval = None;
     let mut format = ReportFormat::Human;
     let mut out = None;
-    let mut token = None;
     let mut profile = LifecycleProfile::default();
     let mut expose_stack_ips = false;
     let mut exclude_selftest = false;
@@ -741,11 +727,6 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             "--source" => {
                 let (value, next) = take_value(tail, "--source", "report")?;
                 source = parse_source(value, "report")?;
-                rest = next;
-            }
-            "--token" => {
-                let (value, next) = take_value(tail, "--token", "report")?;
-                token = Some(PathBuf::from(value));
                 rest = next;
             }
             "--duration" => {
@@ -876,7 +857,6 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             duration,
             jsonl: format == ReportFormat::Jsonl,
             out,
-            token,
         });
     }
     check_workload_profile("report", workload, profile)?;
@@ -996,7 +976,6 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
         duration,
         format,
         out,
-        token,
         profile,
         expose_stack_ips,
         exclude_selftest,
@@ -1009,7 +988,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
     })
 }
 
-/// `check --system --policy F [--duration N] [--source S] [--token PATH]`:
+/// `check --system --policy F [--duration N] [--source S]`:
 /// system-wide policy check. `--policy` is required (v0.1 has no
 /// default policy). `--filter-cgroup-id` scopes the check to one
 /// exact cgroup view over the typed workload report.
@@ -1018,7 +997,6 @@ pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
     let mut source = KERNEL_CRYPTO_SOURCE.to_owned();
     let mut duration = None;
     let mut policy = None;
-    let mut token = None;
     let mut profile = LifecycleProfile::default();
     let mut filter_cgroup_id = None;
     let mut workload_metadata = None;
@@ -1042,11 +1020,6 @@ pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
             "--policy" => {
                 let (value, next) = take_value(tail, "--policy", "check")?;
                 policy = Some(PathBuf::from(value));
-                rest = next;
-            }
-            "--token" => {
-                let (value, next) = take_value(tail, "--token", "check")?;
-                token = Some(PathBuf::from(value));
                 rest = next;
             }
             "--kcrypto-profile" => {
@@ -1095,7 +1068,6 @@ pub(crate) fn parse_check(args: &[String]) -> Result<Command, ArgsError> {
         source,
         duration,
         policy,
-        token,
         profile,
         filter_cgroup_id,
         workload_metadata,
@@ -1235,7 +1207,6 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
             let what = "boot capture";
             let mut roots = BootRoots::default();
             let mut duration = None;
-            let mut token = None;
             let mut rest = rest;
             while let Some((arg, tail)) = rest.split_first() {
                 if let (true, next) = parse_boot_root(&mut roots, arg, tail, what)? {
@@ -1248,18 +1219,12 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
                         duration = Some(parse_duration(value, what)?);
                         rest = next;
                     }
-                    "--token" => {
-                        let (value, next) = take_value(tail, "--token", what)?;
-                        token = Some(PathBuf::from(value));
-                        rest = next;
-                    }
                     other => return Err(usage(format!("{what}: unexpected '{other}'"))),
                 }
             }
             Ok(Command::Boot {
                 action: BootAction::Capture {
                     duration,
-                    token,
                     run_root: roots.run_root,
                     store_root: roots.store_root,
                     boot_id: roots.boot_id,

@@ -1,28 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Facet fronting: allowlist + load/attach/inspect through the authority
-//! traits; TokenBrokerStub R-030.
+//! traits.
 //!
 //! Every privileged entry goes through its facet interface on
 //! `LocalPrivilegedAuthority` (`BpfLoadAuthority`, `AttachAuthority`,
 //! `TargetInspectionAuthority`): allowlisted loads reach the real loader,
 //! garbage bytes fail closed at parse, out-of-policy attaches reject, and
-//! inspection matches `/proc`. The broker stub still refuses everything
-//! with the exact R-030 receipt string.
+//! inspection matches `/proc`.
 
 use kryprobe_core::ProgramId;
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::authority::{AttachAuthority, BpfLoadAuthority, TargetInspectionAuthority};
-use kryprobe_core::error::BackendError;
 use kryprobe_core::ids::PlanGeneration;
 use kryprobe_core::object::{ObjectRef, ObjectRole};
 use kryprobe_core::plan::TargetScope;
 use kryprobe_privilege::attach::AttachError;
 use kryprobe_privilege::bpfloader::LoaderError;
-use kryprobe_privilege::{InspectError, LocalPrivilegedAuthority, TokenBrokerStub};
+use kryprobe_privilege::{InspectError, LocalPrivilegedAuthority};
 use std::path::PathBuf;
-
-/// Exact R-030 refusal string (hardcoded: must match the stub, not mirror it).
-const R030: &str = "token/broker mode requires pack experiment T6 + Phase B receipts (R-030)";
 
 fn spine_object_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -59,13 +54,6 @@ fn group(scope: TargetScope) -> LinkGroup {
         true,
         range,
     )
-}
-
-fn unsupported_reason(err: BackendError) -> String {
-    match err {
-        BackendError::Unsupported(reason) => reason.reason.to_owned(),
-        other => panic!("expected Unsupported, got {other}"),
-    }
 }
 
 #[test]
@@ -182,73 +170,4 @@ fn inspect_dead_pid_is_target_gone_through_facet() {
         ),
         "reaped pid {pid} must be TargetGone"
     );
-}
-
-#[test]
-fn stub_methods_return_exact_r030_string() {
-    assert_eq!(kryprobe_privilege::refused::REFUSED_REASON, R030);
-    let stub = TokenBrokerStub;
-    match TokenBrokerStub::allowed_programs() {
-        Ok(_) => panic!("stub allowlist must refuse"),
-        Err(err) => assert_eq!(unsupported_reason(err), R030),
-    }
-    match stub.load_program(ProgramId::UprobeMultiSelfProbe) {
-        Ok(()) => panic!("stub load must refuse"),
-        Err(err) => assert_eq!(unsupported_reason(err), R030),
-    }
-    match stub.attach_plan(&sample_plan_for_stub()) {
-        Ok(()) => panic!("stub attach must refuse"),
-        Err(err) => assert_eq!(unsupported_reason(err), R030),
-    }
-    match stub.inspect(std::process::id()) {
-        Ok(_) => panic!("stub inspect must refuse"),
-        Err(err) => assert_eq!(unsupported_reason(err), R030),
-    }
-}
-
-#[test]
-fn stub_refuses_tree_scope_with_exact_r030() {
-    // X15: broker mode never silently lacks fan-out policy — a
-    // Tree-scoped plan refuses with the same R-030 receipt.
-    let mut plan = sample_plan_for_stub();
-    plan.target_scope = TargetScope::Tree { root: 1 };
-    match TokenBrokerStub.attach_plan(&plan) {
-        Ok(()) => panic!("stub attach must refuse Tree scope"),
-        Err(err) => assert_eq!(unsupported_reason(err), R030),
-    }
-}
-
-fn sample_plan_for_stub() -> kryprobe_core::plan::ProbePlan {
-    use kryprobe_core::enums::BackendId;
-    use kryprobe_core::plan::{CapabilityRequirements, OffsetProbe, PlanBudget, ProbePlan};
-    ProbePlan {
-        backend: BackendId::OpenSsl,
-        generation: PlanGeneration::new(3),
-        target_scope: TargetScope::Pid { pid: 4242 },
-        object: ObjectRef {
-            dev: 1,
-            ino: 2,
-            size: 4096,
-            mtime: 1_700_000_000_000_000_000,
-            role: ObjectRole::SharedLibrary,
-        },
-        offsets: vec![OffsetProbe {
-            file_offset: 0x10,
-            cookie: 0xabc,
-            descriptor_id: 7,
-        }],
-        required_capabilities: CapabilityRequirements {
-            ringbuf: true,
-            ..CapabilityRequirements::default()
-        },
-        budget: PlanBudget {
-            max_targets: 8,
-            max_objects: 16,
-            max_bytes: 1 << 20,
-            max_links: 32,
-            max_state_entries: 1024,
-            max_queue: 512,
-            max_duration_ns: 60_000_000_000,
-        },
-    }
 }

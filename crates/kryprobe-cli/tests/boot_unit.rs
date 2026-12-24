@@ -4,9 +4,8 @@
 //!
 //! - `units_*`: the checked-in unit files are byte-identical goldens
 //!   of `boot units --prefix /usr/local`; prefix/out-dir honored.
-//! - `capture_*`: arg validation plus the deterministic typed-error
-//!   shape (`--token` at a missing path refuses closed, exit 4, on
-//!   every host — even as root with objects built).
+//! - `capture_*`: arg validation plus the typed error of a capture
+//!   without capabilities (exit 4).
 //! - `finalize_*`: the timeout-kill shape synthesizes an explicit
 //!   incomplete receipt through the CLI; finalize always exits 0.
 //! - `persist_*`: the CLI round-trips a seeded rundir into a hashed
@@ -209,7 +208,7 @@ fn boot_arg_validation() {
         vec!["boot", "capture", "--duration", "5", "--duration", "6"],
         vec!["boot", "capture", "--prefix", "/x"],
         vec!["boot", "finalize", "--duration", "5"],
-        vec!["boot", "persist", "--token", "/x"],
+        vec!["boot", "capture", "--token", "/x"],
         vec!["boot", "units", "--prefix", "relative"],
         // Control bytes would inject unit directives (no quoting
         // survives a newline) — usage, not a generated file.
@@ -252,11 +251,9 @@ fn boot_help_names_all_legs() {
 }
 
 #[test]
-fn capture_missing_token_refuses_closed_with_handoff() {
-    // Deterministic on every host: an explicit missing token pin
-    // refuses closed (exit 4) before any attach — even as root with
-    // objects built — leaving failure.txt and null timing, and no
-    // session (finalize owns synthesis).
+fn capture_without_capabilities_refuses_closed_with_handoff() {
+    // Refused (exit 4) before any attach, leaving failure.txt and null
+    // timing, and no session (finalize owns synthesis).
     let dir = scratch("capture");
     let run = dir.path().join("run");
     let store = dir.path().join("store");
@@ -264,8 +261,6 @@ fn capture_missing_token_refuses_closed_with_handoff() {
         .args([
             "boot",
             "capture",
-            "--token",
-            "/nonexistent-kryprobe-explicit-token",
             "--run-root",
             &run.to_string_lossy(),
             "--store-root",
@@ -310,8 +305,6 @@ fn capture_induction_stall_flows_from_env() {
         .args([
             "boot",
             "capture",
-            "--token",
-            "/nonexistent-kryprobe-explicit-token",
             "--run-root",
             &run.to_string_lossy(),
             "--store-root",
@@ -354,8 +347,6 @@ fn capture_malformed_induction_stall_is_usage() {
             .args([
                 "boot",
                 "capture",
-                "--token",
-                "/nonexistent-kryprobe-explicit-token",
                 "--run-root",
                 &dir.path().join("run").to_string_lossy(),
                 "--store-root",
@@ -390,8 +381,6 @@ fn capture_non_utf8_induction_stall_is_usage() {
         .args([
             "boot",
             "capture",
-            "--token",
-            "/nonexistent-kryprobe-explicit-token",
             "--run-root",
             &run.to_string_lossy(),
             "--store-root",

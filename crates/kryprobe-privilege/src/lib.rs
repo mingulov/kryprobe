@@ -42,10 +42,8 @@ pub mod op_coverage;
 pub mod perf_fields;
 pub mod probe;
 pub mod probe_kind;
-pub mod refused;
 pub mod spike_timestamps;
 pub mod spike_verdicts;
-pub mod token;
 pub mod workload_launch;
 
 pub use inspect::{InspectError, TargetSnapshot};
@@ -58,6 +56,5 @@ pub use kcrypto_backend::{
 pub use kryprobe_core::ProgramId;
 pub use local::LocalPrivilegedAuthority;
 pub use probe::{ProbeMatrix, ProbeOutcome, run_probe_matrix};
-pub use refused::TokenBrokerStub;
 
 pub mod library_counts;

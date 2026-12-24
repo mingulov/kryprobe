@@ -536,7 +536,7 @@ fn bringup_or_skip(
     needed: &[&str],
     require_all: bool,
 ) -> Option<ConfiguredKcrypto> {
-    let sensor = match load_kcrypto_configured(bytes, None) {
+    let sensor = match load_kcrypto_configured(bytes) {
         Ok(sensor) => sensor,
         Err(ConfiguredError::NoPointAttached { points }) => {
             println!(

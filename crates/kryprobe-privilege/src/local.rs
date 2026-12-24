@@ -3,13 +3,13 @@
 //!
 //! `LocalPrivilegedAuthority` implements the three SECURITY §3 authority
 //! traits in-process. Each trait method fronts its real path: object bytes
-//! parse + instantiate (§3.1, plain or token-delegated), scope-checked
+//! parse + instantiate (§3.1), scope-checked
 //! link creation (§3.2), and bounded target inspection (§3.3). The free
 //! functions behind these methods are crate-private; outside this crate
 //! the ONLY spine load/link/inspect entries are the facet methods. The
 //! kcrypto loader ([`crate::bpfloader::load_kcrypto`]) is the deliberate
 //! exception: a shape-authenticated free entry (no `ProgramId` claim to
-//! gate — see its docs); its syscalls still need privilege or a token.
+//! gate — see its docs); its syscalls still need privilege.
 
 use std::path::Path;
 
@@ -18,12 +18,11 @@ use kryprobe_core::attach::{GenerationGuard, LinkGroup};
 use kryprobe_core::authority::{AttachAuthority, BpfLoadAuthority, TargetInspectionAuthority};
 
 use crate::attach::{AttachError, OwnedLink, attach_group};
-use crate::bpfloader::instantiate::{instantiate, instantiate_with_token};
+use crate::bpfloader::instantiate::instantiate;
 use crate::bpfloader::{LoadedSpine, LoaderError, parse_spine_object};
 use crate::fanout::{FanoutPlan, FanoutRefresh, refresh_with, resolve_with};
 use crate::fd::OwnedFd;
 use crate::inspect::{InspectError, TargetSnapshot, inspect_pid};
-use crate::token::TokenHandle;
 
 /// Approved program allowlist: exactly the T6 self-probe.
 static ALLOWLIST: &[ProgramId] = &[ProgramId::UprobeMultiSelfProbe];
@@ -65,7 +64,7 @@ impl LocalPrivilegedAuthority {
         })
     }
 
-    /// Fail-closed allowlist gate shared by both load entries.
+    /// Fail-closed allowlist gate.
     /// Denials are typed [`LoaderError::NotAllowed`] (X16: forbidden
     /// program, never `BadObject`), so callers can route them to exit
     /// 3 / `Denied` instead of a corruption bucket.
@@ -81,7 +80,6 @@ impl LocalPrivilegedAuthority {
 impl BpfLoadAuthority for LocalPrivilegedAuthority {
     type Loaded = LoadedSpine;
     type LoadError = LoaderError;
-    type Token = TokenHandle;
 
     fn allowed_programs() -> &'static [ProgramId] {
         ALLOWLIST
@@ -92,18 +90,6 @@ impl BpfLoadAuthority for LocalPrivilegedAuthority {
         Self::check_allowlist(id)?;
         let parsed = parse_spine_object(bytes)?;
         instantiate(&parsed)
-    }
-
-    /// Allowlist, then the real token-delegated instantiate path.
-    fn load_program_with_token(
-        &self,
-        id: ProgramId,
-        bytes: &[u8],
-        token: &TokenHandle,
-    ) -> Result<LoadedSpine, LoaderError> {
-        Self::check_allowlist(id)?;
-        let parsed = parse_spine_object(bytes)?;
-        instantiate_with_token(&parsed, Some(token.as_raw_fd()))
     }
 }
 

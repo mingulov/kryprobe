@@ -26,7 +26,7 @@ use crate::workload::{
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
 use kryprobe_report::workload::{
-    GroupBy, WindowState, WorkloadWindow, render_legacy_v1, render_window_line, report_from_bytes,
+    GroupBy, WindowState, WorkloadWindow, render_window_line, report_from_bytes,
 };
 use kryprobe_report::{
     ApiReturnSession, ApiTerminalState, KCRYPTO_LIFECYCLE_SESSION_V1, KCRYPTO_LIFECYCLE_V1,
@@ -62,8 +62,6 @@ enum SniffClass {
     Lifecycle,
     /// `kryprobe.event/v0`: legacy streaming reader.
     EventV0,
-    /// `kryprobe.workload-report.v1`: declared workload doc.
-    WorkloadV1,
     /// `kryprobe.workload-report.v2`: declared workload doc.
     WorkloadV2,
     /// `kryprobe.workload-report.v3`: declared workload doc.
@@ -82,10 +80,9 @@ enum SniffClass {
     Other,
 }
 
-/// Short version tag for workload diagnostics (`v1`/`v2`/`v3`/`v4`).
+/// Short version tag for workload diagnostics (`v2`/`v3`/`v4`/`v5`).
 fn workload_version_tag(class: SniffClass) -> &'static str {
     match class {
-        SniffClass::WorkloadV1 => "v1",
         SniffClass::WorkloadV2 => "v2",
         SniffClass::WorkloadV3 => "v3",
         SniffClass::WorkloadV4 => "v4",
@@ -94,9 +91,7 @@ fn workload_version_tag(class: SniffClass) -> &'static str {
     }
 }
 
-/// Per-version workload-document budget (v1 shares the v2 budget —
-/// it has no codec const of its own; the old whole-file peek used
-/// the same bound for every version).
+/// Per-version workload-document budget.
 fn workload_doc_budget(class: SniffClass) -> usize {
     match class {
         SniffClass::WorkloadV3 => kryprobe_core::workload::MAX_REPORT_V3_BYTES,
@@ -121,9 +116,6 @@ fn undecided_doc_budget() -> usize {
 /// declares; the doc decides).
 fn workload_schema_of(value: &serde_json::Value) -> Option<SniffClass> {
     match value.get("schema").and_then(serde_json::Value::as_str) {
-        Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
-            Some(SniffClass::WorkloadV1)
-        }
         Some(schema) if schema == kryprobe_report::validate::workload_v2::SCHEMA_ID => {
             Some(SniffClass::WorkloadV2)
         }
@@ -153,9 +145,6 @@ fn classify_first_line(line: &[u8]) -> SniffClass {
             | kryprobe_report::KCRYPTO_LIFECYCLE_SESSION_V2,
         ) => SniffClass::Lifecycle,
         Some(schema) if schema == kryprobe_report::EVENT_SCHEMA_V0 => SniffClass::EventV0,
-        Some(schema) if schema == kryprobe_report::validate::workload_v1::SCHEMA_ID => {
-            SniffClass::WorkloadV1
-        }
         Some(schema) if schema == kryprobe_report::validate::workload_v2::SCHEMA_ID => {
             SniffClass::WorkloadV2
         }
@@ -288,8 +277,7 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
             stdout,
             stderr,
         ),
-        SniffClass::WorkloadV1
-        | SniffClass::WorkloadV2
+        SniffClass::WorkloadV2
         | SniffClass::WorkloadV3
         | SniffClass::WorkloadV4
         | SniffClass::WorkloadV5 => {
@@ -357,16 +345,11 @@ fn run_report_file_declared_workload(
     if over_budget {
         let detail = kryprobe_report::WorkloadDecodeError::TooLarge;
         let tag = workload_version_tag(class);
-        if class == SniffClass::WorkloadV1 {
-            let _ = writeln!(stderr, "report: workload-report-v1 refused: {detail}");
-        } else {
-            let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
-        }
+        let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
         return 2;
     }
     match kryprobe_report::strict_json::from_slice(&buf) {
         Ok(value) => match workload_schema_of(&value) {
-            Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
             Some(found) => {
                 run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
             }
@@ -387,12 +370,8 @@ fn run_report_file_declared_workload(
 /// workload decoder's input-free diagnostic. Never Legacy.
 fn declared_workload_malformed(class: SniffClass, stderr: &mut dyn Write) -> i32 {
     let detail = kryprobe_report::WorkloadDecodeError::Malformed;
-    if class == SniffClass::WorkloadV1 {
-        let _ = writeln!(stderr, "report: workload-report-v1 refused: {detail}");
-    } else {
-        let tag = workload_version_tag(class);
-        let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
-    }
+    let tag = workload_version_tag(class);
+    let _ = writeln!(stderr, "report: workload-report-{tag} invalid: {detail}");
     2
 }
 
@@ -596,7 +575,6 @@ fn run_report_file_undecided(
     }
     match kryprobe_report::strict_json::from_slice(&buf) {
         Ok(value) => match workload_schema_of(&value) {
-            Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
             Some(found) => {
                 run_report_file_workload(&buf, workload_version_tag(found), stdout, stderr)
             }
@@ -731,22 +709,6 @@ fn run_report_file_workload(
         &text,
         workload_exit_code(&report, interrupted),
     )
-}
-
-/// Renders a stored v1 doc: limitations always ride along (3), and
-/// scoped v1 docs refuse (2 — the v1 evidence cannot answer a scope).
-fn run_report_file_v1(
-    value: &serde_json::Value,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> i32 {
-    match render_legacy_v1(value) {
-        Ok(text) => emit_stdout_text(stdout, stderr, "report", &text, 3),
-        Err(err) => {
-            let _ = writeln!(stderr, "report: workload-report-v1 refused: {err}");
-            2
-        }
-    }
 }
 
 /// Replays a lifecycle session over the single-open chain:
@@ -1885,7 +1847,6 @@ pub fn run_report_live(
     duration: Option<u64>,
     format: ReportFormat,
     out: Option<&Path>,
-    token: Option<&Path>,
     profile: LifecycleProfile,
     expose_stack_ips: bool,
     exclude_selftest: bool,
@@ -2002,7 +1963,6 @@ pub fn run_report_live(
         source: source.to_owned(),
         duration_secs: Some(report_window_secs(duration)),
         tick_ms: DEFAULT_TICK_MS,
-        token: token.map(Path::to_owned),
         // 4B-M4: machine formats get the structured stderr audit
         // trail (object load + attach); human mode stays silent.
         json_audit: !matches!(format, ReportFormat::Human),
@@ -2114,9 +2074,10 @@ mod tests {
                 SniffClass::Lifecycle,
             ),
             ("{\"schema\":\"kryprobe.event/v0\"}\n", SniffClass::EventV0),
+            // No release wrote version 1.
             (
                 "{\"schema\":\"kryprobe.workload-report.v1\"}",
-                SniffClass::WorkloadV1,
+                SniffClass::Other,
             ),
             (
                 "{\"schema\":\"kryprobe.workload-report.v2\"}\r\n",
@@ -2648,7 +2609,6 @@ mod tests {
             "bogus-source",
             Some(0),
             ReportFormat::Jsonl,
-            None,
             None,
             LifecycleProfile::RequestLifecycle,
             false,
@@ -3306,7 +3266,6 @@ mod tests {
             Some(60),
             ReportFormat::Jsonl,
             Some(&missing),
-            None,
             LifecycleProfile::RequestLifecycle,
             false,
             false,
@@ -3543,7 +3502,6 @@ mod tests {
             Some(0),
             ReportFormat::Jsonl,
             Some(&good),
-            None,
             LifecycleProfile::RequestLifecycle,
             false,
             false,
@@ -4028,60 +3986,6 @@ mod tests {
             String::from_utf8(stdout)
                 .expect("utf-8")
                 .contains("workload-report v2 session")
-        );
-    }
-
-    #[test]
-    fn report_file_v1_renders_limitations_or_refuses() {
-        // Legacy v1 docs render their stored partition plus four
-        // limitations (3); scoped v1 docs refuse (2).
-        let scratch = kryprobe_testkit::TempDir::named("k3-file-v1").expect("scratch");
-        let unscoped = serde_json::json!({
-            "schema": kryprobe_report::validate::workload_v1::SCHEMA_ID,
-            "session": {"session_id": "0123456789abcdef0123456789abcdef", "kernel_identity": "7.0.14"},
-            "interval": {"start_ns": "100", "end_ns": "200", "consistency": "quiescent"},
-            "profile": "api-returns",
-            "boundary": "api_return",
-            "contexts": [],
-            "partition": {"matched": "10", "nonmatched": "0", "unknown_match": "0"},
-            "selectors": {},
-            "coverage": {"capture": "complete", "attribution": "complete", "metadata": "unavailable", "correlation": "complete"},
-        });
-        let path = write_file(
-            scratch.path(),
-            "legacy.json",
-            serde_json::to_string(&unscoped).expect("json").as_bytes(),
-        );
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 3);
-        let text = String::from_utf8(stdout).expect("utf-8");
-        assert!(text.contains("workload-report v1 (legacy)"), "{text}");
-        assert!(text.contains("limitations"), "{text}");
-
-        // A repeated key has no single meaning, also in this old format.
-        let twice = serde_json::to_string(&unscoped).expect("json").replacen(
-            "\"matched\":\"10\"",
-            "\"matched\":\"10\",\"matched\":\"0\"",
-            1,
-        );
-        let path = write_file(scratch.path(), "twice.json", twice.as_bytes());
-        assert_eq!(run(&path, &mut Vec::new(), &mut Vec::new()), 2);
-
-        let mut scoped = unscoped.clone();
-        scoped["selectors"] = serde_json::json!({"kind": "cgroup-id"});
-        let path = write_file(
-            scratch.path(),
-            "scoped.json",
-            serde_json::to_string(&scoped).expect("json").as_bytes(),
-        );
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        assert_eq!(run(&path, &mut stdout, &mut stderr), 2);
-        assert!(
-            String::from_utf8(stderr)
-                .expect("utf-8")
-                .contains("workload-report-v1 refused")
         );
     }
 
@@ -6208,7 +6112,6 @@ mod tests {
                 Some(1),
                 format,
                 out,
-                None,
                 profile,
                 false,
                 false,
@@ -6236,7 +6139,6 @@ mod tests {
             "kernel-crypto",
             Some(1),
             ReportFormat::Human,
-            None,
             None,
             LifecycleProfile::ApiReturns,
             false,
@@ -6273,7 +6175,6 @@ mod tests {
             "kernel-crypto",
             Some(1),
             ReportFormat::Human,
-            None,
             None,
             LifecycleProfile::ApiReturns,
             false,
@@ -6635,7 +6536,6 @@ mod tests {
             Some(1),
             ReportFormat::Human,
             Some(view.as_path()),
-            None,
             LifecycleProfile::ApiReturns,
             false,
             false,
@@ -6681,7 +6581,6 @@ mod tests {
                 Some(1),
                 ReportFormat::Human,
                 Some(out.as_path()),
-                None,
                 LifecycleProfile::ApiReturns,
                 false,
                 false,
@@ -6730,7 +6629,6 @@ mod tests {
                 Some(1),
                 ReportFormat::Human,
                 Some(out.as_path()),
-                None,
                 LifecycleProfile::ApiReturns,
                 false,
                 false,

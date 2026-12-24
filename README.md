@@ -59,9 +59,8 @@ kryprobe watch --system [--duration N] [the filters and groups of report]
 kryprobe check --system --policy FILE [--duration N] [--filter-cgroup-id ID] [--workload-metadata F]
 kryprobe library-counts --system --duration N [--all] [--format json|text]
 kryprobe token mint | token status
-kryprobe selftest synthetic | bpf | token-smoke
+kryprobe selftest synthetic | bpf
 kryprobe boot capture|finalize|persist|units   # opt-in boot capture, see docs/kcrypto-boot-capture.md
-kryprobe plan|observe|run ...                  # not implemented: exits 4
 kryprobe <command> --help                      # all options, with examples
 ```
 
@@ -70,16 +69,10 @@ without privilege. `backends` lists the table above. `inspect` takes a
 bounded snapshot of one process. `selftest synthetic` runs a scripted
 session twice and must produce byte-identical JSONL. `selftest bpf`
 loads the spine object, attaches to a fixture, and reconciles exact BPF
-counters against received events. `selftest token-smoke` exercises the
-token-delegated load path (root-only lane). `token mint` is the root
-one-shot file-cap grant; `token status` reports cap + pin usability
+counters against received events. `token mint` is the root
+one-shot file-cap grant; `token status` shows the granted capabilities
 without privilege. `report FILE` validates a session file against the
-frozen schema and renders counts, coverage, and integrity. (The old
-`import` command is retired; historical `import_shell` records still
-validate structurally — see `docs/commands.md`.)
-
-`plan`, `observe`, and `run` parse their arguments and exit 4 with a
-typed `unsupported-in-thin-spine` marker; they never pretend success.
+frozen schema and renders counts, coverage, and integrity.
 
 `watch`, `report` and `check` always observe the whole system; `--system`
 is required. `report` captures for a fixed time, `watch` until it is stopped,
@@ -143,7 +136,7 @@ toolchain and prints the install command.
 - Linux on x86-64 with BTF, `bpf()`, fentry/fexit tracing and
   ringbuf. Capability probes are authoritative; kernel release
   alone never decides support.
-- BPF lane (spine object build, `selftest bpf`, token smoke): the
+- BPF lane (spine object build, `selftest bpf`): the
   pinned nightly toolchain and `bpf-linker` (no clang needed: there
   are no C BPF sources). Exact pins live in
   `docs/dependencies/pins.md`. Privileged rows need

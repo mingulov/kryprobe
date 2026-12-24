@@ -1,22 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `token mint|status`: the K5 mint-once delegation surface (dispatch).
+//! `token mint` and `token status`.
 //!
-//! Branch ruling (Task 1 proved init-ns token mint/consume is
-//! kernel-refused): `token mint` implements the spec §3.3 `setcap`
-//! fallback — a root one-shot writes a `security.capability` xattr
-//! granting `cap_bpf,cap_perfmon+ep` on the kryprobe binary, and later
-//! `watch`/`report`/`check` run unprivileged against the file
-//! capabilities (the kernel's designed path for exactly this goal).
-//! Token-pin diagnostics remain available, but this transport is not
-//! qualified for live kcrypto capture. The smoke test's token FD is a
-//! separate user-namespace experiment.
-//!
-//! Thin dispatch (1B-M8): the mechanism lives in [`crate::token`],
-//! runtime facts in [`crate::runtime_facts`].
+//! `mint` runs once as root and gives the program file the capabilities
+//! CAP_BPF and CAP_PERFMON. Then `watch`, `report` and `check` need no root.
 
 use crate::token::{
-    CAP_BPF, CAP_PERFMON, PinState, decode_capability_xattr, encode_capability_xattr,
-    mint_pending_json, mint_receipt_json, os_error_text, probe_selected_pin, utc_now_string,
+    CAP_BPF, CAP_PERFMON, decode_capability_xattr, encode_capability_xattr, mint_pending_json,
+    mint_receipt_json, os_error_text, utc_now_string,
 };
 use kryprobe_privilege::host as priv_host;
 use std::io::Write;
@@ -469,46 +459,15 @@ fn caps_from_xattr(bytes: &[u8]) -> (String, bool) {
     }
 }
 
-/// Runs `token status`: file caps + selected-pin diagnostics. Exit 3 when
-/// neither reported mechanism is available or the target is unreadable.
+/// Runs `token status`. Exit 3 when the program file has not the capabilities
+/// that a capture needs, or cannot be read.
 pub fn run_status(bin: Option<&Path>, stdout: &mut dyn Write) -> i32 {
-    let (path, state) = probe_selected_pin();
-    run_status_with_state(bin, &path, state, stdout)
-}
-
-#[cfg(test)]
-fn run_status_with_pin(bin: Option<&Path>, pin_path: &Path, stdout: &mut dyn Write) -> i32 {
-    run_status_with_state(bin, pin_path, crate::token::probe_pin(pin_path), stdout)
-}
-
-fn run_status_with_state(
-    bin: Option<&Path>,
-    pin_path: &Path,
-    pin_state: PinState,
-    stdout: &mut dyn Write,
-) -> i32 {
-    let (caps, caps_usable, target_valid) = match mint_target(bin) {
-        Ok(target) => {
-            let (line, usable) = caps_line(&target);
-            (line, usable, true)
-        }
-        Err(reason) => (format!("caps: unreadable ({reason})"), false, false),
+    let (caps, usable) = match mint_target(bin) {
+        Ok(target) => caps_line(&target),
+        Err(reason) => (format!("caps: unreadable ({reason})"), false),
     };
     let _ = writeln!(stdout, "{caps}");
-    let pin_usable = matches!(&pin_state, PinState::Usable);
-    let pin = match pin_state {
-        PinState::Usable => "present token-verified; load unproven".to_owned(),
-        PinState::PresentUnusable { reason, .. } => format!("present unreadable ({reason})"),
-        PinState::PresentUnverified { reason } => format!("present unverified ({reason})"),
-        PinState::Unknown { reason } => format!("unknown ({reason})"),
-        PinState::Absent => "absent unreadable".to_owned(),
-    };
-    let _ = writeln!(stdout, "pin: {pin} path={}", pin_path.display());
-    if target_valid && (caps_usable || pin_usable) {
-        0
-    } else {
-        3
-    }
+    if usable { 0 } else { 3 }
 }
 
 #[cfg(test)]
@@ -664,19 +623,6 @@ mod tests {
         let mut stdout = Vec::new();
         assert_eq!(run_status(Some(&missing), &mut stdout), 3);
         assert!(String::from_utf8(stdout).unwrap().contains("unreadable"));
-    }
-
-    #[test]
-    fn missing_binary_does_not_hide_a_present_unusable_pin() {
-        let scratch = scratch_dir("missing-bin-present-pin");
-        let pin = scratch.path().join("not-a-bpf-object");
-        std::fs::write(&pin, b"not a BPF object").unwrap();
-        let missing = scratch.path().join("missing-binary");
-        let mut stdout = Vec::new();
-        assert_eq!(run_status_with_pin(Some(&missing), &pin, &mut stdout), 3);
-        let text = String::from_utf8(stdout).unwrap();
-        assert!(text.contains("caps: unreadable"), "{text}");
-        assert!(text.contains("pin: present unreadable"), "{text}");
     }
 
     #[test]

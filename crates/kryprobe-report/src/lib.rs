@@ -5,7 +5,6 @@
 //! records; the validator checks streams structurally and pins the schema
 //! bytes; the renderer prints counts that always qualify zeros (R-024).
 
-pub mod adapters;
 pub mod api_session;
 pub mod checker;
 pub mod cover;
@@ -46,13 +45,13 @@ pub use validate::{
     validate_reader_with_max_findings, validate_str, validate_str_with_max_findings,
 };
 pub use workload::{
-    AssemblyInput, CoverageLevel, GroupBy, GroupKey, LegacyV1Error, LifecycleEvidenceError,
-    LifecycleEvidenceKey, MetadataAvailability, NativeIdentity, ReportCoverage, ReportInterval,
-    ReportLedger, ReportRow, ReportRowInput, ReportScope, ReportSession, ReportVersion,
-    WORKLOAD_RENDER_MAX_GROUPS, WORKLOAD_RENDER_MAX_ROWS, WindowState, WorkloadBuildError,
-    WorkloadDecodeError, WorkloadReport, WorkloadSelector, WorkloadWriteError, assemble,
-    attach_lifecycle_evidence, lifecycle_evidence_by_key, lifecycle_tfm_meta,
-    lifecycle_tfm_meta_for_observation, render_legacy_v1, report_from_bytes, report_from_reader,
+    AssemblyInput, CoverageLevel, GroupBy, GroupKey, LifecycleEvidenceError, LifecycleEvidenceKey,
+    MetadataAvailability, NativeIdentity, ReportCoverage, ReportInterval, ReportLedger, ReportRow,
+    ReportRowInput, ReportScope, ReportSession, ReportVersion, WORKLOAD_RENDER_MAX_GROUPS,
+    WORKLOAD_RENDER_MAX_ROWS, WindowState, WorkloadBuildError, WorkloadDecodeError, WorkloadReport,
+    WorkloadSelector, WorkloadWriteError, assemble, attach_lifecycle_evidence,
+    lifecycle_evidence_by_key, lifecycle_tfm_meta, lifecycle_tfm_meta_for_observation,
+    report_from_bytes, report_from_reader,
 };
 pub use writer::{
     JsonlWriter, ReportError, SessionWriteError, SessionWriter, check_atomic_write,

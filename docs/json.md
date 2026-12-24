@@ -7,8 +7,7 @@ Field tables for the JSON documents. Stability: the `report
 output and may gain keys (consumers must ignore unknown keys, never
 require exact key sets). Event-v0 JSONL (`report --format jsonl`,
 `report FILE`, selftests) is schema-pinned instead — see
-`schemas/event-v0.schema.json` — and the import shell has
-`schemas/shell-v1.schema.json`.
+`schemas/event-v0.schema.json`.
 
 For `api-returns`, ordinary report JSON retains the terminal non-atomic
 sample diagnostics: `snapshot_agg_calls`, `snapshot_totals_calls`,

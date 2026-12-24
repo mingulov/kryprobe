@@ -10,9 +10,7 @@ import unittest
 
 
 DEMO = Path("tests/fixtures/session-v0.jsonl")
-IMPORT = Path("crates/kryprobe-report/tests/fixtures/import-shell-v1.jsonl")
 V2 = Path("crates/kryprobe-report/tests/fixtures/workload-v2/asserted-metadata.json")
-V1 = Path("tests/fixtures/workload_report_v1_sample.json")
 LIFECYCLE = Path("crates/kryprobe-cli/tests/goldens/lifecycle_session.jsonl")
 
 
@@ -41,23 +39,22 @@ def pad_first_line(data, content_len, terminator=b"\n"):
 
 class StreamReplay(unittest.TestCase):
     def test_control_single_session(self):
-        # The demo session ended PARTIAL; the import has no session_start.
-        for file, code in ((DEMO, 3), (IMPORT, 0)):
-            data = file.read_bytes()
-            p = replay(data)
-            self.assertEqual(p.returncode, code, p.stderr)
-            session = json.loads(data.splitlines()[0])["session_id"]
-            self.assertIn(session.encode(), p.stdout)
+        data = DEMO.read_bytes()
+        p = replay(data)
+        self.assertEqual(p.returncode, 3, p.stderr)  # It ended PARTIAL.
+        session = json.loads(data.splitlines()[0])["session_id"]
+        self.assertIn(session.encode(), p.stdout)
 
     def test_independent_sessions_cannot_share_one_summary(self):
-        # Both unmodified fixtures begin at time 0. Concatenation is ordered.
-        p = replay(IMPORT.read_bytes() + DEMO.read_bytes())
+        first = DEMO.read_bytes()
+        session = json.loads(first.splitlines()[0])["session_id"]
+        other = session[:-1] + ("0" if session[-1] != "0" else "1")
+        p = replay(first + first.replace(session.encode(), other.encode()))
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertFalse(p.stdout)
         self.assertIn(b"session", p.stderr.lower())
-        for file in (IMPORT, DEMO):
-            session = json.loads(file.read_bytes().splitlines()[0])["session_id"]
-            self.assertNotIn(session.encode(), p.stderr)
+        for name in (session, other):
+            self.assertNotIn(name.encode(), p.stderr)
 
     def test_control_repeated_session_clock_reset_is_still_rejected(self):
         p = replay(DEMO.read_bytes() * 2)
@@ -106,16 +103,6 @@ class StreamReplay(unittest.TestCase):
         self.assertFalse(p.stdout)
         self.assertIn(b"finding(s)", p.stderr)
         self.assertNotIn(b"exceeds 1048576", p.stderr)
-
-    def test_declared_workload_v1_over_budget_refuses_too_large(self):
-        compact = (json.dumps(json.loads(V1.read_bytes())) + "\n").encode()
-        self.assertIn(b"kryprobe.workload-report.v1", compact.splitlines()[0])
-        payload = compact + b"0" * (1_048_577 - len(compact) + 1024)
-        self.assertGreater(len(payload), 1_048_577)
-        p = replay(payload)
-        self.assertEqual(p.returncode, 2, p.stderr)
-        self.assertFalse(p.stdout)
-        self.assertIn(b"exceeds 1048576", p.stderr)
 
     def test_overlong_first_line_refuses_line_too_large(self):
         p = replay(b"y" * (1_048_576 + 100))

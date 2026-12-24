@@ -5,10 +5,9 @@
 Python standard library only. Staged files are presented read-only at Cargo's
 compiled-in fixture paths inside a private mount namespace. No source or host
 mount is replaced. Build failures, missing bodies and unexplained skips fail.
-Skips are accepted only from the documented env-gate allowlists
-(ENV_GATED_BODIES, plus SELFTEST_ENV_GATED_BODIES for the selftest
-support bodies), each with its exact loud marker; those bodies report
-ENV_GATED_SKIP (recorded in results/summary counts, never silent).
+Skips are accepted only from the documented allowlist (ENV_GATED_BODIES),
+each with its exact loud marker; those bodies report ENV_GATED_SKIP
+(recorded in results/summary counts, never silent).
 """
 import argparse
 import collections
@@ -51,7 +50,7 @@ EXPECTED = {
         "p2w_gated_sigint_post_live", "p2w_gated_workload",
         "p2w_ungated_control"],
     ("kryprobe-cli", "cli_bpf_e2e"): [
-        "selftest_bpf_clean_partial_or_denied", "selftest_token_smoke_needs_root"],
+        "selftest_bpf_clean_partial_or_denied"],
     ("kryprobe-cli", "cli_e2e"): [
         "watch_live_proves_traffic_case", "report_live_proves_json_case",
         "check_live_violation_exit10_case", "check_live_clean_exit3_inconclusive_case"],
@@ -97,9 +96,6 @@ EXPECTED = {
     ("kryprobe-privilege", "kryprobe_privilege"): [
         "kcrypto_backend::tests::finish_session_quiescent_under_hammer_freezes_terminal",
     ],
-    ("kryprobe-privilege", "token_plumbing"): [
-        "smoke", "token_path_allowlist_denies_unlisted_object",
-        "refused_gate_matches_live_oracle"],
     ("kryprobe-testkit", "guest_ledger"): ["guest_ledger_matches_scenario_contract"],
 }
 LAB_SUITE = ("kryprobe-testkit", "guest_ledger")
@@ -111,7 +107,6 @@ LIFECYCLE_SUITE = ("kryprobe-privilege", "kcrypto_tfm_lifecycle")
 OBJECTS = ("spine.bpf.o", "kcrypto.bpf.o", "kcrypto-lifecycle.bpf.o")
 # For the CLI, which also looks in ../kryprobe-bpf.
 CLI_OBJECT_DIRS = ("stage/kryprobe-bpf", "stage/debug/kryprobe-bpf")
-NONROOT_BODY = ("kryprobe-cli", "cli_bpf_e2e", "selftest_token_smoke_needs_root")
 # The cargo-test path that runs `selftest bpf --calls`: accounted
 # partials accepted inside it must re-verify from its log (fail closed
 # on divergence) and land in summary.json like the direct body.
@@ -192,18 +187,6 @@ ENV_GATED_BODIES = {
      "lifecycle_canary_extended_markers"): (
         "keyutils-working-pkey", "afalg-rng-std",
         "afalg-aead-gcm"),
-    ("kryprobe-privilege", "token_plumbing", "smoke"): (
-        "kernel-6.9-token", "token-mint-refused"),
-    ("kryprobe-privilege", "token_plumbing",
-     "token_path_allowlist_denies_unlisted_object"): (
-        "kernel-6.9-token", "token-mint-refused"),
-}
-# F-C3 selftest support bodies (same marker shape, gated in
-# `selftest_verdict` below): the version-gated producer exits 4
-# (`unavailable`), so the marker is accepted ONLY at exit 4 — exit 0
-# with a marker, or exit 4 without one, still FAILs.
-SELFTEST_ENV_GATED_BODIES = {
-    "selftest-token-smoke": ("kernel-6.9-token", "token-mint-refused"),
 }
 ENV_GATE_DOC = "docs/lane-environment.md"
 _CANCEL_REQUESTED = False
@@ -494,34 +477,22 @@ def env_gate_markers(key, body):
             for prereq in ENV_GATED_BODIES.get((*key, body), ())]
 
 
-def selftest_env_gate_markers(name):
-    """The loud env-gate markers an allowlisted selftest body may print.
-
-    Complete marker lines (tier-2 I2), like `env_gate_markers`.
-    """
-    if name is None:
-        return []
-    return [f"SKIP (env-gated): {name} requires {prereq}; see {ENV_GATE_DOC}"
-            for prereq in SELFTEST_ENV_GATED_BODIES.get(name, ())]
-
-
 def _env_gate_line(output, body, markers):
-    """First allowlisted marker matched by a COMPLETE line, else (None, None).
+    """The first COMPLETE line that is an allowlisted marker, else None.
 
     Tier-2 I2: a bare substring lets a prereq extension
-    (`kernel-6.9-token-disabled`) or a doc-path mutation
+    (`bpftrace-disabled`) or a doc-path mutation
     (`lane-environment.md.bak`) gate. A line matches only when it IS
     the marker, or the marker under the known libtest pretty prefix
     (`test <body> ... `, same body — observed on fedora). Returns the
-    (marker, line) pair: the caller strips the complete matched LINE
-    for the skip-free residual check (tier-2 J3), and reads the
-    marker's prereq for the receipt rule (tier-2 J4).
+    matched line, which the caller strips for the skip-free residual
+    check (tier-2 J3).
     """
     for line in output.splitlines():
         for marker in markers:
             if line == marker or line == f"test {body} ... {marker}":
-                return marker, line
-    return None, None
+                return line
+    return None
 
 
 def _strip_first_line(output, line):
@@ -542,55 +513,6 @@ def _strip_first_line(output, line):
     return "\n".join(lines)
 
 
-# R-AC1 refusal receipt (tier-2 J4): the exact producer proof lines
-# (`token::refused::MintRefusal` rendering). The syscall-results line
-# is fully exact (the gate fires ONLY on product+oracle
-# `token-create EPERM`, errno 1); the guest-profile line pins every
-# fixed field and constrains the variable ones to their producer
-# shapes (`GuestProfile::collect` + `ID_MAP`).
-_REFUSED_SYSCALLS_LINE = ("token mint refused: product token token-create: errno 1; "
-                         "oracle token token-create: errno 1")
-_REFUSED_GUEST_RE = re.compile(
-    r"^token mint refused: guest kernel \S+ fips=(?:0|1|unknown) "
-    r"selinux=(?:enforcing|permissive|disabled|unknown) euid=\d+ "
-    r"cap_eff=(?:[0-9a-fA-F]+|unknown) context=\S+ maps=0 65534 1$")
-
-
-def _marker_needs_refused_receipt(marker):
-    """True when `marker` gates on `token-mint-refused` (tier-2 J4)."""
-    return "requires token-mint-refused;" in marker
-
-
-def _refused_receipt_present(output, body):
-    """Both R-AC1 proof lines present as complete lines, else False.
-
-    Tier-2 J4: the syscall-results line and the guest-profile line
-    must each match whole, bare or under the known libtest pretty
-    prefix (`test <body> ... `, same body — the harness prefix lands
-    on the first proof line of lane bodies, see the el9 logs). A
-    same-body prefix on either line is accepted; any other framing,
-    a wrong-body prefix, or a mutated field fails.
-    """
-    prefix = f"test {body} ... "
-    syscall_seen = False
-    guest_seen = False
-    for line in output.splitlines():
-        text = line[len(prefix):] if line.startswith(prefix) else line
-        if text == _REFUSED_SYSCALLS_LINE:
-            syscall_seen = True
-        elif _REFUSED_GUEST_RE.match(text):
-            guest_seen = True
-    return syscall_seen and guest_seen
-
-
-def _marker_receipt_ok(marker, output, body):
-    """Tier-2 J4: the `token-mint-refused` marker gates ONLY with its
-    refusal receipt (both syscall results + guest profile) on the
-    log; every other prereq is receipt-free (unchanged)."""
-    return (not _marker_needs_refused_receipt(marker)
-            or _refused_receipt_present(output, body))
-
-
 def body_verdict(code, output, key=None, body=None):
     summaries = re.findall(
         r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured; \d+ filtered out; finished in .+$",
@@ -603,12 +525,9 @@ def body_verdict(code, output, key=None, body=None):
     # Complete-line match (tier-2 I2): libtest pretty framing prefixes
     # the body's line ("test <body> ... <marker>"), so that one shape
     # is allowed — everything besides the exact marker must still be
-    # skip-free. Line-exact residual strip (tier-2 J3) + the refused
-    # receipt rule (tier-2 J4: `token-mint-refused` gates only with
-    # both syscall results + the guest profile on the log).
-    marker, line = _env_gate_line(output, body, env_gate_markers(key, body))
-    if (marker is not None and not skipped(_strip_first_line(output, line))
-            and _marker_receipt_ok(marker, output, body)):
+    # skip-free. Line-exact residual strip (tier-2 J3).
+    line = _env_gate_line(output, body, env_gate_markers(key, body))
+    if line is not None and not skipped(_strip_first_line(output, line)):
         return "ENV_GATED_SKIP"
     return "FAIL"
 
@@ -933,34 +852,20 @@ def committed_prefix(out, results):
     return []
 
 
-def selftest_verdict(code, output, name, calls):
-    """Verdict for the `selftest-*` support bodies.
+def selftest_verdict(code, output, calls):
+    """Verdict for the `selftest-bpf` support body.
 
-    Exit 0 passes when skip-free. `selftest-bpf` exit 3 passes only for
+    Exit 0 passes when skip-free. Exit 3 passes only for
     a fully-accounted partial (P7/T12: receipted coverage gaps are not
     defects): `partial_receipt` must re-derive full accounting from
-    the entries line against `calls`. An allowlisted selftest body
-    (SELFTEST_ENV_GATED_BODIES) printing its exact env-gate marker
-    reports ENV_GATED_SKIP, but ONLY at exit 4 with a skip-free
-    residual — the producer prints the marker only on its
-    `unavailable` path, so any other exit with the marker fails
-    closed. The residual strip removes only the complete matched line
-    (tier-2 J3), and the `token-mint-refused` marker additionally
-    requires its refusal receipt on the log (tier-2 J4). Everything
-    else — defects, marker/exit mismatches, unparsable logs, skips at
-    any exit, other bodies — fails closed.
+    the entries line against `calls`. Everything else — defects,
+    unparsable logs, skips at any exit — fails closed.
     """
-    marker, line = _env_gate_line(output, name, selftest_env_gate_markers(name))
-    if marker is not None:
-        if (code == 4 and not skipped(_strip_first_line(output, line))
-                and _marker_receipt_ok(marker, output, name)):
-            return "ENV_GATED_SKIP"
-        return "FAIL"
     if skipped(output):
         return "FAIL"
     if code == 0:
         return "PASS"
-    if code == 3 and name == "selftest-bpf" and partial_receipt(output, calls):
+    if code == 3 and partial_receipt(output, calls):
         return "PASS"
     return "FAIL"
 
@@ -1935,7 +1840,6 @@ def prepare(root, out, cargo, traffic_generator):
         "source": before, "host_debug": str(host_debug), "artifacts": selected,
         "sha256": hashes, "prepared_kernel": os.uname().release,
         "traffic_generator_source": str(traffic_generator),
-        "prepared_uid": os.getuid(), "prepared_gid": os.getgid(),
         "tools": {"python": sys.version,
                   "cargo": _check_output_cancel([cargo, "--version"], cwd=root, env=env, text=True).strip(),
                   "rustc": _check_output_cancel(["rustc", "--version"], cwd=root, env=env, text=True).strip()},
@@ -2171,16 +2075,6 @@ def execute(out, lock_path, parent_mount_ns, calls, manifest_sha256=None):
                     log = logs / f"{key[0]}-{key[1]}-{safe_body}.log"
                     command = [str(runtime / row["staged"]), "--ignored", "--exact", body,
                                "--nocapture", "--test-threads=1", "--format", "pretty"]
-                    uid, gid = 0, 0
-                    if (*key, body) == NONROOT_BODY:
-                        uid = manifest["prepared_uid"] or 65534
-                        gid = manifest["prepared_gid"] or 65534
-                        command = ["setpriv", "--reuid", str(uid), "--regid", str(gid), "--clear-groups",
-                                   "--inh-caps=-all", "--ambient-caps=-all", "--", sys.executable, "-I", "-c",
-                                   "import os,sys,json; "
-                                   f"assert os.geteuid()=={uid} and os.getegid()=={gid}; "
-                                   "print(json.dumps({'runner_identity':{'euid':os.geteuid(),'egid':os.getegid()}}),flush=True); "
-                                   "os.execv(sys.argv[1],sys.argv[1:])", *command]
                     code, timed_out, captured = run_logged(command, log, 180, cwd=root, env=env)
                     output = decode_body_log(captured)
                     status = body_verdict(code, output, key, body)
@@ -2189,24 +2083,22 @@ def execute(out, lock_path, parent_mount_ns, calls, manifest_sha256=None):
                         if accepted is not None:
                             result["accepted_partial"] = accepted
                     result.update(status=status,
-                                  exit=code, timed_out=timed_out, euid=uid, egid=gid, log=str(log.relative_to(out)))
+                                  exit=code, timed_out=timed_out, log=str(log.relative_to(out)))
                 results.append(result)
                 dump(out / "results.json", results)
                 _say(f"sudo-lane: {key[0]}/{key[1]}::{body}: {result['status']}")
-        for name, args in [("selftest-bpf", ["selftest", "bpf", "--calls", str(calls)]),
-                           ("selftest-token-smoke", ["selftest", "token-smoke"])]:
-            log = logs / f"{name}.log"
-            code, timed_out, captured = run_logged([str(cli), *args], log, 180, cwd=root, env=env)
-            output = decode_body_log(captured)
-            status = selftest_verdict(code, output, name, calls)
-            result = {"test": name, "status": status, "exit": code,
-                      "timed_out": timed_out, "log": str(log.relative_to(out))}
-            if status == "PASS" and code == 3 and name == "selftest-bpf":
-                accepted = partial_receipt(output, calls)
-                if accepted is not None:
-                    result["accepted_partial"] = accepted
-            results.append(result)
-            dump(out / "results.json", results)
+        log = logs / "selftest-bpf.log"
+        code, timed_out, captured = run_logged([str(cli), "selftest", "bpf", "--calls", str(calls)], log, 180, cwd=root, env=env)
+        output = decode_body_log(captured)
+        status = selftest_verdict(code, output, calls)
+        result = {"test": "selftest-bpf", "status": status, "exit": code,
+                  "timed_out": timed_out, "log": str(log.relative_to(out))}
+        if status == "PASS" and code == 3:
+            accepted = partial_receipt(output, calls)
+            if accepted is not None:
+                result["accepted_partial"] = accepted
+        results.append(result)
+        dump(out / "results.json", results)
         verify_stage(runtime, manifest)
         dump(out / "results.json", results)
         counts = dict(collections.Counter(result["status"] for result in results))
@@ -2415,7 +2307,7 @@ def execute(out, lock_path, parent_mount_ns, calls, manifest_sha256=None):
     lane_bodies = sum(len(names) for names in EXPECTED.values()) - lab_bodies - vng_bodies
     try:
         dump(out / "summary.json", {"counts": counts, "exit": code, "expected_bodies": lane_bodies,
-                                    "root_bodies": lane_bodies - 1, "nonroot_bodies": 1, "other_lane_bodies": lab_bodies + vng_bodies,
+                                    "other_lane_bodies": lab_bodies + vng_bodies,
                                     "accepted_partials": summarize_partials(results), "complete": True})
     except BaseException as error:
         # A failed complete dump must not leave a finished

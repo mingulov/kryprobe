@@ -50,7 +50,6 @@ pub(crate) struct Request<'a> {
     /// Text for people instead of JSON lines.
     pub(crate) human: bool,
     pub(crate) out: Option<&'a Path>,
-    pub(crate) token: Option<&'a Path>,
 }
 
 /// Runs the command; returns its exit code.
@@ -164,7 +163,6 @@ fn configure(
         source: LIVE_SOURCE.to_owned(),
         duration_secs: request.duration_seconds,
         tick_ms: live::DEFAULT_TICK_MS,
-        token: request.token.map(Path::to_owned),
         json_audit: !request.human,
         profile: LifecycleProfile::ApiReturns,
         workload: false,
@@ -176,9 +174,9 @@ fn configure(
     let runtime = crate::runtime_facts::live_runtime();
     live::gate_check("session", &backend.capabilities().required, &runtime)?;
     let plan = live::plan_capture(backend, session, &runtime)?;
-    let (object, token) = live::load_inputs(&cfg)?;
+    let object = live::load_inputs(&cfg)?;
     let capacity = live::context_capacity(false, kryprobe_privilege::mapops::possible_cpus().ok());
-    concrete.stage_session_inputs(object, token);
+    concrete.stage_session_inputs(object);
     concrete.stage_context_capacity(capacity);
     let mut budget = BudgetManager::new(PlanBudget::open());
     live::note_attaching();

@@ -179,7 +179,6 @@ fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(secs),
         tick_ms: 500,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,

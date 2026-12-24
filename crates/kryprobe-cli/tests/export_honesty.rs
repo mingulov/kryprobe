@@ -440,27 +440,3 @@ fn stream_that_lost_a_record_is_not_complete() {
     assert_eq!(code, Some(3), "{stderr}");
     assert!(stderr.contains("damaged: record numbers"), "{stderr}");
 }
-
-/// A real base-emitted import shell (retired `import` output, kept
-/// as the report fixture) still replays clean through `report FILE`:
-/// exit 0, one record, unknown kind structurally accepted.
-#[test]
-fn base_emitted_import_shell_replays_clean() {
-    let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../kryprobe-report/tests/fixtures/import-shell-v1.jsonl");
-    assert!(fixture.is_file(), "base-emitted fixture exists");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kryprobe"))
-        .args(["report", fixture.to_str().expect("utf-8")])
-        .output()
-        .expect("spawn kryprobe");
-    assert!(
-        output.status.success(),
-        "report exits 0: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let summary = String::from_utf8(output.stdout).expect("utf-8");
-    assert!(
-        summary.contains("session session:import: 1 records"),
-        "one historical record replays:\n{summary}"
-    );
-}

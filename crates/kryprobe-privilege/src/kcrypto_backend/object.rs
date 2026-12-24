@@ -218,25 +218,20 @@ fn verify_object_with_policy(
 ) -> Result<(), String> {
     if elevated && objects.is_empty() && legacy.is_empty() && !allow_unpinned {
         return Err(String::from(
-            "unpinned BPF object refused while elevated or delegated; debug builds may opt in with KRYPROBE_ALLOW_UNPINNED=1",
+            "unpinned BPF object refused while elevated; debug builds may opt in with KRYPROBE_ALLOW_UNPINNED=1",
         ));
     }
     verify_object_for_profile(name, bytes, objects, legacy)
 }
 
-/// Check the same profile policy at the loader boundary, including
-/// delegated loads whose process has no effective BPF capabilities.
-pub(crate) fn verify_runtime_object(
-    name: &str,
-    bytes: &[u8],
-    delegated: bool,
-) -> Result<(), String> {
+/// Check the same profile policy at the loader boundary.
+pub(crate) fn verify_runtime_object(name: &str, bytes: &[u8]) -> Result<(), String> {
     verify_object_with_policy(
         name,
         bytes,
         PINNED_OBJECTS,
         PINNED_DIGESTS,
-        delegated || crate::elevate::process_is_elevated(),
+        crate::elevate::process_is_elevated(),
         dev_unpinned_opt_in(
             cfg!(debug_assertions),
             std::env::var("KRYPROBE_ALLOW_UNPINNED").ok().as_deref(),
@@ -380,7 +375,7 @@ fn resolve_object(file_name: &'static str) -> Result<(ObjectOrigin, Vec<u8>), Ob
         ) {
             // Same name-bound runtime check used by the file-backed loader.
             // Embedding in an unpinned or legacy flat-pin binary is forbidden at build time.
-            verify_runtime_object(file_name, bytes, false).map_err(|detail| ObjectLocateError {
+            verify_runtime_object(file_name, bytes).map_err(|detail| ObjectLocateError {
                 env_dir: None,
                 misses: vec![LocateMiss {
                     candidate: PathBuf::from(format!("embedded:{file_name}")),

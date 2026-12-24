@@ -24,7 +24,7 @@ before reading the rest.
   needs a lane re-run before it is trusted).
 - `caps`: the process has no BPF capability. `token status` says
   whether the binary lost its file caps (see cap-loss recovery
-  below) or the token pin is unusable (see token recovery).
+  below).
 - `btf`: `/sys/kernel/btf/vmlinux` is missing or unreadable.
   The host needs BTF enabled (kernel built with
   `CONFIG_DEBUG_INFO_BTF`, BTF readable by the kryprobe user).
@@ -89,14 +89,6 @@ is unpinned on a pinned build:
 3. Reinstall from the release bundle, re-mint, re-verify with
    `doctor`, and compare digests against the release evidence
    before returning the host to service.
-
-## Token recovery
-
-`token status` reports the selected pin candidate without privilege.
-Pinned-token capture is unqualified on the supported upstream kernels;
-omit `--token` and use the documented file-capability deployment. An
-unusable `KRYPROBE_TOKEN` candidate is shown in diagnostics and may
-fall back to file capabilities.
 
 ## Rollback unit (4B-M1)
 

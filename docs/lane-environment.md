@@ -3,9 +3,9 @@
 
 Minimal reproducible spec for the lanes that need BPF capability:
 `cargo xtask test bpf`, the sudo `#[ignore]`d suites, and `selftest
-bpf` / `selftest token-smoke`. Until a container/VM image is built
-from this spec, reproduce lanes on any host meeting it — and record
-deviations in the lane evidence.
+bpf`. Until a container/VM image is built from this spec, reproduce
+lanes on any host meeting it — and record deviations in the lane
+evidence.
 
 ## Host
 
@@ -43,20 +43,16 @@ deviations in the lane evidence.
 
 ## Test-body prerequisites (env-gated, F-C3)
 
-Twenty-seven lane bodies need host prerequisites beyond root +
+Twenty-five lane bodies need host prerequisites beyond root +
 BTF (three `canary_gate`, four `p2bc_session`, one `p2d_live`,
 seven `p2w_report`, two `live_k5`, two `kcrypto_agg`, five
-`kcrypto_canary`, one `kcrypto_tfm_lifecycle`, two
-`token_plumbing`), plus the `selftest-token-smoke` support body.
+`kcrypto_canary`, one `kcrypto_tfm_lifecycle`).
 When a prerequisite is missing
 the body skips LOUDLY — it prints `SKIP (env-gated): <body> requires
 <prereq>; see docs/lane-environment.md` and exits 0 with its
-1-passed summary (`selftest-token-smoke` exits 4 `unavailable`,
-keeping its CLI contract — the runner accepts its marker only at
-exit 4). The sudo runner accepts ONLY these bodies' markers, one
-exact marker per (body, prereq)
-(`scripts/sudo_lane.py::ENV_GATED_BODIES` and
-`SELFTEST_ENV_GATED_BODIES`); any other skip text, on any body,
+1-passed summary. The sudo runner accepts ONLY these bodies' markers,
+one exact marker per (body, prereq)
+(`scripts/sudo_lane.py::ENV_GATED_BODIES`); any other skip text, on any body,
 still FAILs. The lane never installs prerequisites (no
 shared-machine mutation); operators satisfy them out of band.
 
@@ -139,77 +135,6 @@ shared-machine mutation); operators satisfy them out of band.
   decrypt delta to one algorithm). Without the object the body
   env-skips. The body refuses to touch a pre-loaded `pcspkr`
   module and removes only what it loaded.
-- `smoke` and `token_path_allowlist_denies_unlisted_object`
-  (`token_plumbing`) require `kernel-6.9-token`: a kernel with BPF
-  token delegation. The gate is a capability probe, NOT a release
-  comparison: each body attempts the real mint path and env-skips
-  ONLY on its definitive absence signal — the `token-create` step
-  failing `EINVAL` on an unknown command (confirmed three ways: an
-  invalid-fd retry still draws `EINVAL`, a known-good command
-  proves other-command dispatch runs, and a NULL-attr
-  `BPF_TOKEN_CREATE` draws `EFAULT`, proving this command's
-  dispatch genuinely reached the kernel body rather than a
-  command-selective filter). NO `fsconfig` outcome skips: an
-  unknown delegation key and unparseable delegation values draw the
-  identical `EINVAL`, so the delegation half always reports loud
-  stages (`fsconfig-value`, `fsconfig-ambiguous`,
-  `fsconfig-unproven`). Value-parse, FD-validation, and
-  seccomp-shaped `EINVAL` report loud stages, never skip; the log
-  carries the stage and errno as proof.
-  Backports count: RHEL 9.6+ ships token delegation on Linux 5.14,
-  so those kernels RUN the bodies. Any other mint outcome —
-  `ENOSYS` (ambiguous: seccomp can also produce it), userns/mount
-  failures, other errnos — fails loud, never skips. The one
-  exception is a `token-create EPERM` confirmed by the matched live
-  oracle, which env-skips under the separate `token-mint-refused`
-  prerequisite below. No gate branches on a release string — the
-  refusal proof records it, but an unreadable release renders
-  `unknown` and can neither skip nor block: the probes run
-  unconditionally. Nothing to install; run the lane on a
-  token-capable host to execute them. (The `kernel-6.9-token` token
-  name is historic — 6.9 is where upstream gained delegation — and
-  stays pinned as the classifier marker.)
-  KNOWN LIMITATION (accepted residual per codex ruling R-AC2): on a
-  token-capable kernel, a command-selective LSM that returns `EINVAL`
-  for both the real `BPF_TOKEN_CREATE` call and its invalid-fd retry
-  — while `BPF_MAP_GET_NEXT_ID` remains callable and the NULL probe
-  returns pre-hook `EFAULT` — produces a false `ENV_GATED_SKIP`.
-  No supported lane has an identified instance of that denial
-  (standard LSM denials are `EACCES`/`EPERM` and stay loud), and the
-  probes produce the same observations on a genuinely token-less
-  kernel, so the shapes cannot be distinguished without audit
-  scraping.
-- `smoke` and `token_path_allowlist_denies_unlisted_object`
-  (`token_plumbing`) require `token-mint-refused` on kernels that
-  HAVE delegation but refuse the child-userns mint. The reported
-  profile is Rocky 9.9 (kernel 5.14.0-741.22.1.el9_9, FIPS mode,
-  SELinux Enforcing): the delegation `fsconfig` half is accepted,
-  yet `BPF_TOKEN_CREATE` answers `EPERM` for every minter
-  identity. The gate fires ONLY when the product reaches
-  `BPF_TOKEN_CREATE` and receives `EPERM`, AND an independent live
-  oracle in the SAME run — a separately-implemented raw split-flow
-  mint (fresh child userns, same `"0 65534 1"` id maps, same setuid
-  drop to in-ns root, same delegated-bpffs configure + mount, same
-  mint arguments, same process creds/caps/SELinux context; own
-  transport, protocol, and syscall sites, so a shared setup defect
-  cannot confirm a skip) — also fails `token-create` + `EPERM`.
-  Oracle success, any other oracle errno, or an inconclusive oracle
-  leaves the product failure LOUD, as do setup failures (missing
-  fixtures) and post-mint failures (worker exit, leaks, axes
-  mismatch — the oracle never runs for those). The log carries both
-  syscall results plus the guest profile (kernel release, FIPS,
-  SELinux mode, caller context), and the classifier accepts the
-  marker ONLY with that full refusal receipt on the log — a marker
-  without the receipt fails. These legs report `ENV_GATED_SKIP`,
-  excluded from the token pass count — never `PASS`. Nothing to
-  install; run the lane on a mint-capable host to execute them.
-  (The vendor-kernel refusal cause remains open per codex ruling
-  R-AC1.)
-- `selftest-token-smoke` requires `kernel-6.9-token` (the same
-  probe-based property as the `token_plumbing` bodies) and
-  `token-mint-refused` (the same oracle rule); exit 4 with the
-  marker instead of exit 0, keeping the selftest `unavailable`
-  contract.
 
 ## What is NOT pinned (ambient, record in evidence)
 

@@ -373,27 +373,10 @@ fn doctor_json_shape_case() {
 
 #[test]
 fn token_status_case() {
-    // K5: read-only and unprivileged; the built binary carries no
-    // file caps, and the pin line determines the exit on this host.
+    // The built binary carries no file capabilities.
     let output = run(&["token", "status"]);
-    let stdout = stdout_of(&output);
-    assert!(
-        stdout.contains("caps: none not-effective"),
-        "caps line: {stdout:?}"
-    );
-    let pin_usable = match stdout.lines().find(|line| line.starts_with("pin: ")) {
-        Some(line) if line.starts_with("pin: present token-verified") => true,
-        Some(line)
-            if line.starts_with("pin: present unreadable")
-                || line.starts_with("pin: present unverified")
-                || line.starts_with("pin: absent unreadable")
-                || line.starts_with("pin: unknown") =>
-        {
-            false
-        }
-        other => panic!("unexpected pin line {other:?}: {stdout:?}"),
-    };
-    assert_eq!(output.status.code(), Some(if pin_usable { 0 } else { 3 }));
+    assert_eq!(stdout_of(&output), "caps: none not-effective\n");
+    assert_eq!(output.status.code(), Some(3));
     // Missing target reports with a reason and inconclusive status.
     let output = run(&["token", "status", "--bin", "/nonexistent-k5-zzz"]);
     assert_eq!(output.status.code(), Some(3));
@@ -402,39 +385,6 @@ fn token_status_case() {
     let output = run(&["token"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr_of(&output).contains("usage:"));
-}
-
-#[test]
-fn token_diagnostics_name_the_environment_candidate() {
-    let scratch = kryprobe_testkit::TempDir::named("token-env-diagnostics").unwrap();
-    let pin = scratch.path().join("not-a-token");
-    std::fs::write(&pin, b"not a token").unwrap();
-    let status = Command::new(kryprobe())
-        .args(["token", "status"])
-        .env("KRYPROBE_TOKEN", &pin)
-        .output()
-        .unwrap();
-    let status_text = stdout_of(&status);
-    assert!(
-        status_text.contains(&pin.display().to_string()),
-        "{status_text}"
-    );
-    let doctor = Command::new(kryprobe())
-        .args(["doctor", "--json"])
-        .env("KRYPROBE_TOKEN", &pin)
-        .output()
-        .unwrap();
-    let doc: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
-    let row = doc["probes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["name"] == "token_delegated")
-        .unwrap();
-    assert!(
-        row.to_string().contains(&pin.display().to_string()),
-        "{row}"
-    );
 }
 
 #[test]
@@ -538,19 +488,6 @@ fn report_invalid_case() {
     assert_eq!(output.status.code(), Some(2));
     let output = run(&["report"]);
     assert_eq!(output.status.code(), Some(2));
-}
-
-#[test]
-fn stub_commands_case() {
-    for sub in ["plan", "observe", "run"] {
-        let output = run(&[sub, "--anything", "goes"]);
-        assert_eq!(output.status.code(), Some(4), "sub {sub}");
-        assert!(
-            stderr_of(&output).contains("unsupported-in-thin-spine"),
-            "sub {sub}: {}",
-            stderr_of(&output)
-        );
-    }
 }
 
 #[test]
@@ -710,8 +647,7 @@ fn parser_selftest_case() {
             out: Some(_)
         }
     ));
-    let args = parsed(&["kryprobe", "selftest", "token-smoke"]).expect("token");
-    assert!(matches!(args.command, CliCommand::SelftestToken));
+    assert!(parsed(&["kryprobe", "selftest", "token-smoke"]).is_err());
     assert!(parsed(&["kryprobe", "selftest"]).is_err());
     assert!(parsed(&["kryprobe", "selftest", "bogus"]).is_err());
     assert!(parsed(&["kryprobe", "selftest", "bpf", "--calls", "0"]).is_err());
@@ -1958,15 +1894,11 @@ fn check_live_clean_exit3_inconclusive_case() {
 }
 
 #[test]
-fn parser_report_stub_case() {
+fn parser_report_case() {
     let args = parsed(&["kryprobe", "report", "f.jsonl"]).expect("report");
     assert!(matches!(args.command, CliCommand::Report { .. }));
     assert!(parsed(&["kryprobe", "report"]).is_err());
     assert!(parsed(&["kryprobe", "report", "a", "b"]).is_err());
-    for sub in ["plan", "observe", "run"] {
-        let args = parsed(&["kryprobe", sub, "--anything"]).expect("stub");
-        assert!(matches!(args.command, CliCommand::Stub { .. }));
-    }
     assert!(parsed(&["kryprobe"]).is_err());
     assert!(parsed(&["kryprobe", "--bogus"]).is_err());
     assert!(parsed(&["kryprobe", "frobnicate"]).is_err());

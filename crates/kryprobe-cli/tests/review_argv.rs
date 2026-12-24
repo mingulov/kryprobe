@@ -156,10 +156,9 @@ fn usage_text(words: &[&str]) -> String {
 }
 
 /// Every single-value flag of the live commands, with a valid value.
-const LIVE_VALUE_FLAGS: [(&str, &str, &str); 25] = [
+const LIVE_VALUE_FLAGS: [(&str, &str, &str); 22] = [
     ("watch", "--source", "kernel-crypto"),
     ("watch", "--duration", "1"),
-    ("watch", "--token", "t"),
     ("watch", "--kcrypto-profile", "api-returns"),
     ("watch", "--filter-pid", "1"),
     ("watch", "--filter-uid", "1"),
@@ -169,7 +168,6 @@ const LIVE_VALUE_FLAGS: [(&str, &str, &str); 25] = [
     ("watch", "--workload-metadata", "m"),
     ("report", "--source", "kernel-crypto"),
     ("report", "--duration", "1"),
-    ("report", "--token", "t"),
     ("report", "--format", "human"),
     ("report", "--kcrypto-profile", "api-returns"),
     ("report", "--filter-pid", "1"),
@@ -180,7 +178,6 @@ const LIVE_VALUE_FLAGS: [(&str, &str, &str); 25] = [
     ("report", "--workload-metadata", "m"),
     ("check", "--source", "kernel-crypto"),
     ("check", "--duration", "1"),
-    ("check", "--token", "t"),
     ("check", "--kcrypto-profile", "api-returns"),
 ];
 
@@ -212,7 +209,13 @@ fn an_option_is_never_taken_as_a_value() {
     for words in [
         &["report", "--system", "--out", "--exclude-selftest"][..],
         &["report", "--system", "--filter-comm", "--expose-stack-ips"],
-        &["watch", "--system", "--token", "--duration", "5"],
+        &[
+            "watch",
+            "--system",
+            "--workload-metadata",
+            "--duration",
+            "5",
+        ],
         &["check", "--system", "--policy", "--duration", "5"],
         &["selftest", "synthetic", "--out", "--out"],
         &["selftest", "bpf", "--out", "--calls", "3"],

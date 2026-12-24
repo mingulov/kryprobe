@@ -40,8 +40,6 @@ use kryprobe_core::kcrypto::{
 };
 use kryprobe_core::plan::{CapabilityRequirements, OffsetProbe};
 use kryprobe_core::workload::ContextIdentity;
-use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -60,11 +58,10 @@ pub static LIFECYCLE_CAPABILITIES: BackendCapabilities = BackendCapabilities {
 };
 
 /// Staged bring-up inputs (H1(b) twin of the aggregate staging): the
-/// live session stages the already-read object bytes + token so
+/// live session stages the already-read object bytes so
 /// `configure` skips the locator re-read.
 struct StagedLifecycle {
     object: Option<Vec<u8>>,
-    token: Option<File>,
 }
 
 /// The lifecycle backend: one sensor owner behind the frozen trait.
@@ -103,24 +100,20 @@ impl LifecycleBackend {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(None),
-            staged: Mutex::new(StagedLifecycle {
-                object: None,
-                token: None,
-            }),
+            staged: Mutex::new(StagedLifecycle { object: None }),
             decoded: AtomicUsize::new(0),
             output_omissions: AtomicU64::new(0),
         }
     }
 
-    /// Stages the already-read object bytes + optional token (the live
+    /// Stages the already-read object bytes (the live
     /// session calls this before `configure`; never redefines it).
-    pub fn stage_session_inputs(&self, object: Vec<u8>, token: Option<File>) {
+    pub fn stage_session_inputs(&self, object: Vec<u8>) {
         let mut staged = self
             .staged
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         staged.object = Some(object);
-        staged.token = token;
     }
 
     /// Drains staged inputs (empty unless staged since the last drain).
@@ -131,7 +124,6 @@ impl LifecycleBackend {
             .unwrap_or_else(|poison| poison.into_inner());
         StagedLifecycle {
             object: staged.object.take(),
-            token: staged.token.take(),
         }
     }
 
@@ -1096,21 +1088,19 @@ impl Backend for LifecycleBackend {
             }
         }
         // Staged inputs win (the live session stages the already-read
-        // object bytes + token); else the direct path locates the
-        // lifecycle object with no token. `staged` stays alive across
-        // the load so the borrowed token fd cannot close mid-bring-up.
+        // object bytes); else the direct path locates the lifecycle
+        // object.
         let staged = self.take_staged_inputs();
         let object_bytes = match staged.object {
             Some(bytes) => bytes,
             None => lifecycle_object_bytes()?,
         };
-        let token_fd = staged.token.as_ref().map(File::as_raw_fd);
         // May fail typed (incl. cross-profile SessionBusy from the
         // process guard inside bring_up — mapped like every other
         // ConfiguredError; bring_up is all-or-nothing so a failure
         // stashes nothing).
-        let (sensor, points) = LifecycleSensor::bring_up(&object_bytes, token_fd)
-            .map_err(configured_error_to_backend)?;
+        let (sensor, points) =
+            LifecycleSensor::bring_up(&object_bytes).map_err(configured_error_to_backend)?;
         // L6 loser (the aggregate idiom): a racing configure for this
         // generation already stashed — drop ours (sensor + guard),
         // report success, never double-charge.

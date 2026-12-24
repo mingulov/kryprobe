@@ -42,7 +42,6 @@ use kryprobe_core::ids::PlanGeneration;
 use kryprobe_core::plan::TargetScope;
 use kryprobe_core::program::ProgramId;
 use kryprobe_core::{GenerationGuard, LinkGroup};
-use std::os::fd::RawFd;
 
 /// Attached lifecycle sensor: loaded maps/programs + one tracing link
 /// per required edge. Dropping detaches (RAII links) and releases the
@@ -70,7 +69,6 @@ pub struct ConfiguredLifecycle {
 /// `LLOSS_DISABLED`, counted, never silent.
 pub fn load_lifecycle_configured(
     object_bytes: &[u8],
-    token_fd: Option<RawFd>,
 ) -> Result<(ConfiguredLifecycle, Vec<ConfiguredPoint>), ConfiguredError> {
     let ids = resolve_lifecycle_ids().map_err(ConfiguredError::Resolve)?;
     let table = manifest(LifecycleProfile::RequestLifecycle);
@@ -105,8 +103,8 @@ pub fn load_lifecycle_configured(
             CallbackSiteOutcome::Absent => {}
         }
     }
-    let (loaded, statuses) = load_lifecycle(object_bytes, &entries, &cb_loads, token_fd)
-        .map_err(ConfiguredError::Load)?;
+    let (loaded, statuses) =
+        load_lifecycle(object_bytes, &entries, &cb_loads).map_err(ConfiguredError::Load)?;
     let guard = GenerationGuard {
         generation: PlanGeneration::new(1),
     };

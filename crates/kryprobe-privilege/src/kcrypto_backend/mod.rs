@@ -73,8 +73,6 @@ pub(crate) use snapshot_who::read_kqskip;
 #[cfg(test)]
 pub(crate) use snapshot_who::{fold_vwho, stack_ips_from_bytes};
 
-use std::fs::File;
-use std::os::fd::AsRawFd;
 // 1A-M10: the unit tests stayed in this file, so their imports live
 // here behind cfg(test); production names moved to the phases.
 use crate::bpfloader::ContextCapacity;
@@ -152,13 +150,11 @@ pub struct KCryptoBackend {
 }
 
 /// One-shot bringup inputs staged by the live session (H1(b)/M2): the
-/// already-read object bytes (no third locator read) plus the held
-/// token file (token-only delegation loads through it). Drained
+/// already-read object bytes (no third locator read). Drained
 /// exactly once by the `configure` that loads; empty unless staged.
 #[derive(Default)]
 struct StagedBringup {
     object: Option<Vec<u8>>,
-    token: Option<File>,
     capacity: Option<ContextCapacity>,
 }
 
@@ -198,18 +194,15 @@ impl KCryptoBackend {
     }
 
     /// Stages one-shot bringup inputs for the next loading `configure`
-    /// (H1(b)/M2): live passes its already-read object bytes plus the
-    /// held token file, so `configure` neither re-reads the object
-    /// (M2's third read) nor loads privilege-only (token-only
-    /// delegation works: the single sensor loads through the token).
+    /// (H1(b)/M2): live passes its already-read object bytes, so
+    /// `configure` does not read the object again (M2's third read).
     /// Overwrites any previous staging; drained exactly once.
-    pub fn stage_session_inputs(&self, object: Vec<u8>, token: Option<File>) {
+    pub fn stage_session_inputs(&self, object: Vec<u8>) {
         let mut staged = self
             .staged
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         staged.object = Some(object);
-        staged.token = token;
     }
 
     /// Stages the context-table sizes for the next loading `configure`
@@ -229,7 +222,6 @@ impl KCryptoBackend {
             .unwrap_or_else(|poison| poison.into_inner());
         StagedBringup {
             object: staged.object.take(),
-            token: staged.token.take(),
             capacity: staged.capacity.take(),
         }
     }
@@ -619,16 +611,13 @@ impl Backend for KCryptoBackend {
         })?;
         // Staged inputs win when
         // the live session staged them (H1(b)/M2 — the already-read
-        // bytes skip the locator re-read; the staged token loads
-        // token-only delegations), else the historical direct path:
-        // locate + privileged load. `staged` stays alive across the
-        // load so the borrowed token fd cannot close mid-bring-up.
+        // bytes skip the locator re-read), else the historical direct
+        // path: locate + load.
         let staged = self.take_staged_inputs();
         let bytes = match staged.object {
             Some(bytes) => bytes,
             None => kcrypto_object_bytes()?,
         };
-        let token_fd = staged.token.as_ref().map(File::as_raw_fd);
         // Miss-telemetry labels (M1 Stage 1): sections come from
         // the actually loaded bytes (single parse, no
         // loader-knowledge duplication).
@@ -642,7 +631,7 @@ impl Backend for KCryptoBackend {
         let capacity = staged.capacity.unwrap_or(ContextCapacity::OBJECT);
         let (sensor, miss_baseline) = run_bringup_with_baseline(
             capacity,
-            |capacity| attach_kcrypto(&bytes, token_fd, capacity),
+            |capacity| attach_kcrypto(&bytes, capacity),
             |held: &ConfiguredKcrypto| {
                 let loaded = &held.loaded;
                 snapshot_agg_misses(&loaded.progs, &loaded.starts, &held.links, &miss_sections).ok()
@@ -1905,7 +1894,7 @@ mod tests {
         // (`Resolve`) — so the hammer skips, never fails.
         // `Configure` (production `Internal`), `SessionBusy`, and
         // structural `Load` variants still fail loudly below.
-        let sensor = match crate::btf_resolve::load_kcrypto_configured(&object, None) {
+        let sensor = match crate::btf_resolve::load_kcrypto_configured(&object) {
             Ok(sensor) => sensor,
             Err(crate::btf_resolve::ConfiguredError::NoPointAttached { points }) => {
                 println!(
@@ -2160,20 +2149,14 @@ mod tests {
 
     #[test]
     fn staged_inputs_roundtrip_and_drain_once() {
-        // H1(b)/M2: live stages its already-read object bytes + token
-        // file; configure drains them exactly once (second drain is
+        // H1(b)/M2: live stages its already-read object bytes;
+        // configure drains them exactly once (second drain is
         // empty — no stale reuse across generations).
         let backend = KCryptoBackend::new();
-        let scratch = kryprobe_testkit::TempDir::named("k3-merge-stage").expect("scratch");
-        let probe = scratch.path().join("probe");
-        std::fs::write(&probe, b"token").expect("write probe");
-        let file = std::fs::File::open(&probe).expect("open probe");
-        backend.stage_session_inputs(vec![0x7f, b'E', b'L', b'F'], Some(file));
+        backend.stage_session_inputs(vec![0x7f, b'E', b'L', b'F']);
         let first = backend.take_staged_inputs();
         assert_eq!(first.object, Some(vec![0x7f, b'E', b'L', b'F']));
-        assert!(first.token.is_some(), "staged token drains");
         let second = backend.take_staged_inputs();
         assert_eq!(second.object, None, "bytes drain once");
-        assert!(second.token.is_none(), "token drains once");
     }
 }

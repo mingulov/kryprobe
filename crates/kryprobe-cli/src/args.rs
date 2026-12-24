@@ -16,26 +16,24 @@ commands:
   selftest synthetic [--out F] deterministic scripted session
   selftest bpf [--calls N] [--out F]
                                BPF pipeline against spine_fixture
-  selftest token-smoke         root token roundtrip (needs root)
   token mint [--bin PATH] [--receipt PATH] [--force]
                                root one-shot file-cap grant + receipt (setcap)
-  token status [--bin PATH]     file caps + token-pin usability (never privileged)
-  watch --system [--source S] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
+  token status [--bin PATH]     capabilities of the program file
+  watch --system [--source S] [--duration N] [--kcrypto-profile P] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                continuous system-wide observe (live kcrypto)
-  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out F] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
+  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out F] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                bounded system-wide capture + render (live kcrypto)
-  report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
+  report --system --interval N [--duration N] [--format human|jsonl] [--out F]
                                long capture that reports every N seconds
   library-counts --system --duration N [--all] [--format json|text]
                                separate count-only kernel-library entries (1..300s)
   report FILE                  validate + render a JSONL stream or workload report
   report --compare-rng-reference FILE
                                compare saved counts with one historical field reference
-  check --system --policy F [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
+  check --system --policy F [--duration N] [--source S] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
                                system-wide policy check (exit 10 on violation)
   boot capture|finalize|persist|units [...]
                                opt-in boot capture legs (see `boot --help`)
-  plan|observe|run ...         unsupported in thin spine (exit 4)
 
 globals:
   --help                       print this usage (exit 0)
@@ -149,8 +147,6 @@ pub enum Command {
         /// Output file, or stdout when `None`.
         out: Option<PathBuf>,
     },
-    /// Root token roundtrip.
-    SelftestToken,
     /// Root one-shot file-cap grant (`token mint`): `--bin` target
     /// (default: current exe), `--receipt` copy, `--force` overwrite
     /// plus foreign-binary override.
@@ -163,7 +159,7 @@ pub enum Command {
         /// is not the running kryprobe binary.
         force: bool,
     },
-    /// File caps + token-pin usability (`token status`, unprivileged).
+    /// The capabilities of the program file (`token status`).
     TokenStatus {
         /// Binary to inspect (`None` selects the current exe).
         bin: Option<PathBuf>,
@@ -176,8 +172,6 @@ pub enum Command {
         source: String,
         /// Optional capture window in seconds.
         duration: Option<u64>,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
         /// Capture profile (`api-returns` default, `request-lifecycle`).
         profile: LifecycleProfile,
         /// Post-ingestion submitter filter (all-`None` disables).
@@ -211,8 +205,6 @@ pub enum Command {
         format: ReportFormat,
         /// Output file, or stdout when `None`.
         out: Option<PathBuf>,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
         /// Capture profile (`api-returns` default, `request-lifecycle`).
         profile: LifecycleProfile,
         /// Explicitly expose sampled kernel stack IPs in live api-returns JSON.
@@ -248,8 +240,6 @@ pub enum Command {
         jsonl: bool,
         /// File to append to (JSON lines only), or stdout when `None`.
         out: Option<PathBuf>,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
     },
     /// System-wide policy check (live kcrypto capture evaluated
     /// against the policy; exit 10 on confirmed violation).
@@ -260,8 +250,6 @@ pub enum Command {
         duration: Option<u64>,
         /// Policy file (required: v0.1 has no default policy).
         policy: PathBuf,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
         /// Capture profile (`api-returns` default, `request-lifecycle`).
         profile: LifecycleProfile,
         /// Exact cgroup-id scope (`None` checks the whole population).
@@ -270,11 +258,6 @@ pub enum Command {
         /// (needs `--filter-cgroup-id`: system-wide checks take no
         /// metadata).
         workload_metadata: Option<PathBuf>,
-    },
-    /// Thin-spine stub (`plan`/`observe`/`run`).
-    Stub {
-        /// Stub subcommand name (echoed in the refusal).
-        name: String,
     },
     /// Opt-in boot capture legs (v0.5.0).
     Boot {
@@ -290,8 +273,6 @@ pub enum BootAction {
     Capture {
         /// Capture window in seconds (`None` takes the boot default).
         duration: Option<u64>,
-        /// Explicit BPF token path (overrides env + default pin).
-        token: Option<PathBuf>,
         /// `--run-root` override.
         run_root: Option<PathBuf>,
         /// `--store-root` override.
@@ -394,10 +375,6 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
         "boot" => {
             reject_json("boot", json)?;
             crate::args_sub::parse_boot(args)?
-        }
-        "plan" | "observe" | "run" => {
-            reject_json(sub, json)?;
-            Command::Stub { name: sub.clone() }
         }
         other => return Err(usage(format!("unknown subcommand '{other}'"))),
     };
@@ -547,7 +524,6 @@ be counted, 4 when nothing could.
         "report" => Some(REPORT_HELP),
         "check" => Some(CHECK_HELP),
         "boot" => Some(BOOT_HELP),
-        "plan" | "observe" | "run" => Some(STUB_HELP),
         _ => None,
     }
 }
@@ -581,13 +557,12 @@ exits: 0 ok; 1 internal failure or no such process; 2 usage/invalid
 const SELFTEST_HELP: &str = "\
 usage: kryprobe selftest synthetic [--out F]
        kryprobe selftest bpf [--calls N] [--out F]
-       kryprobe selftest token-smoke      (needs root)
 
 Deterministic scripted session (synthetic), BPF pipeline against
-spine_fixture (bpf, default 200 calls), or root token roundtrip.
+spine_fixture (bpf, default 200 calls).
 
 exits: 0 ok; 1 internal failure; 2 usage/invalid input;
-  3 partial (bpf lane); 4 unavailable (bpf and token-smoke lanes).
+  3 partial (bpf lane); 4 unavailable (bpf lane).
 ";
 
 const TOKEN_HELP: &str = "\
@@ -609,7 +584,7 @@ exits: 0 ok; 1 internal failure; 2 usage/invalid input;
 ";
 
 const WATCH_HELP: &str = "\
-usage: kryprobe watch --system [--source kernel-crypto] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
+usage: kryprobe watch --system [--source kernel-crypto] [--duration N] [--kcrypto-profile P] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 Observe the whole system until stopped (Ctrl-C, SIGTERM or end of standard
 input), then print the tables once. For results while a capture runs, use
@@ -619,7 +594,6 @@ flags:
   --system               observe the whole system (required)
   --source S             only 'kernel-crypto'
   --duration N           stop after N seconds (1..=86400; default: until stopped)
-  --token PATH           BPF token pin (does not work on current kernels; omit it)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --filter-pid N         show only callers with process ID N
   --filter-uid N         show only callers with user ID N
@@ -670,8 +644,8 @@ exits: 0 complete coverage; 1 internal failure; 2 usage/invalid input;
 const REPORT_HELP: &str = "\
 usage: kryprobe report FILE
        kryprobe report --compare-rng-reference FILE
-       kryprobe report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
-       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out FILE] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
+       kryprobe report --system --interval N [--duration N] [--format human|jsonl] [--out F]
+       kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out FILE] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 With --system: capture the whole system for some time (default 60 s), then
 report. With FILE: check a saved file and show it; this needs no privileges.
@@ -696,7 +670,6 @@ flags (live capture):
   --format F             human (default) | json | jsonl | workload-json
   --out F                output file (default: stdout)
   --source S             only 'kernel-crypto'
-  --token PATH           BPF token pin (does not work on current kernels; omit it)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --expose-stack-ips     include kernel addresses of call stacks (sensitive;
                          with --format json only)
@@ -761,7 +734,7 @@ exits: 0 verdict clean/complete; 1 internal failure; 2 usage/invalid input;
 ";
 
 const CHECK_HELP: &str = "\
-usage: kryprobe check --system --policy F [--duration N] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata FILE]
+usage: kryprobe check --system --policy F [--duration N] [--source kernel-crypto] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
 Capture the whole system for some time (default 60 s) and compare it with a
 policy: a YAML file that names forbidden algorithms, drivers or callers. See
@@ -772,7 +745,6 @@ flags:
   --policy F             policy file (required)
   --duration N           capture time in seconds (1..=86400)
   --source S             only 'kernel-crypto'
-  --token PATH           BPF token pin (does not work on current kernels; omit it)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
   --filter-cgroup-id ID  check the calls of one cgroup
   --workload-metadata F  file that maps cgroups to container or service names
@@ -816,12 +788,8 @@ exits: 10 policy violation; 3 inconclusive (none seen, but a live check
   failure; 2 usage/invalid input; 4 environment-unusable.
 ";
 
-const STUB_HELP: &str = "\
-plan, observe and run are unsupported (exit 4). Use watch, report or check.
-";
-
 const BOOT_HELP: &str = "\
-usage: kryprobe boot capture [--duration N] [--token PATH] [--run-root DIR] [--store-root DIR] [--boot-id ID]
+usage: kryprobe boot capture [--duration N] [--run-root DIR] [--store-root DIR] [--boot-id ID]
        kryprobe boot finalize [--run-root DIR] [--store-root DIR] [--boot-id ID]
        kryprobe boot persist [--run-root DIR] [--store-root DIR] [--boot-id ID]
        kryprobe boot units [--prefix P] [--out-dir DIR]
@@ -845,7 +813,6 @@ legs:
 
 flags:
   --duration N       capture window in seconds (1..=86400; default 30)
-  --token PATH       explicit token pin (unqualified; fails closed)
   --run-root DIR     active root (default /run/kryprobe/boot)
   --store-root DIR   persistent root (default /var/lib/kryprobe/boot)
   --boot-id ID       boot id (default: /proc/sys/kernel/random/boot_id)
@@ -988,14 +955,6 @@ mod tests {
                 out: None
             }
         );
-        assert_eq!(
-            parse(&argv(&["selftest", "token-smoke"])).unwrap().command,
-            Command::SelftestToken
-        );
-        assert!(matches!(
-            parse(&argv(&["selftest", "token-smoke", "extra"])),
-            Err(ArgsError::Usage(_))
-        ));
     }
 
     #[test]
@@ -1021,7 +980,6 @@ mod tests {
             Command::Watch {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
@@ -1036,7 +994,6 @@ mod tests {
             Command::Watch {
                 source: "kernel-crypto".to_owned(),
                 duration: Some(60),
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
@@ -1051,7 +1008,6 @@ mod tests {
             Command::Watch {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
@@ -1114,23 +1070,12 @@ mod tests {
             parse(&argv(&args)).map(|parsed| parsed.command)
         };
         assert_eq!(
-            with(&[
-                "--format",
-                "jsonl",
-                "--out",
-                "f",
-                "--duration",
-                "300",
-                "--token",
-                "t"
-            ])
-            .expect("valid"),
+            with(&["--format", "jsonl", "--out", "f", "--duration", "300"]).expect("valid"),
             Command::ReportIntervals {
                 interval: 60,
                 duration: Some(300),
                 jsonl: true,
                 out: Some(PathBuf::from("f")),
-                token: Some(PathBuf::from("t")),
             }
         );
         assert!(matches!(
@@ -1440,7 +1385,6 @@ mod tests {
                 duration: None,
                 format: ReportFormat::Human,
                 out: None,
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
@@ -1470,7 +1414,6 @@ mod tests {
                 duration: Some(60),
                 format: ReportFormat::Json,
                 out: Some(PathBuf::from("o.json")),
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
@@ -1491,7 +1434,6 @@ mod tests {
                 duration: None,
                 format: ReportFormat::Jsonl,
                 out: None,
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
@@ -1528,7 +1470,6 @@ mod tests {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
                 policy: PathBuf::from("p.yaml"),
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter_cgroup_id: None,
                 workload_metadata: None,
@@ -1549,7 +1490,6 @@ mod tests {
                 source: "kernel-crypto".to_owned(),
                 duration: Some(60),
                 policy: PathBuf::from("p.yaml"),
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter_cgroup_id: None,
                 workload_metadata: None,
@@ -1671,7 +1611,6 @@ mod tests {
             Command::Watch {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter: FilterArgs::default(),
                 group_by: GroupBy::Container,
@@ -1695,7 +1634,6 @@ mod tests {
                 duration: None,
                 format: ReportFormat::WorkloadJson,
                 out: None,
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 expose_stack_ips: false,
                 exclude_selftest: false,
@@ -1724,7 +1662,6 @@ mod tests {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
                 policy: PathBuf::from("p.yaml"),
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter_cgroup_id: Some(7),
                 workload_metadata: Some(PathBuf::from("m.json")),
@@ -1894,7 +1831,6 @@ mod tests {
             "check --system --policy",
             "--source",
             "--duration",
-            "--token",
         ] {
             assert!(USAGE.contains(needle), "usage misses {needle:?}:\n{USAGE}");
         }
@@ -1905,14 +1841,10 @@ mod tests {
         for words in [
             vec!["--json", "selftest", "synthetic"],
             vec!["--json", "selftest", "bpf"],
-            vec!["--json", "selftest", "token-smoke"],
             vec!["--json", "report", "s.jsonl"],
             vec!["--json", "report", "--system"],
             vec!["--json", "watch", "--system"],
             vec!["--json", "check", "--system", "--policy", "p.yaml"],
-            vec!["--json", "plan"],
-            vec!["--json", "observe"],
-            vec!["--json", "run"],
         ] {
             let err = parse(&argv(&words)).expect_err("global --json must not be silent");
             assert!(
@@ -1933,9 +1865,7 @@ mod tests {
     fn import_command_retired() {
         // ADR-0004: the `import` command is retired (kernel-only scope).
         // Any `import` argv is an unknown subcommand (usage error, exit 2),
-        // and USAGE no longer advertises it. Historical `import_shell`
-        // records still validate structurally (`report FILE`); see the
-        // report-crate compatibility test, not the parser.
+        // and USAGE no longer advertises it.
         for words in [
             vec!["import"],
             vec!["import", "r.json"],
@@ -1955,14 +1885,20 @@ mod tests {
     }
 
     #[test]
-    fn stubs_accept_anything() {
-        for sub in ["plan", "observe", "run"] {
-            assert_eq!(
-                parse(&argv(&[sub, "--anything", "goes"])).unwrap().command,
-                Command::Stub {
-                    name: sub.to_owned()
-                }
-            );
+    fn commands_and_options_that_never_worked_are_unknown() {
+        for words in [
+            vec!["plan"],
+            vec!["observe"],
+            vec!["run"],
+            vec!["selftest", "token-smoke"],
+            vec!["watch", "--system", "--token", "t"],
+            vec!["report", "--system", "--token", "t"],
+            vec!["boot", "capture", "--token", "t"],
+        ] {
+            assert!(parse(&argv(&words)).is_err(), "{words:?}");
+        }
+        for word in ["--token", "token-smoke", "kryprobe plan", "observe|run"] {
+            assert!(!USAGE.contains(word), "{word}");
         }
     }
 
@@ -2049,7 +1985,6 @@ mod tests {
             Command::Watch {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
-                token: None,
                 profile: LifecycleProfile::RequestLifecycle,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
@@ -2062,7 +1997,6 @@ mod tests {
             Command::Watch {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
-                token: None,
                 profile: LifecycleProfile::ApiReturns,
                 filter: FilterArgs::default(),
                 group_by: kryprobe_report::workload::GroupBy::None,
@@ -2084,7 +2018,6 @@ mod tests {
                 duration: None,
                 format: ReportFormat::Human,
                 out: None,
-                token: None,
                 profile: LifecycleProfile::RequestLifecycle,
                 expose_stack_ips: false,
                 exclude_selftest: false,
@@ -2111,7 +2044,6 @@ mod tests {
                 source: "kernel-crypto".to_owned(),
                 duration: None,
                 policy: PathBuf::from("p.yaml"),
-                token: None,
                 profile: LifecycleProfile::RequestLifecycle,
                 filter_cgroup_id: None,
                 workload_metadata: None,
@@ -2133,73 +2065,6 @@ mod tests {
             assert!(
                 matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
                 "{bad:?} must be a usage error"
-            );
-        }
-    }
-
-    #[test]
-    fn k5_live_commands_accept_token_path() {
-        assert_eq!(
-            parse(&argv(&["watch", "--system", "--token", "t"]))
-                .unwrap()
-                .command,
-            Command::Watch {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                token: Some(PathBuf::from("t")),
-                profile: LifecycleProfile::ApiReturns,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&["report", "--system", "--token", "t"]))
-                .unwrap()
-                .command,
-            Command::ReportLive {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                format: ReportFormat::Human,
-                out: None,
-                token: Some(PathBuf::from("t")),
-                profile: LifecycleProfile::ApiReturns,
-                expose_stack_ips: false,
-                exclude_selftest: false,
-                require_ready: false,
-                session_out: None,
-                filter: FilterArgs::default(),
-                group_by: kryprobe_report::workload::GroupBy::None,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        assert_eq!(
-            parse(&argv(&[
-                "check", "--system", "--policy", "p.yaml", "--token", "t",
-            ]))
-            .unwrap()
-            .command,
-            Command::Check {
-                source: "kernel-crypto".to_owned(),
-                duration: None,
-                policy: PathBuf::from("p.yaml"),
-                token: Some(PathBuf::from("t")),
-                profile: LifecycleProfile::ApiReturns,
-                filter_cgroup_id: None,
-                workload_metadata: None,
-            }
-        );
-        for bad in [
-            vec!["watch", "--system", "--token"],
-            vec!["report", "--system", "--token"],
-            vec!["check", "--system", "--policy", "p.yaml", "--token"],
-            vec!["report", "s.jsonl", "--token", "t"],
-        ] {
-            assert!(
-                matches!(parse(&argv(&bad)), Err(ArgsError::Usage(_))),
-                "args {bad:?} must be a usage error"
             );
         }
     }
@@ -2241,7 +2106,6 @@ mod tests {
     fn every_subcommand_has_help() {
         for sub in [
             "doctor", "backends", "inspect", "selftest", "token", "watch", "report", "check",
-            "plan", "observe", "run",
         ] {
             assert!(
                 subcommand_help(sub)

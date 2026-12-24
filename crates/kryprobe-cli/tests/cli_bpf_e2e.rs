@@ -270,23 +270,6 @@ fn selftest_bpf_clean_partial_or_denied() {
     }
 }
 
-#[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
-fn selftest_token_smoke_needs_root() {
-    // SAFETY: idempotent getter.
-    if unsafe { libc::geteuid() } == 0 {
-        println!("SKIP: non-root proof needs euid != 0 (root path runs in T12)");
-        return;
-    }
-    let output = Command::new(kryprobe())
-        .args(["selftest", "token-smoke"])
-        .output()
-        .expect("spawn");
-    assert_eq!(output.status.code(), Some(4));
-    let stderr = String::from_utf8(output.stderr).expect("stderr utf-8");
-    assert!(stderr.contains("needs root"), "stderr: {stderr}");
-}
-
 #[cfg(test)]
 mod lane_policy_tests {
     use super::{accounted_partial, check_session_end, parse_calls, session_end};

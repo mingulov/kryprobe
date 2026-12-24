@@ -156,14 +156,6 @@ class BodyAccounting(unittest.TestCase):
              "lifecycle_canary_extended_markers"): (
                 "keyutils-working-pkey", "afalg-rng-std",
                 "afalg-aead-gcm"),
-            ("kryprobe-privilege", "token_plumbing", "smoke"): (
-                "kernel-6.9-token", "token-mint-refused"),
-            ("kryprobe-privilege", "token_plumbing",
-             "token_path_allowlist_denies_unlisted_object"): (
-                "kernel-6.9-token", "token-mint-refused"),
-        })
-        self.assertEqual(lane.SELFTEST_ENV_GATED_BODIES, {
-            "selftest-token-smoke": ("kernel-6.9-token", "token-mint-refused"),
         })
 
     def test_env_gated_skip_needs_allowlist_marker_and_clean_residual(self):
@@ -192,182 +184,57 @@ class BodyAccounting(unittest.TestCase):
         inline = "test attribution_golden_python ... " + marker + "\nok\n" + PASS
         self.assertEqual(lane.body_verdict(0, inline, key, "attribution_golden_python"),
                          "ENV_GATED_SKIP")
-        # kernel-gated bodies (L6 G2): the token version gates and the
-        # digest-shape gate each allow their own loud marker.
-        key_token = ("kryprobe-privilege", "token_plumbing")
-        marker_smoke = ("SKIP (env-gated): smoke requires kernel-6.9-token; "
-                        "see docs/lane-environment.md")
-        marker_allow = ("SKIP (env-gated): token_path_allowlist_denies_unlisted_object "
-                        "requires kernel-6.9-token; see docs/lane-environment.md")
+        # The second marker of the same body.
         marker_digest = ("SKIP (env-gated): attribution_golden_python "
                          "requires digest-emitting-kernel-shape; see docs/lane-environment.md")
-        # R-AC1 refused-mint gate: the exact producer proof lines (both
-        # syscall results + guest profile) plus the per-body marker.
-        marker_smoke_refused = ("SKIP (env-gated): smoke requires token-mint-refused; "
-                                "see docs/lane-environment.md")
-        marker_allow_refused = ("SKIP (env-gated): token_path_allowlist_denies_unlisted_object "
-                                "requires token-mint-refused; see docs/lane-environment.md")
-        refused_syscalls = ("token mint refused: product token token-create: errno 1; "
-                            "oracle token token-create: errno 1\n")
-        refused_guest = ("token mint refused: guest kernel 5.14.0-741.22.1.el9_9.x86_64 "
-                         "fips=1 selinux=enforcing euid=0 cap_eff=000001ffffffffff "
-                         "context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 "
-                         "maps=0 65534 1\n")
-        refused_proof = refused_syscalls + refused_guest
-        for case_key, name, output in [
-            (key_token, "smoke", marker_smoke + "\n" + PASS),
-            (key_token, "smoke",
-             "token delegation unavailable: kernel lacks BPF token support "
-             "(token fsconfig: errno 22)\n" + marker_smoke + "\n" + PASS),
-            (key_token, "token_path_allowlist_denies_unlisted_object",
-             marker_allow + "\n" + PASS),
-            (key_token, "smoke",
-             refused_proof + marker_smoke_refused + "\n" + PASS),
-            (key_token, "smoke",
-             refused_proof + "test smoke ... " + marker_smoke_refused + "\n" + PASS),
-            # J4 real shape (verbatim el9 log): the libtest prefix
-            # lands on the FIRST proof line, the marker stays bare.
-            (key_token, "smoke",
-             "test smoke ... " + refused_proof
-             + marker_smoke_refused + "\n" + PASS),
-            (key_token, "token_path_allowlist_denies_unlisted_object",
-             refused_proof + marker_allow_refused + "\n" + PASS),
-            (key, "attribution_golden_python", marker_digest + "\n" + PASS),
-            (key, "attribution_golden_python",
-             "attribution_golden_python: oracle saw 0 digest firings (< 50 for 50 "
-             "completed digests); kernel routes around digest ops on this host\n"
-             + marker_digest + "\n" + PASS),
+        name = "attribution_golden_python"
+        for output in [
+            marker_digest + "\n" + PASS,
+            "attribution_golden_python: oracle saw 0 digest firings (< 50 for 50 "
+            "completed digests); kernel routes around digest ops on this host\n"
+            + marker_digest + "\n" + PASS,
         ]:
-            with self.subTest(name=name, output=output):
-                self.assertEqual(lane.body_verdict(0, output, case_key, name),
-                                 "ENV_GATED_SKIP")
+            with self.subTest(output=output):
+                self.assertEqual(lane.body_verdict(0, output, key, name), "ENV_GATED_SKIP")
         for case_key, name, output in [
             # allowlisted body, plain SKIP without the loud marker
-            (key, "attribution_golden_python", "SKIP: requires bpftrace\n" + PASS),
-            # marker for the wrong prerequisite
-            (key, "attribution_golden_python", marker2 + "\n" + PASS),
-            # marker plus unexplained skip text
-            (key, "attribution_golden_python",
-             marker + "\ndecoy: cell denied; skipping\n" + PASS),
-            # non-allowlisted body printing the marker
-            (key, "stack_symbol_smoke", marker + "\n" + PASS),
-            # allowlisted body printing another body's marker
-            (key_agg, "unproven_params_yield_rows_without_params", marker3 + "\n" + PASS),
-            # kernel-gated bodies: the mint-denied plain skip texts
-            # (still real producer lines — including oracle-disagreed
-            # refusals) fail
-            (key_token, "smoke",
-             "SKIP: kernel denied token mint (errno 1)\n" + PASS),
-            (key_token, "token_path_allowlist_denies_unlisted_object",
-             "SKIP: kernel denied split-flow mint (errno 1)\n" + PASS),
-            # tier-2 I2 mutations: prereq extension and doc-path
-            # mutation must FAIL (bare substring used to gate these)
-            (key_token, "smoke",
-             "SKIP (env-gated): smoke requires kernel-6.9-token-disabled; "
-             "see docs/lane-environment.md\n" + PASS),
-            (key_token, "smoke",
-             "SKIP (env-gated): smoke requires kernel-6.9-token; "
-             "see docs/lane-environment.md.bak\n" + PASS),
-            # same mutations under the libtest pretty prefix still fail
-            (key_token, "smoke",
-             "test smoke ... SKIP (env-gated): smoke requires "
-             "kernel-6.9-token-disabled; see docs/lane-environment.md\n" + PASS),
-            (key_token, "smoke",
-             "test smoke ... SKIP (env-gated): smoke requires kernel-6.9-token; "
-             "see docs/lane-environment.md.bak\n" + PASS),
-            # libtest prefix for the wrong body does not gate
-            (key_token, "smoke",
-             "test smoke2 ... " + marker_smoke + "\n" + PASS),
-            # R-AC1 refused marker mutations: prereq extension and
-            # doc-path mutation must FAIL, bare and libtest-prefixed
-            (key_token, "smoke",
-             "SKIP (env-gated): smoke requires token-mint-refused-disabled; "
-             "see docs/lane-environment.md\n" + PASS),
-            (key_token, "smoke",
-             "SKIP (env-gated): smoke requires token-mint-refused; "
-             "see docs/lane-environment.md.bak\n" + PASS),
-            (key_token, "smoke",
-             "test smoke ... SKIP (env-gated): smoke requires "
-             "token-mint-refused-disabled; see docs/lane-environment.md\n" + PASS),
-            (key_token, "smoke",
-             "test smoke ... SKIP (env-gated): smoke requires token-mint-refused; "
-             "see docs/lane-environment.md.bak\n" + PASS),
-            # libtest prefix for the wrong body does not gate
-            (key_token, "smoke",
-             "test smoke2 ... " + marker_smoke_refused + "\n" + PASS),
-            # refused marker for the wrong body
-            (key_token, "smoke", marker_allow_refused + "\n" + PASS),
-            (key_token, "token_path_allowlist_denies_unlisted_object",
-             marker_smoke_refused + "\n" + PASS),
-            # refused marker plus unexplained skip text
-            (key_token, "smoke",
-             refused_proof + marker_smoke_refused + "\ndecoy: cell denied; skipping\n" + PASS),
-            # both token markers at once: the residual still skips
-            (key_token, "smoke",
-             marker_smoke + "\n" + marker_smoke_refused + "\n" + PASS),
-            # J4: the refused marker WITHOUT its receipt fails (this
-            # used to gate) — syscall results, guest profile, or both
-            # missing, or either proof line mutated.
-            (key_token, "smoke", marker_smoke_refused + "\n" + PASS),
-            (key_token, "smoke",
-             refused_syscalls + marker_smoke_refused + "\n" + PASS),
-            (key_token, "smoke",
-             refused_guest + marker_smoke_refused + "\n" + PASS),
-            (key_token, "smoke",
-             refused_syscalls.replace("errno 1", "errno 22")
-             + refused_guest + marker_smoke_refused + "\n" + PASS),
-            (key_token, "smoke",
-             refused_syscalls
-             + refused_guest.replace("maps=0 65534 1", "maps=0 0 1")
-             + marker_smoke_refused + "\n" + PASS),
-            # J4: the receipt's libtest prefix must be the SAME body
-            (key_token, "smoke",
-             "test smoke2 ... " + refused_proof
-             + marker_smoke_refused + "\n" + PASS),
-            # J3 replays: a valid marker PLUS a `.bak` or wrong-body
-            # sibling line fails (the global replace used to erase
-            # the marker text from the sibling and gate).
-            (key_token, "smoke",
-             refused_proof + marker_smoke_refused + "\n"
-             + marker_smoke_refused + ".bak\n" + PASS),
-            (key_token, "smoke",
-             refused_proof + marker_smoke_refused + "\n"
-             "test smoke2 ... " + marker_smoke_refused + "\n" + PASS),
-            (key_token, "smoke",
-             marker_smoke + "\n" + marker_smoke + ".bak\n" + PASS),
-            (key_token, "smoke",
-             marker_smoke + "\ntest smoke2 ... " + marker_smoke + "\n" + PASS),
-            # J3: a doubled marker fails (only the first matched line
-            # is stripped; the copy stays in the residual).
-            (key_token, "smoke",
-             refused_proof + marker_smoke_refused + "\n"
-             + marker_smoke_refused + "\n" + PASS),
-            (key, "attribution_golden_python",
+            (key, name, "SKIP: requires bpftrace\n" + PASS),
+            (key, name,
              "attribution_golden_python: SKIP \u2014 oracle saw 0 digest firings "
              "(< 50 for 50 completed digests); kernel routes around digest ops\n" + PASS),
-            # kernel marker for the wrong body or the wrong prerequisite
-            (key_token, "smoke", marker_allow + "\n" + PASS),
-            (key, "attribution_golden_python", marker_smoke + "\n" + PASS),
-            (key, "attribution_golden_python",
+            # marker for the wrong prerequisite, or another body's marker
+            (key, name, marker2 + "\n" + PASS),
+            (key, name,
              "SKIP (env-gated): attribution_golden_python requires bpf-trace; "
              "see docs/lane-environment.md\n" + PASS),
-            # kernel marker plus unexplained skip text
-            (key_token, "smoke",
-             marker_smoke + "\ndecoy: cell denied; skipping\n" + PASS),
-            # kernel marker on a non-allowlisted body
-            (key, "stack_symbol_smoke", marker_digest + "\n" + PASS),
+            (key_agg, "unproven_params_yield_rows_without_params", marker3 + "\n" + PASS),
+            # marker plus unexplained skip text
+            (key, name, marker + "\ndecoy: cell denied; skipping\n" + PASS),
+            # non-allowlisted body printing the marker
+            (key, "stack_symbol_smoke", marker + "\n" + PASS),
+            # tier-2 I2 mutations: prereq extension and doc-path
+            # mutation must FAIL, bare and with the libtest prefix
+            (key, name, marker.replace("bpftrace;", "bpftrace-disabled;") + "\n" + PASS),
+            (key, name, marker + ".bak\n" + PASS),
+            (key, name, "test " + name + " ... "
+             + marker.replace("bpftrace;", "bpftrace-disabled;") + "\n" + PASS),
+            (key, name, "test " + name + " ... " + marker + ".bak\n" + PASS),
+            # libtest prefix for the wrong body does not gate
+            (key, name, "test " + name + "2 ... " + marker + "\n" + PASS),
+            # J3 replays: a valid marker PLUS a `.bak`, wrong-body or
+            # doubled line fails (only the first matched line is stripped)
+            (key, name, marker + "\n" + marker + ".bak\n" + PASS),
+            (key, name, marker + "\ntest " + name + "2 ... " + marker + "\n" + PASS),
+            (key, name, marker + "\n" + marker + "\n" + PASS),
             # both attribution markers at once: the residual still skips
-            (key, "attribution_golden_python", marker + "\n" + marker_digest + "\n" + PASS),
+            (key, name, marker + "\n" + marker_digest + "\n" + PASS),
         ]:
             with self.subTest(name=name, output=output):
                 self.assertEqual(lane.body_verdict(0, output, case_key, name), "FAIL")
         # unidentified caller (legacy shape): any skip fails
         self.assertEqual(lane.body_verdict(0, marker + "\n" + PASS), "FAIL")
-        self.assertEqual(lane.body_verdict(0, marker_smoke + "\n" + PASS), "FAIL")
         # nonzero exit never env-gates
         self.assertEqual(lane.body_verdict(1, marker + "\n" + PASS, key, "attribution_golden_python"),
-                         "FAIL")
-        self.assertEqual(lane.body_verdict(1, marker_smoke + "\n" + PASS, key_token, "smoke"),
                          "FAIL")
 
 
@@ -1422,17 +1289,12 @@ class SelftestBpfVerdict(unittest.TestCase):
 
     def test_clean_exits_pass(self):
         self.assertEqual(
-            lane.selftest_verdict(0, "reconcile: clean\n", "selftest-bpf", 20000),
+            lane.selftest_verdict(0, "reconcile: clean\n", 20000),
             "PASS")
-        self.assertEqual(
-            lane.selftest_verdict(0, "token roundtrip ok\n", "selftest-token-smoke",
-                                  20000),
-            "PASS",
-        )
 
     def test_accounted_partial_passes(self):
         self.assertEqual(
-            lane.selftest_verdict(3, self.LOG, "selftest-bpf", 20000), "PASS")
+            lane.selftest_verdict(3, self.LOG, 20000), "PASS")
 
     def test_unaccounted_defect_or_mismatch_fails(self):
         bad = [
@@ -1453,119 +1315,7 @@ class SelftestBpfVerdict(unittest.TestCase):
         for code, output in bad:
             with self.subTest(code=code, output=output):
                 self.assertEqual(
-                    lane.selftest_verdict(code, output, "selftest-bpf", 20000),
-                    "FAIL")
-
-    def test_partial_carveout_is_bpf_only(self):
-        self.assertEqual(
-            lane.selftest_verdict(3, self.LOG, "selftest-token-smoke", 20000),
-            "FAIL",
-        )
-
-    def test_token_smoke_env_gate_needs_marker_at_exit_4(self):
-        marker = ("SKIP (env-gated): selftest-token-smoke requires kernel-6.9-token; "
-                  "see docs/lane-environment.md")
-        gated = ("selftest token-smoke: kernel lacks BPF token delegation "
-                 "(confirmed: token fsconfig: errno 22)\n" + marker + "\n")
-        # R-AC1 refused-mint gate: the exact producer proof lines (both
-        # syscall results + guest profile) plus the refused marker.
-        marker_refused = ("SKIP (env-gated): selftest-token-smoke requires "
-                          "token-mint-refused; see docs/lane-environment.md")
-        refused_syscalls = ("token mint refused: product token token-create: errno 1; "
-                            "oracle token token-create: errno 1\n")
-        refused_guest = ("token mint refused: guest kernel 5.14.0-741.22.1.el9_9.x86_64 "
-                         "fips=1 selinux=enforcing euid=0 cap_eff=000001ffffffffff "
-                         "context=unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023 "
-                         "maps=0 65534 1\n")
-        refused_proof = refused_syscalls + refused_guest
-        gated_refused = refused_proof + marker_refused + "\n"
-        self.assertEqual(
-            lane.selftest_verdict(4, gated, "selftest-token-smoke", 20000),
-            "ENV_GATED_SKIP")
-        self.assertEqual(
-            lane.selftest_verdict(4, marker + "\n", "selftest-token-smoke", 20000),
-            "ENV_GATED_SKIP")
-        self.assertEqual(
-            lane.selftest_verdict(4, gated_refused, "selftest-token-smoke", 20000),
-            "ENV_GATED_SKIP")
-        bad = [
-            # J4: the refused marker WITHOUT its receipt fails (this
-            # used to gate) — both missing, either half missing, or
-            # either proof line mutated.
-            (4, marker_refused + "\n", "selftest-token-smoke"),
-            (4, refused_syscalls + marker_refused + "\n",
-             "selftest-token-smoke"),
-            (4, refused_guest + marker_refused + "\n",
-             "selftest-token-smoke"),
-            (4, refused_syscalls.replace("errno 1", "errno 22")
-             + refused_guest + marker_refused + "\n",
-             "selftest-token-smoke"),
-            (4, refused_syscalls
-             + refused_guest.replace("maps=0 65534 1", "maps=0 0 1")
-             + marker_refused + "\n",
-             "selftest-token-smoke"),
-            # J3 replays: a valid marker PLUS a `.bak` or wrong-body
-            # sibling line fails (the global replace used to erase
-            # the marker text from the sibling and gate).
-            (4, gated_refused + marker_refused + ".bak\n",
-             "selftest-token-smoke"),
-            (4, gated_refused + "test selftest-bpf ... " + marker_refused + "\n",
-             "selftest-token-smoke"),
-            (4, gated + marker + ".bak\n", "selftest-token-smoke"),
-            (4, gated + "test selftest-bpf ... " + marker + "\n",
-             "selftest-token-smoke"),
-            # exit 4 without the loud marker (the absence proof alone)
-            (4, "selftest token-smoke: kernel lacks BPF token delegation "
-             "(confirmed: token fsconfig: errno 22)\n",
-             "selftest-token-smoke"),
-            # exit 4 without the loud marker (the refusal proof alone)
-            (4, refused_proof, "selftest-token-smoke"),
-            # marker at the wrong exit
-            (0, gated, "selftest-token-smoke"),
-            (3, gated, "selftest-token-smoke"),
-            (1, gated, "selftest-token-smoke"),
-            (0, gated_refused, "selftest-token-smoke"),
-            (1, gated_refused, "selftest-token-smoke"),
-            # tier-2 I2 mutations: prereq extension and doc-path
-            # mutation must FAIL (bare substring used to gate these)
-            (4, "SKIP (env-gated): selftest-token-smoke requires "
-             "kernel-6.9-token-disabled; see docs/lane-environment.md\n",
-             "selftest-token-smoke"),
-            (4, "SKIP (env-gated): selftest-token-smoke requires kernel-6.9-token; "
-             "see docs/lane-environment.md.bak\n",
-             "selftest-token-smoke"),
-            # R-AC1 refused marker mutations: same two must FAIL
-            (4, "SKIP (env-gated): selftest-token-smoke requires "
-             "token-mint-refused-disabled; see docs/lane-environment.md\n",
-             "selftest-token-smoke"),
-            (4, "SKIP (env-gated): selftest-token-smoke requires token-mint-refused; "
-             "see docs/lane-environment.md.bak\n",
-             "selftest-token-smoke"),
-            # marker plus unexplained skip text
-            (4, gated + "decoy: cell denied; skipping\n", "selftest-token-smoke"),
-            (4, gated_refused + "decoy: cell denied; skipping\n", "selftest-token-smoke"),
-            # marker for the wrong body or the wrong prerequisite
-            (4, "SKIP (env-gated): smoke requires kernel-6.9-token; "
-             "see docs/lane-environment.md\n", "selftest-token-smoke"),
-            (4, "SKIP (env-gated): selftest-token-smoke requires bpftrace; "
-             "see docs/lane-environment.md\n", "selftest-token-smoke"),
-            (4, "SKIP (env-gated): smoke requires token-mint-refused; "
-             "see docs/lane-environment.md\n", "selftest-token-smoke"),
-            # marker on a non-allowlisted selftest body
-            (4, gated, "selftest-bpf"),
-            # unidentified caller: any skip fails
-            (4, gated, None),
-            # other exit-4 texts still fail (mint denial — including
-            # an oracle-disagreed refusal — missing fixtures)
-            (4, "selftest token-smoke: kernel denied mint (errno 1)\n",
-             "selftest-token-smoke"),
-            (4, "selftest token-smoke: missing token_worker sibling\n",
-             "selftest-token-smoke"),
-        ]
-        for code, output, name in bad:
-            with self.subTest(code=code, output=output, name=name):
-                self.assertEqual(
-                    lane.selftest_verdict(code, output, name, 20000),
+                    lane.selftest_verdict(code, output, 20000),
                     "FAIL")
 
 
@@ -1729,13 +1479,13 @@ if (key[0], key[1], body) == SELFTEST_BPF_E2E:
     status, accepted = e2e_partial_guard(output, calls, status)
     if accepted is not None:
         result["accepted_partial"] = accepted
-result.update(status=status, exit=code, timed_out=timed_out, euid=uid, egid=gid, log=str(log.relative_to(out)))'''),
+result.update(status=status, exit=code, timed_out=timed_out, log=str(log.relative_to(out)))'''),
     ("execute-selftest", "execute",
-     "run_logged([str(cli), *args], log, 180, cwd=root, env=env)",
+     "run_logged([str(cli), 'selftest', 'bpf', '--calls', str(calls)], log, 180, cwd=root, env=env)",
      '''output = decode_body_log(captured)
-status = selftest_verdict(code, output, name, calls)
-result = {"test": name, "status": status, "exit": code, "timed_out": timed_out, "log": str(log.relative_to(out))}
-if status == "PASS" and code == 3 and name == "selftest-bpf":
+status = selftest_verdict(code, output, calls)
+result = {"test": "selftest-bpf", "status": status, "exit": code, "timed_out": timed_out, "log": str(log.relative_to(out))}
+if status == "PASS" and code == 3:
     accepted = partial_receipt(output, calls)
     if accepted is not None:
         result["accepted_partial"] = accepted'''),
@@ -2686,7 +2436,7 @@ class ExecuteWiring(unittest.TestCase):
         manifest = {"schema": "kryprobe-privileged-lane/v1",
                     "artifacts": list(artifacts),
                     "sha256": {}, "host_debug": str(root / "host" / "debug"),
-                    "root": str(root), "prepared_uid": 0, "prepared_gid": 0}
+                    "root": str(root)}
         (out / "manifest.json").write_text(json.dumps(manifest))
         for target in (root / "host" / "debug", root / "host" / "kryprobe-bpf",
                        root / "target" / "debug", root / "target" / "kryprobe-bpf"):
@@ -2998,9 +2748,6 @@ class ExecuteWiring(unittest.TestCase):
                 if command[1:3] == ["selftest", "bpf"]:
                     Path(log).write_bytes(success)
                     return (3, False, b"reconcile: partial\n")
-                if command[1:3] == ["selftest", "token-smoke"]:
-                    Path(log).write_bytes(b"token roundtrip ok\n")
-                    return (0, False, b"token roundtrip ok\n")
                 return (0, False, b"")
 
             outcome, code, calls, printed = self._drive(root, out, lock, run_logged=routed)
@@ -3106,8 +2853,6 @@ class ExecuteWiring(unittest.TestCase):
                     Path(log).write_bytes(
                         b"conflict: verdicts must ignore this\n")
                     return (3, False, oct13)
-                if command[1:3] == ["selftest", "token-smoke"]:
-                    return (0, False, b"token roundtrip ok\n")
                 return (0, False, b"")
             outcome, code, calls, printed = self._drive(
                 root, out, lock, run_logged=routed)
@@ -4757,8 +4502,6 @@ class ExecuteWiring(unittest.TestCase):
             def routed(command, log, *args, **kwargs):
                 if command[1:3] == ["selftest", "bpf"]:
                     return (3, False, oct13)
-                if command[1:3] == ["selftest", "token-smoke"]:
-                    return (0, False, b"token roundtrip ok\n")
                 return (0, False, b"")
             saved_flag = lane._CANCEL_REQUESTED
             lane._CANCEL_REQUESTED = False

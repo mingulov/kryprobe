@@ -308,8 +308,7 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// Serializes the pre-flight legs: they read (and one writes)
-/// `KRYPROBE_TOKEN`, which is process-global.
+/// Serializes the tests that change the environment of the process.
 static K5_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn k5_env_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -318,53 +317,25 @@ fn k5_env_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poison| poison.into_inner())
 }
 
-fn restore_token_env(prior: Option<std::ffi::OsString>) {
-    match prior {
-        // SAFETY: held under K5_ENV_LOCK.
-        Some(value) => unsafe { std::env::set_var("KRYPROBE_TOKEN", value) },
-        None => unsafe { std::env::remove_var("KRYPROBE_TOKEN") },
-    }
-}
-
-/// Pre-flight test env: a scratch garbage object behind tier-1
-/// `KRYPROBE_BPF_DIR` (locates + reads, never loads — the pre-flight
-/// refuses first) plus the requested `KRYPROBE_TOKEN` state. Returns
-/// both priors + the scratch dir; the caller restores via
+/// A garbage object behind `KRYPROBE_BPF_DIR`: it is found and read, but never
+/// loaded, because the capture is refused first. Returns the old value for
 /// [`k5_restore_env`]. Call only under [`k5_env_guard`].
-fn k5_preflight_env(
-    token_env: Option<&str>,
-) -> (
-    Option<std::ffi::OsString>,
-    Option<std::ffi::OsString>,
-    kryprobe_testkit::TempDir,
-) {
+fn k5_preflight_env() -> (Option<std::ffi::OsString>, kryprobe_testkit::TempDir) {
     let scratch = kryprobe_testkit::TempDir::named("k5-preflight").expect("scratch dir");
-    let dir = scratch.path();
-    std::fs::write(dir.join("garbage.o"), b"k5-garbage-object").expect("write garbage object");
-    let bpf_prior = std::env::var_os("KRYPROBE_BPF_DIR");
+    let object = scratch.path().join("garbage.o");
+    std::fs::write(&object, b"k5-garbage-object").expect("write garbage object");
+    let prior = std::env::var_os("KRYPROBE_BPF_DIR");
     // SAFETY: held under K5_ENV_LOCK; restored before the guard drops.
-    unsafe { std::env::set_var("KRYPROBE_BPF_DIR", dir.join("garbage.o")) };
-    let token_prior = std::env::var_os("KRYPROBE_TOKEN");
-    match token_env {
-        // SAFETY: held under K5_ENV_LOCK; restored before the guard drops.
-        Some(value) => unsafe { std::env::set_var("KRYPROBE_TOKEN", value) },
-        None => unsafe { std::env::remove_var("KRYPROBE_TOKEN") },
-    }
-    (bpf_prior, token_prior, scratch)
+    unsafe { std::env::set_var("KRYPROBE_BPF_DIR", object) };
+    (prior, scratch)
 }
 
-fn k5_restore_env(
-    bpf_prior: Option<std::ffi::OsString>,
-    token_prior: Option<std::ffi::OsString>,
-    dir: &std::path::Path,
-) {
-    match bpf_prior {
+fn k5_restore_env(prior: Option<std::ffi::OsString>) {
+    match prior {
         // SAFETY: held under K5_ENV_LOCK.
         Some(value) => unsafe { std::env::set_var("KRYPROBE_BPF_DIR", value) },
         None => unsafe { std::env::remove_var("KRYPROBE_BPF_DIR") },
     }
-    restore_token_env(token_prior);
-    std::fs::remove_dir_all(dir).ok();
 }
 
 static K5_FAKE_CAPS: kryprobe_core::backend::BackendCapabilities =
@@ -469,12 +440,11 @@ fn k5_live_no_mechanism_names_mint() {
         return;
     }
     let _guard = k5_env_guard();
-    let (bpf_prior, token_prior, scratch) = k5_preflight_env(None);
+    let (prior, _scratch) = k5_preflight_env();
     let cfg = kryprobe_cli::live::LiveConfig {
         source: "kernel-crypto".to_owned(),
         duration_secs: Some(1),
         tick_ms: 1000,
-        token: None,
         json_audit: false,
         profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
         workload: false,
@@ -484,17 +454,13 @@ fn k5_live_no_mechanism_names_mint() {
         &k5_open_runtime(),
         &k5_registry(),
     )
-    .expect_err("unpriv + no token must refuse");
-    k5_restore_env(bpf_prior, token_prior, scratch.path());
+    .expect_err("a capture without capabilities must refuse");
+    k5_restore_env(prior);
     match err {
         kryprobe_cli::live::LiveError::Unusable(reason) => {
             assert!(
                 reason.contains("kryprobe token mint"),
                 "names the remedy, got: {reason}"
-            );
-            assert!(
-                reason.contains("/sys/fs/bpf/kryprobe/token"),
-                "names the default pin, got: {reason}"
             );
         }
         other => panic!("expected Unusable, got {other:?}"),
@@ -547,69 +513,15 @@ fn k5_doctor_json_includes_token_delegated() {
     );
 }
 
-#[test]
-fn k5_doctor_token_delegated_matrix() {
-    use kryprobe_cli::cmd_doctor::token_delegated_outcome;
-    use kryprobe_cli::token::PinState;
-    use kryprobe_privilege::ProbeOutcome;
-    let bpf_caps = vec!["CAP_BPF".to_owned()];
-    // Usable pin passes even without caps.
-    assert!(matches!(
-        token_delegated_outcome(&PinState::Usable, &[]),
-        ProbeOutcome::Pass { .. }
-    ));
-    // Effective cap_bpf passes without any pin.
-    assert!(matches!(
-        token_delegated_outcome(&PinState::Absent, &bpf_caps),
-        ProbeOutcome::Pass { .. }
-    ));
-    // Present-but-unusable pin without caps is denied (names why,
-    // with the REAL retrieval errno — 1B-M7, never fabricated).
-    let denied = token_delegated_outcome(
-        &PinState::PresentUnusable {
-            reason: "Invalid argument (os error 22)".to_owned(),
-            errno: 22,
-        },
-        &[],
-    );
-    match denied {
-        ProbeOutcome::Denied { stage, errno } => {
-            assert!(stage.contains("os error 22"), "{stage}");
-            assert_eq!(errno, 22);
-        }
-        _ => panic!("expected denied"),
-    }
-    // Neither mechanism is a skip, never a denial.
-    assert!(matches!(
-        token_delegated_outcome(&PinState::Absent, &[]),
-        ProbeOutcome::Skipped { .. }
-    ));
-}
-
 // ---------------------------------------------------------------------------
 // `token status` (K5: never privileged, never crashes).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn k5_token_status_reports_caps_and_pin() {
-    // The test binary carries no file caps; the host may or may not
-    // have a default pin, so the exit must agree with the pin line.
+fn k5_token_status_reports_the_capabilities() {
+    // The test binary carries none.
     let (code, stdout, _) = run_cli(&["kryprobe", "token", "status"]);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "caps + pin lines: {stdout:?}");
-    assert_eq!(lines[0], "caps: none not-effective");
-    let pin_usable = match lines[1] {
-        line if line.starts_with("pin: present token-verified") => true,
-        line if line.starts_with("pin: present unreadable")
-            || line.starts_with("pin: present unverified")
-            || line.starts_with("pin: absent unreadable")
-            || line.starts_with("pin: unknown") =>
-        {
-            false
-        }
-        other => panic!("unexpected pin status: {other}"),
-    };
-    assert_eq!(code, if pin_usable { 0 } else { 3 });
+    assert_eq!((code, stdout.as_str()), (3, "caps: none not-effective\n"));
 }
 
 #[test]
@@ -642,10 +554,6 @@ fn k5_token_status_missing_bin_reports_unreadable() {
     assert!(
         stdout.contains("caps: unreadable ("),
         "reason carried: {stdout:?}"
-    );
-    assert!(
-        stdout.contains("pin: "),
-        "pin line still present: {stdout:?}"
     );
 }
 
@@ -756,117 +664,4 @@ fn k5_format_unix_utc_pins_shape() {
     let now = kryprobe_cli::token::utc_now_string();
     assert_eq!(now.len(), 20, "RFC3339 UTC shape: {now}");
     assert!(now.ends_with('Z') && now.starts_with("20"), "{now}");
-}
-
-// ---------------------------------------------------------------------------
-// Token discovery order + no-mechanism reason (K5: `--token` > env > pin).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn k5_token_candidates_order() {
-    use kryprobe_cli::token::token_candidates;
-    use std::path::PathBuf;
-    let pin = PathBuf::from("/sys/fs/bpf/kryprobe/token");
-    assert_eq!(
-        token_candidates(Some(PathBuf::from("e").as_path()), Some("v")),
-        vec![PathBuf::from("e")],
-        "an explicit token must not fall through to the environment or pin"
-    );
-    assert_eq!(token_candidates(None, None), vec![pin.clone()]);
-    assert_eq!(
-        token_candidates(Some(PathBuf::from("e").as_path()), None),
-        vec![PathBuf::from("e")]
-    );
-    assert_eq!(
-        token_candidates(None, Some("v")),
-        vec![PathBuf::from("v"), pin]
-    );
-}
-
-#[test]
-fn k5_no_mechanism_reason_names_mint() {
-    use kryprobe_cli::token::no_mechanism_reason;
-    use std::path::PathBuf;
-    // Reads KRYPROBE_TOKEN: serialize with the env writer (K5_ENV_LOCK).
-    let _guard = k5_env_guard();
-    let bare = no_mechanism_reason(None);
-    assert!(
-        bare.contains("no BPF capability: run 'kryprobe token mint' once as root"),
-        "ruling sentence: {bare}"
-    );
-    assert!(bare.contains("/sys/fs/bpf/kryprobe/token"), "{bare}");
-    let explicit = no_mechanism_reason(Some(PathBuf::from("/tmp/k5-tok-zzz").as_path()));
-    assert!(explicit.contains("/tmp/k5-tok-zzz"), "{explicit}");
-}
-
-#[test]
-fn k5_live_config_default_has_no_token() {
-    assert_eq!(kryprobe_cli::live::LiveConfig::default().token, None);
-}
-
-#[test]
-fn k5_live_explicit_token_named_when_unusable() {
-    if is_root() {
-        println!("SKIP: k5_live_explicit_token_named_when_unusable needs unprivileged euid");
-        return;
-    }
-    let _guard = k5_env_guard();
-    let (bpf_prior, token_prior, scratch) = k5_preflight_env(None);
-    let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
-        duration_secs: Some(1),
-        tick_ms: 1000,
-        token: Some(std::path::PathBuf::from("/nonexistent-k5-token-zzz")),
-        json_audit: false,
-        profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
-        workload: false,
-    };
-    let err = kryprobe_cli::live::run_live_capture_with_registry(
-        &cfg,
-        &k5_open_runtime(),
-        &k5_registry(),
-    )
-    .expect_err("unusable explicit token must refuse");
-    k5_restore_env(bpf_prior, token_prior, scratch.path());
-    match err {
-        kryprobe_cli::live::LiveError::Unusable(reason) => {
-            assert!(reason.contains("/nonexistent-k5-token-zzz"), "{reason}");
-            assert!(!reason.contains("no BPF capability"), "{reason}");
-        }
-        other => panic!("expected Unusable, got {other:?}"),
-    }
-}
-
-#[test]
-fn k5_live_env_token_consulted() {
-    if is_root() {
-        println!("SKIP: k5_live_env_token_consulted needs unprivileged euid");
-        return;
-    }
-    let _guard = k5_env_guard();
-    let (bpf_prior, token_prior, scratch) = k5_preflight_env(Some("/nonexistent-k5-env-token"));
-    let cfg = kryprobe_cli::live::LiveConfig {
-        source: "kernel-crypto".to_owned(),
-        duration_secs: Some(1),
-        tick_ms: 1000,
-        token: None,
-        json_audit: false,
-        profile: kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
-        workload: false,
-    };
-    let err = kryprobe_cli::live::run_live_capture_with_registry(
-        &cfg,
-        &k5_open_runtime(),
-        &k5_registry(),
-    )
-    .expect_err("unusable env token must refuse");
-    k5_restore_env(bpf_prior, token_prior, scratch.path());
-    match err {
-        kryprobe_cli::live::LiveError::Unusable(reason) => {
-            assert!(reason.contains("kryprobe token mint"), "{reason}");
-            assert!(reason.contains("KRYPROBE_TOKEN"), "{reason}");
-            assert!(reason.contains("/nonexistent-k5-env-token"), "{reason}");
-        }
-        other => panic!("expected Unusable, got {other:?}"),
-    }
 }

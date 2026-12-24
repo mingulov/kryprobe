@@ -283,7 +283,7 @@ impl Sensor {
             }
         }
         let want = entries.len();
-        let (loaded, statuses) = match load_kcrypto(&bytes, &entries, None) {
+        let (loaded, statuses) = match load_kcrypto(&bytes, &entries) {
             Ok(pair) => pair,
             // Total staged refusal: production refuses with
             // `NoPointAttached`, so the test skips (tier-1
@@ -2112,7 +2112,7 @@ fn kcfg_roundtrip_matches_resolver() {
     // S-MAJOR-2); structural failures still fail. Map-creation
     // denial skips the same way (tier-1 round-14 U-MINOR-3:
     // production `Load->Denied`).
-    let (loaded, _) = match load_kcrypto(&bytes, &entries, None) {
+    let (loaded, _) = match load_kcrypto(&bytes, &entries) {
         Ok(pair) => pair,
         Err(LoaderError::LoadFailed { stage, errno, log }) => {
             println!(

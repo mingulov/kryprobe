@@ -27,7 +27,6 @@ marker's version.
 | `ABI_VERSION` (`kryprobe-abi/src/ids.rs`) | BPF↔host wire header (`RawEventHeader`) | `u16`, exact match | `0` |
 | `EVENT_SCHEMA_V0` (`kryprobe-report/src/lib.rs`) | JSONL event envelope `schema` field | frozen string | `kryprobe.event/v0` |
 | `CONTRACT_VERSION_V0` (`kryprobe-report/src/lib.rs`) | `session_start` payload `contract_version` | frozen string | `v0-proposed` |
-| `SHELL_SCHEMA_V1` (`kryprobe-report/src/adapters.rs`) | import-shell `schema` field | frozen string | `kryprobe/shell/v1` |
 | policy `version` (`kryprobe-policy/src/rule.rs`) | policy YAML language | `u32`, exact match | `1` |
 | `KCRYPTO_LIFECYCLE_V1` (`kryprobe-report/src/lib.rs`) | kcrypto lifecycle payload `schema` (standalone report JSON; no v0 envelope carriage) | frozen string (bytes freeze after T05 review) | `kryprobe.kcrypto.lifecycle/v1` |
 | `KCRYPTO_LIFECYCLE_V2` (`kryprobe-report/src/lib.rs`) | enriched kcrypto lifecycle payload `schema` (v1 six keys + optional submit-pinned evidence words; tier-2 U2) | frozen string (bytes freeze after review) | `kryprobe.kcrypto.lifecycle/v2` |
@@ -57,7 +56,6 @@ changes what an old one can prove:
 - `split_header` rejects any `RawEventHeader.version != ABI_VERSION`.
 - The JSONL validator requires exactly `EVENT_SCHEMA_V0` on every
   record.
-- `validate_shell` requires exactly `SHELL_SCHEMA_V1`.
 - `validate_lifecycle_v1` requires exactly `KCRYPTO_LIFECYCLE_V1`
   (any other version is an `UnknownVersion` finding, fail-closed);
   `validate_lifecycle_v2` likewise requires exactly

@@ -1372,8 +1372,7 @@ fn guest_sync_meta_matches_fixture_truth() {
     }
     let run = guest_run_id();
     let bytes = std::fs::read(&object_path).expect("staged BPF object reads");
-    let (mut sensor, points) =
-        LifecycleSensor::bring_up(&bytes, None).expect("floor+ sensor attaches");
+    let (mut sensor, points) = LifecycleSensor::bring_up(&bytes).expect("floor+ sensor attaches");
     assert_eq!(points.len(), 7, "seven fsession links");
     assert_eq!(sensor.attached_points(), 7);
 
@@ -1535,8 +1534,7 @@ fn guest_enokey_leaves_provider_unentered() {
     }
     let run = guest_run_id();
     let bytes = std::fs::read(&object_path).expect("staged BPF object reads");
-    let (mut sensor, points) =
-        LifecycleSensor::bring_up(&bytes, None).expect("floor+ sensor attaches");
+    let (mut sensor, points) = LifecycleSensor::bring_up(&bytes).expect("floor+ sensor attaches");
     assert_eq!(points.len(), 7, "seven fsession links");
     assert_eq!(sensor.attached_points(), 7);
 
@@ -1678,7 +1676,7 @@ fn guest_below_floor_refuses_typed() {
         return;
     };
     let bytes = std::fs::read(&object_path).expect("staged BPF object reads");
-    let err = match LifecycleSensor::bring_up(&bytes, None) {
+    let err = match LifecycleSensor::bring_up(&bytes) {
         Ok(_) => panic!("below-floor bring-up must refuse, never attach"),
         Err(err) => err,
     };

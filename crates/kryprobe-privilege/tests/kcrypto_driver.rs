@@ -1232,7 +1232,7 @@ const DRIVER_NEEDED: [&str; 8] = [
 /// `Internal`), `SessionBusy`, and structural `Load` variants (a
 /// corrupt repo object is our defect) still panic.
 fn bringup_or_skip(test: &str, bytes: &[u8]) -> Option<ConfiguredKcrypto> {
-    let sensor = match load_kcrypto_configured(bytes, None) {
+    let sensor = match load_kcrypto_configured(bytes) {
         Ok(sensor) => sensor,
         Err(ConfiguredError::NoPointAttached { points }) => {
             println!(

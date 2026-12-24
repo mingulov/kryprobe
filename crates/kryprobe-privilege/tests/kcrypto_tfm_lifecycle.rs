@@ -1881,8 +1881,7 @@ fn host_alloc_capture_assigns_generations() {
         return;
     }
     let bytes = std::fs::read(&object).expect("test fixture must be readable");
-    let (mut sensor, points) =
-        LifecycleSensor::bring_up(&bytes, None).expect("host sensor must attach");
+    let (mut sensor, points) = LifecycleSensor::bring_up(&bytes).expect("host sensor must attach");
     // P5 manifest: 10 fsession (required) + 2 fentry callbacks
     // (optional, attach-if-present). `points` carries one entry per
     // parsed program INCLUDING unattached optionals; bring-up already
@@ -2378,7 +2377,7 @@ fn lifecycle_canary_no_secret_bytes_in_views() {
         return;
     }
     let bytes = std::fs::read(&object).expect("test fixture must be readable");
-    let (mut sensor, _) = LifecycleSensor::bring_up(&bytes, None).expect("host sensor must attach");
+    let (mut sensor, _) = LifecycleSensor::bring_up(&bytes).expect("host sensor must attach");
     let pre = sensor.ledger().expect("pre-canary ledger");
     let pre_gens = sensor.tfm().generations().len();
     assert!(
@@ -2953,7 +2952,7 @@ fn lifecycle_canary_extended_markers() {
         return;
     }
     let bytes = std::fs::read(&object).expect("test fixture must be readable");
-    let (mut sensor, _) = LifecycleSensor::bring_up(&bytes, None).expect("host sensor must attach");
+    let (mut sensor, _) = LifecycleSensor::bring_up(&bytes).expect("host sensor must attach");
     let pre = sensor.ledger().expect("pre-canary ledger");
     assert!(
         sensor.take_completed().is_empty(),
@@ -3255,7 +3254,7 @@ fn host_op_first_seen_carries_selected_driver() {
     let fd = afalg_bind_skcipher("cbc(aes)");
     afalg_set_key(fd, &[0x5au8; 32]);
     let bytes = std::fs::read(&object).expect("test fixture must be readable");
-    let (mut sensor, _) = LifecycleSensor::bring_up(&bytes, None).expect("host sensor must attach");
+    let (mut sensor, _) = LifecycleSensor::bring_up(&bytes).expect("host sensor must attach");
     let pre_gens = sensor.tfm().generations().len();
     // Post-attach: exactly one encrypt on the pre-bound socket.
     kryprobe_testkit::alg_fixture::skcipher_encrypt_once(fd)

@@ -889,10 +889,7 @@ impl LifecycleSensor {
     /// profile attaches AND arms (all-or-nothing: a failed arm drops
     /// the attached-but-disarmed sensor with the error, so a returned
     /// error always means no live sensor).
-    pub fn bring_up(
-        object_bytes: &[u8],
-        token_fd: Option<RawFd>,
-    ) -> Result<(Self, Vec<ConfiguredPoint>), ConfiguredError> {
+    pub fn bring_up(object_bytes: &[u8]) -> Result<(Self, Vec<ConfiguredPoint>), ConfiguredError> {
         // Claim the process share first (no cross-profile capture: a
         // live api-returns session refuses this typed — and no second
         // lifecycle holder, H5). Any later failure drops the local
@@ -904,7 +901,7 @@ impl LifecycleSensor {
                     want: busy.want,
                 }
             })?;
-        let (configured, points) = load_lifecycle_configured(object_bytes, token_fd)?;
+        let (configured, points) = load_lifecycle_configured(object_bytes)?;
         let area =
             RingArea::map(&configured.loaded.maps.ring, ring_max() as u32).map_err(|err| {
                 ConfiguredError::AttachSetup {

@@ -20,7 +20,6 @@ pub mod cmd_doctor;
 pub mod cmd_inspect;
 pub mod cmd_report;
 pub mod cmd_selftest;
-pub mod cmd_stub;
 pub mod cmd_token;
 pub mod cmd_watch;
 mod interval;
@@ -35,7 +34,6 @@ pub mod runtime_facts;
 pub mod selftest_bpf;
 pub mod selftest_filter;
 pub mod selftest_synth;
-pub mod selftest_token;
 pub mod token;
 pub mod verdict;
 pub mod workload;
@@ -83,7 +81,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         Command::SelftestBpf { calls, out } => {
             selftest_bpf::run(calls, out.as_deref(), stdout, stderr)
         }
-        Command::SelftestToken => selftest_token::run(stdout, stderr),
         Command::TokenMint {
             bin,
             receipt,
@@ -93,7 +90,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         Command::Watch {
             source,
             duration,
-            token,
             profile,
             filter,
             group_by,
@@ -102,7 +98,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         } => cmd_watch::run_watch(
             &source,
             duration,
-            token.as_deref(),
             profile,
             &filter,
             group_by,
@@ -118,7 +113,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             duration,
             format,
             out,
-            token,
             profile,
             expose_stack_ips,
             exclude_selftest,
@@ -133,7 +127,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             duration,
             format,
             out.as_deref(),
-            token.as_deref(),
             profile,
             expose_stack_ips,
             exclude_selftest,
@@ -151,14 +144,12 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             duration,
             jsonl,
             out,
-            token,
         } => interval::run(
             &interval::Request {
                 interval_seconds: interval,
                 duration_seconds: duration,
                 human: !jsonl,
                 out: out.as_deref(),
-                token: token.as_deref(),
             },
             stdout,
             stderr,
@@ -167,7 +158,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             source,
             duration,
             policy,
-            token,
             profile,
             filter_cgroup_id,
             workload_metadata,
@@ -175,24 +165,20 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             &source,
             duration,
             &policy,
-            token.as_deref(),
             profile,
             filter_cgroup_id,
             workload_metadata.as_deref(),
             stdout,
             stderr,
         ),
-        Command::Stub { name } => cmd_stub::run(&name, stderr),
         Command::Boot { action } => match action {
             args::BootAction::Capture {
                 duration,
-                token,
                 run_root,
                 store_root,
                 boot_id,
             } => cmd_boot::run_capture(
                 duration,
-                token.as_deref(),
                 run_root.as_deref(),
                 store_root.as_deref(),
                 boot_id.as_deref(),

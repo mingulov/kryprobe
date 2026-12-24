@@ -47,7 +47,6 @@ use kryprobe_core::object::{ObjectRef, ObjectRole};
 use kryprobe_core::plan::TargetScope;
 use kryprobe_core::program::ProgramId;
 use std::collections::HashMap;
-use std::os::fd::RawFd;
 use std::path::Path;
 
 /// vmlinux BTF image (world-readable on the K0 host and the 6.12 guest).
@@ -2189,14 +2188,9 @@ fn unvalidated_points(core: &CoreResolution, route: &RouteResolution) -> Vec<Con
 /// the loaded map fd, so it cannot precede the load): KCFG lands
 /// BEFORE any attach, so no observation runs unconfigured (the BPF
 /// `pf_kthread` gate would skip it anyway).
-///
-/// `token_fd` reuses the [`load_kcrypto`] convention (`None` loads with
-/// privilege, `Some` with a borrowed BPF token fd — threaded to map
-/// create + prog load; `None` preserves today's behavior byte-for-byte).
 pub fn load_kcrypto_staged(
     kind: ProbeKind,
     object_bytes: &[u8],
-    token_fd: Option<RawFd>,
     capacity: ContextCapacity,
 ) -> Result<StagedKcrypto, ConfiguredError> {
     // H1(a): one shared image read (cached) + ONE parse serves all
@@ -2266,8 +2260,8 @@ pub fn load_kcrypto_staged(
             points: unvalidated_points(&core, &route),
         });
     }
-    let (loaded, statuses) = load_kcrypto_as(kind, object_bytes, &entries, token_fd, capacity)
-        .map_err(ConfiguredError::Load)?;
+    let (loaded, statuses) =
+        load_kcrypto_as(kind, object_bytes, &entries, capacity).map_err(ConfiguredError::Load)?;
     // AF round 2: a resolved gate whose hook validated but whose
     // recorder did not load is a link/load failure — refuse bring-up
     // loudly (proceeding would earn P2/P3 credit with zero lengths
@@ -2331,12 +2325,6 @@ pub fn load_kcrypto_staged(
 /// program handles — program identities are exact across the stage
 /// boundary, never re-loaded).
 ///
-/// The attach step carries no token field of its own (UAPI provides
-/// none, and Task 1 proved the kernel demands no `link_create`
-/// delegation: `DELEGATE_CMDS=map_create:prog_load`): a token-loaded
-/// program remembers its token, and the kernel authorizes the fexit
-/// link against it — so `Some` attaches work unprivileged against the
-/// token-loaded progs, while `None` needs privilege as before.
 /// Per-point outcomes ride the returned sensor's `points` in
 /// parsed-program order (load verdict + attach verdict each).
 ///
@@ -2478,17 +2466,11 @@ pub fn start_counting(sensor: &mut ConfiguredKcrypto) -> Result<(), ConfiguredEr
 /// hooks go back to fexit, so that one capture has one kind of probe.
 pub fn attach_kcrypto(
     object_bytes: &[u8],
-    token_fd: Option<RawFd>,
     capacity: ContextCapacity,
 ) -> Result<ConfiguredKcrypto, ConfiguredError> {
-    let bring_up = |kind| {
-        load_kcrypto_staged(kind, object_bytes, token_fd, capacity).and_then(attach_kcrypto_staged)
-    };
-    // The link of a session program needs the capability itself, not a token.
-    let wanted = match read_facts() {
-        Ok(facts) if token_fd.is_none() => choose(&facts).0,
-        _ => ProbeKind::Trampoline,
-    };
+    let bring_up =
+        |kind| load_kcrypto_staged(kind, object_bytes, capacity).and_then(attach_kcrypto_staged);
+    let wanted = read_facts().map_or(ProbeKind::Trampoline, |facts| choose(&facts).0);
     if wanted == ProbeKind::Session {
         match bring_up(ProbeKind::Session) {
             Ok(sensor) if !sensor.points.iter().any(ConfiguredPoint::refused) => return Ok(sensor),
@@ -2512,11 +2494,8 @@ pub fn attach_kcrypto(
 /// fence-open. Callers that read a miss baseline (BPF1) use the steps
 /// directly so the baseline lands just before the fence opens;
 /// doctor/canary/ctx callers keep this atomic entry.
-pub fn load_kcrypto_configured(
-    object_bytes: &[u8],
-    token_fd: Option<RawFd>,
-) -> Result<ConfiguredKcrypto, ConfiguredError> {
-    let mut sensor = attach_kcrypto(object_bytes, token_fd, ContextCapacity::OBJECT)?;
+pub fn load_kcrypto_configured(object_bytes: &[u8]) -> Result<ConfiguredKcrypto, ConfiguredError> {
+    let mut sensor = attach_kcrypto(object_bytes, ContextCapacity::OBJECT)?;
     start_counting(&mut sensor)?;
     Ok(sensor)
 }
