@@ -4,7 +4,7 @@
 use super::table::{LIBRARY_HEADING, Totals, aligned};
 use super::{
     Calls, Cost, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord,
-    LossReason, Rotated, Start, View, loss_text,
+    KeysInUse, LossReason, Rotated, Start, View, loss_text,
 };
 use crate::sanitize_cell;
 use crate::validate::MAX_VALIDATE_LINE_BYTES;
@@ -80,6 +80,8 @@ pub(super) struct Capture {
     pub(super) loss: BTreeMap<LossReason, Option<u64>>,
     /// `None` when no interval has it.
     cost: Option<Cost>,
+    /// Those of the last interval.
+    keys: Option<KeysInUse>,
     finish: Finish,
 }
 
@@ -230,6 +232,19 @@ impl IntervalSummary {
         if self.has_library() {
             let _ = writeln!(out, "\n{LIBRARY_HEADING}");
             out.push_str(&self.library.render());
+        }
+        let keys = self
+            .captures
+            .last()
+            .and_then(|capture| capture.keys.clone());
+        match keys.map(|keys| keys.filtered(&self.filter)) {
+            Some(Some(keys)) => {
+                let _ = write!(out, "\n{}", keys.render());
+            }
+            Some(None) => {
+                out.push_str("\nkeys are not shown: this filter cannot be used for them\n")
+            }
+            None => {}
         }
         if self.view.verbose {
             self.render_drivers(&mut out);
@@ -641,6 +656,7 @@ impl Reader<'_> {
             library_calls: 0,
             own_library_calls: 0,
             cost: None,
+            keys: None,
             alone,
             filtered_calls: 0,
             filtered_library_calls: 0,
@@ -722,6 +738,7 @@ impl Reader<'_> {
         if let Some(cost) = interval.cost {
             capture.cost.get_or_insert_default().add(cost);
         }
+        capture.keys.clone_from(&interval.keys);
         for loss in &interval.loss {
             capture
                 .loss

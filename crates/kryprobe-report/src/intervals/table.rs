@@ -501,6 +501,9 @@ pub fn render_interval(
             let _ = writeln!(text, "{LIBRARY_HEADING}");
             text.push_str(&of_library.render());
         }
+        if let Some(keys) = &interval.keys {
+            text.push_str(&keys.render());
+        }
         text
     };
     let Some(size) = view.screen else {

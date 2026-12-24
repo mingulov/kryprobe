@@ -6,7 +6,8 @@ use crate::live::LiveError;
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 use kryprobe_privilege::call_origin::{CallOrigin, Origin};
 use kryprobe_privilege::kcrypto_backend::{
-    CallIdentity, Caller, CtxSnapshot, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
+    CallIdentity, Caller, CtxSnapshot, CumulativeReading, FinalReading, KeyInUse, LossTotals,
+    RetireCandidate,
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
 use kryprobe_privilege::probe_cost::ProbeCost;
@@ -118,6 +119,8 @@ pub(super) struct Script<'a> {
     pub(super) switched_off_ns: std::ops::Range<u64>,
     /// Somebody asked for the own cost.
     pub(super) measured: bool,
+    /// The keys in use, when somebody asked for them.
+    pub(super) keys: Option<Vec<KeyInUse>>,
 }
 
 impl<'a> Script<'a> {
@@ -134,6 +137,7 @@ impl<'a> Script<'a> {
             drivers: Vec::new(),
             switched_off_ns: 0..0,
             measured: false,
+            keys: None,
         }
     }
 
@@ -202,6 +206,10 @@ impl Counters for Script<'_> {
             probe_ns: seconds * 1_000,
             process_ns: seconds * 100,
         }))
+    }
+
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, bool)>, LiveError> {
+        Ok(self.keys.clone().map(|keys| (keys, false)))
     }
 
     fn switched_off(&mut self) -> bool {

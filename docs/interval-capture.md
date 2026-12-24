@@ -68,9 +68,8 @@ invisible: see [kernel support](kcrypto-support.md).
 
 When a kernel module with functions of the crypto library is loaded during a capture, KryProbe
 observes them from its next look at the tables on, at most 5 seconds later. That interval has the
-loss `hooks_not_attached`, also when the capture ends before that look. `library.functions_unavailable` of
-the interval names new functions that cannot be observed. A module that is loaded, used
-and removed again between two looks is not noticed: its calls are missing, and the report cannot say so.
+loss `hooks_not_attached`, also when the capture ends or the module is gone again before that look.
+`library.functions_unavailable` of the interval names new functions that cannot be observed.
 
 While KryProbe observes functions of a module, that module cannot be removed: `modprobe -r` says that
 it is in use until the capture ends.
@@ -99,52 +98,4 @@ After an error, all intervals that were already written stay valid.
 
 ## As a service
 
-```ini
-[Unit]
-Description=Kernel crypto use, once a minute
-
-[Service]
-ExecStart=/usr/bin/kryprobe report --interval 60s --json --out /var/log/kryprobe/crypto.jsonl
-LogsDirectory=kryprobe
-SuccessExitStatus=3
-Restart=on-failure
-RestartSec=30
-
-[Install]
-WantedBy=multi-user.target
-```
-
-`SuccessExitStatus=3` is there because an incomplete interval is a result, not a
-failure of the service. After a restart the new capture is appended to the same file
-with its own `session`. After an update from 0.9 the file goes on in the new format,
-which older versions cannot read.
-
-## Log rotation
-
-The file should be renamed, not copied: with `copytruncate`, lines that are written
-between the copy and the truncation are lost. KryProbe notices the new name at the end
-of the interval, ends the old file with `rotated` and continues in a new file; no
-signal is needed. The old file is used for up to one more interval, so compress it
-only in the next round:
-
-```text
-/var/log/kryprobe/crypto.jsonl {
-    daily
-    rotate 14
-    compress
-    delaycompress
-    missingok
-    nocreate
-}
-```
-
-`session` and `part` connect the files of one capture. `report` accepts them joined,
-oldest first, and names intervals that are missing in between:
-
-```sh
-zcat -f crypto.jsonl.2.gz crypto.jsonl.1 crypto.jsonl | kryprobe report -
-```
-
-New files can be read only by their owner, because they name processes and users. An
-existing file keeps its permissions. KryProbe refuses files that hold something else,
-symbolic links, and a file that another capture is writing.
+See [KryProbe as a service](monitoring.md), also for log rotation and for Prometheus.

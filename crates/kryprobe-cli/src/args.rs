@@ -246,6 +246,8 @@ pub struct CaptureArgs {
     pub metrics_file: Option<PathBuf>,
     /// Measure what observing costs.
     pub cost: bool,
+    /// Follow the use of each key.
+    pub keys: bool,
 }
 
 /// A format of `export`.

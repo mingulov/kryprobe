@@ -380,6 +380,32 @@
             "probe_ns": {"description": "Time in the probes, without entering and leaving them", "$ref": "#/$defs/count"},
             "process_ns": {"description": "Time of the process that reads the counters", "$ref": "#/$defs/count"}
           }
+        },
+        "keys": {
+          "description": "The keys that transforms of the crypto API had at the end of the interval, only with `--keys`. Never the keys themselves. Since 0.13",
+          "type": "object",
+          "required": ["complete", "rows"],
+          "properties": {
+            "complete": {"description": "`false`: there were more keys than KryProbe has room for", "type": "boolean"},
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["family", "algorithm", "driver", "key_bytes", "keys", "older_keys", "oldest_ns", "calls_max", "bytes_max"],
+                "properties": {
+                  "family": {"type": "string"},
+                  "algorithm": {"type": "string"},
+                  "driver": {"type": ["string", "null"]},
+                  "key_bytes": {"description": "Length of each key", "$ref": "#/$defs/count"},
+                  "keys": {"description": "How many keys", "$ref": "#/$defs/number"},
+                  "older_keys": {"description": "Those of them that are older than the capture: nobody knows their age or their earlier calls", "$ref": "#/$defs/count"},
+                  "oldest_ns": {"description": "Age of the oldest of the others; `null` when there is none", "oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]},
+                  "calls_max": {"description": "Calls with the key that has the most", "$ref": "#/$defs/count"},
+                  "bytes_max": {"description": "Bytes of the key that has the most", "$ref": "#/$defs/count"}
+                }
+              }
+            }
+          }
         }
       },
       "if": {"properties": {"complete": {"const": true}}},

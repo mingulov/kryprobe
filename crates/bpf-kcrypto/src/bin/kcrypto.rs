@@ -290,8 +290,8 @@ pub struct KConfig {
     pub setkey_ok: u8,
     /// Nonzero iff `ahash_base_off` resolved.
     pub ahash_base_ok: u8,
-    /// Reserved, zero.
-    pub _pad5: u8,
+    /// Nonzero: count the calls of each key in `KKEYUSE`.
+    pub follow_keys: u8,
     /// `crypto_ahash.base` (bytes).
     pub ahash_base_off: u32,
     /// `crypto_alg.cra_flags` (bytes), 0 = not known.
@@ -392,6 +392,18 @@ pub struct VTfmKey {
     pub alg: u64,
     pub key_bytes: u32,
     pub _pad: u32,
+    /// When the key was set, 0 = before the capture.
+    pub set_ns: u64,
+}
+
+/// `KKEYUSE` value: what was done with the key that a transform has now.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VKeyUse {
+    pub calls: u64,
+    pub bytes: u64,
+    /// The row of the last call: it has the names.
+    pub kh: u64,
 }
 
 /// `KKEYAT` value: the way from a transform to the length of its key, which is
@@ -520,7 +532,8 @@ const _: () = assert!(size_of::<VWho>() == 112);
 const _: () = assert!(size_of::<KCtxKey>() == 48);
 const _: () = assert!(size_of::<VCtx>() == 112);
 const _: () = assert!(size_of::<VKeyLen>() == 32);
-const _: () = assert!(size_of::<VTfmKey>() == 16);
+const _: () = assert!(size_of::<VTfmKey>() == 24);
+const _: () = assert!(size_of::<VKeyUse>() == 24);
 const _: () = assert!(size_of::<VKeyAt>() == 32);
 const _: () = assert!(size_of::<VQueued>() == 24);
 #[map]
@@ -566,6 +579,10 @@ static KOUTER: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
 /// The key of each transform whose key was set since the start.
 #[map]
 static KTFMKEY: HashMap<u64, VTfmKey> = HashMap::with_max_entries(16_384, 0);
+/// Transform to the use of its key. The loader makes it larger when somebody
+/// asks for it.
+#[map]
+static KKEYUSE: PerCpuHashMap<u64, VKeyUse> = PerCpuHashMap::with_max_entries(1, 0);
 /// Where to find the length of a key that was set before, by row. Userspace
 /// fills it.
 #[map]
@@ -2099,11 +2116,20 @@ fn observe_queued_unattributed(prog: u32, nbytes: u64) -> i32 {
 /// After a failed `setkey` the kernel refuses to use the transform.
 #[inline(always)]
 fn key_was_set(tfm: u64, alg: u64, key_bytes: u32, ret: i32) {
+    // SAFETY: helper with no pointer arguments.
+    let now = unsafe { bpf_ktime_get_ns() };
+    let _ = KKEYUSE.remove(tfm);
+    remember_key(tfm, alg, key_bytes, ret, now);
+}
+
+#[inline(always)]
+fn remember_key(tfm: u64, alg: u64, key_bytes: u32, ret: i32, set_ns: u64) {
     if ret == 0 {
         let key = VTfmKey {
             alg,
             key_bytes,
             _pad: 0,
+            set_ns,
         };
         // Without a free place the length stays unknown.
         let _ = KTFMKEY.insert(tfm, key, 0);
@@ -2154,8 +2180,34 @@ fn key_length(fam: u8, tfm: u64, alg: u64, kh: u64) -> u32 {
         return 0;
     }
     let length = length.wrapping_mul(at.keys).wrapping_add(at.salt);
-    key_was_set(tfm, alg, length, 0);
+    remember_key(tfm, alg, length, 0, 0);
     length
+}
+
+/// Counts a call with the key that `tfm` has now.
+#[inline(always)]
+fn key_was_used(tfm: u64, kh: u64, nbytes: u64) {
+    let used = match KKEYUSE.get_ptr_mut(tfm) {
+        Some(used) => used,
+        None => {
+            let Some(zero) = KZERO.get_ptr(0) else {
+                return;
+            };
+            // SAFETY: a larger value of an array map that nothing writes to.
+            let _ = KKEYUSE.insert(tfm, unsafe { &*zero.cast::<VKeyUse>() }, BPF_NOEXIST);
+            // `None`: there are too many keys. Userspace sees that the map is full.
+            let Some(used) = KKEYUSE.get_ptr_mut(tfm) else {
+                return;
+            };
+            used
+        }
+    };
+    // SAFETY: a live value of this CPU.
+    unsafe {
+        (*used).calls = (*used).calls.wrapping_add(1);
+        (*used).bytes = (*used).bytes.wrapping_add(nbytes);
+        (*used).kh = kh;
+    }
 }
 
 /// Fill the 260B `KAgg` key bytes at `base` (volatile-zeroed,
@@ -2365,6 +2417,10 @@ fn observe(
     // SAFETY: a live value of this CPU.
     unsafe { update_slot(row, nbytes, now, res) };
     let errno = kerr_for_res(res, ret);
+    let key_bytes = key_length(fam, tfm, alg, kh);
+    if key_bytes != 0 && KCFG.get(0).is_some_and(|cfg| cfg.follow_keys != 0) {
+        key_was_used(tfm, kh, nbytes);
+    }
     // The names are in the map now. From here on `slot` is room for other keys
     // and values: the borrow of `key_ref` has ended.
     // SAFETY: 264 stack bytes, aligned to 8.
@@ -2373,7 +2429,7 @@ fn observe(
             prog,
             kh,
             ctx_class,
-            key_length(fam, tfm, alg, kh),
+            key_bytes,
             errno,
             caller,
             now,
@@ -2745,6 +2801,7 @@ hook!(
 #[inline(always)]
 fn kcrypto_destroy_inner(call: Call) {
     let _ = KTFMKEY.remove(call.first);
+    let _ = KKEYUSE.remove(call.first);
     // Counted on its own: this is no lost operation.
     let site = match load_cfg() {
         Some(_) => KDROPS_DESTROY,

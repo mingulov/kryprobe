@@ -55,6 +55,9 @@ rules for a program that reads them:
 - **`cost`** in `interval` is only there with `--cost`: runs of the probes and their time, and the
   processor time of KryProbe's own process, all in nanoseconds. Entering and leaving a probe is not
   in it.
+- **`keys`** in `interval` is only there with `--keys`: the keys that were in use at its end, by algorithm,
+  driver and length. `older_keys` of them are older than the capture, so nobody knows their age. `calls_max`
+  and `bytes_max` are those of the most used key, not sums.
 - **`"result": "queued"`** means that the kernel finishes the call later. KryProbe does not
   see its end.
 - **Collect `calls` until their `interval` arrives**, and compare their number with its

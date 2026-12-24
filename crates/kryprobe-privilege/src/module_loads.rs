@@ -106,7 +106,7 @@ fn keep_modules_only(socket: &OwnedFd) -> std::io::Result<()> {
     );
     let step = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
     let mut filter = Vec::new();
-    for (index, word) in PREFIX.chunks_exact(4).enumerate() {
+    for (index, word) in PREFIX.as_chunks::<4>().0.iter().enumerate() {
         let word = word.iter().fold(0, |sum, byte| sum << 8 | u32::from(*byte));
         // To the last step, which drops the message.
         let to_the_end = 5 - 2 * index as u8;

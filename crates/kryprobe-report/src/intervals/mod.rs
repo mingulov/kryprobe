@@ -13,6 +13,7 @@
 mod cbom;
 mod diff;
 mod filter;
+mod keys;
 mod metrics;
 mod reader;
 mod table;
@@ -322,6 +323,43 @@ pub struct Interval {
     /// What observing cost in this interval, with `--cost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    /// The keys in use at the end of this interval, with `--keys`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<KeysInUse>,
+}
+
+/// Keys that transforms of the crypto API had at one moment. Those of ended
+/// connections are not in it, and those of the crypto library cannot be told.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeysInUse {
+    /// `false`: there were more keys than KryProbe has room for.
+    pub complete: bool,
+    /// Keys with the same names and length share a row.
+    pub rows: Vec<Keys>,
+}
+
+/// Keys of one algorithm and length. Never the keys themselves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Keys {
+    /// Algorithm family.
+    pub family: String,
+    /// Algorithm name.
+    pub algorithm: String,
+    /// Driver name.
+    pub driver: Option<String>,
+    /// Length of each key.
+    pub key_bytes: u32,
+    /// How many keys.
+    pub keys: u64,
+    /// How many of them are older than the capture. Nobody knows their age, and
+    /// their earlier calls are not counted.
+    pub older_keys: u64,
+    /// Age of the oldest of the others; `null` when there is none.
+    pub oldest_ns: Option<u64>,
+    /// Calls with the key that has the most.
+    pub calls_max: u64,
+    /// Bytes of the key that has the most.
+    pub bytes_max: u64,
 }
 
 /// Processor time that KryProbe itself used.

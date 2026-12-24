@@ -69,8 +69,9 @@ const WITH_VALUE: [&[&str]; 11] = [
     &["--workload-metadata"],
     &["--compare-rng-reference"],
 ];
-const WITHOUT_VALUE: [&[&str]; 10] = [
+const WITHOUT_VALUE: [&[&str]; 11] = [
     &["--cost"],
+    &["--keys"],
     &["--no-library"],
     &["--system"],
     &["--wide"],
@@ -82,8 +83,9 @@ const WITHOUT_VALUE: [&[&str]; 10] = [
     &["--require-ready"],
 ];
 /// Options that only make sense for a capture.
-const OF_CAPTURES: [&str; 16] = [
+const OF_CAPTURES: [&str; 17] = [
     "--cost",
+    "--keys",
     "--metrics-file",
     "--no-library",
     "--system",
@@ -343,6 +345,12 @@ impl Options {
                  saves them"
             )));
         }
+        if self.given.contains(&"--keys") && !self.filter(command)?.is_for_keys() {
+            return Err(usage(format!(
+                "{command}: --keys can be combined only with --filter-algorithm and --filter-driver: \
+                 nobody knows whose key it is"
+            )));
+        }
         if self.metrics_file.is_some() && self.interval.is_none() {
             return Err(usage(format!(
                 "{command}: --metrics-file needs --interval: it is written after each one"
@@ -366,6 +374,7 @@ impl Options {
             library: !self.given.contains(&"--no-library"),
             metrics_file: self.metrics_file.clone(),
             cost: self.given.contains(&"--cost"),
+            keys: self.given.contains(&"--keys"),
         })
     }
 
@@ -634,7 +643,7 @@ fn older_report(
     if options.view.wide || options.view.all {
         return not_both("--wide and --all");
     }
-    for name in ["--no-library", "--cost"] {
+    for name in ["--no-library", "--cost", "--keys"] {
         if options.given.contains(&name) {
             return not_both(name);
         }
@@ -798,7 +807,23 @@ mod tests {
             library: true,
             metrics_file: None,
             cost: false,
+            keys: false,
         }
+    }
+
+    #[test]
+    fn keys_can_be_filtered_only_by_their_names() {
+        let names = ["--filter-algorithm", "gcm*", "--filter-driver", "*-aesni"];
+        assert!(capture(&[&["report", "--keys"], &names[..]].concat()).keys);
+        for (filter, value) in [
+            ("--filter-comm", "x"),
+            ("--filter-service", "x"),
+            ("--filter-result", "ok"),
+        ] {
+            let reason = refused(&["watch", "--keys", filter, value]);
+            assert!(reason.contains("whose key it is"), "{filter}: {reason}");
+        }
+        assert!(!capture(&["report"]).keys);
     }
 
     #[test]

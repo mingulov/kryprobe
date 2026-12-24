@@ -12,6 +12,7 @@ For people who build scripts, monitoring or other programs on KryProbe.
 | JSON with a `schema` of its own | See [JSON output](json.md). Fields and records are never removed and never change their meaning under the same name of the format. `kryprobe.intervals/v2` can get new fields and new records, so skip what you do not know. The older formats do not change at all. |
 | Saved files | A newer KryProbe reads the files of older ones, with one exception: workload reports version 1 need 0.9 or older. |
 | Policy files | `version: 1` keeps its meaning. |
+| Metrics | Names and labels of the [metrics](monitoring.md) for Prometheus and OpenTelemetry. There can be new ones. |
 | Paths of the packages | `/usr/bin/kryprobe` and `/usr/lib/kryprobe`. |
 
 A change that breaks one of these comes only with a new name of the format, or with a

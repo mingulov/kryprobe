@@ -50,7 +50,7 @@ fn kconfig_size_align_and_offsets_pinned() {
     assert_eq!(std::mem::offset_of!(KConfig, aead_len_ok), 100);
     assert_eq!(std::mem::offset_of!(KConfig, setkey_ok), 101);
     assert_eq!(std::mem::offset_of!(KConfig, ahash_base_ok), 102);
-    assert_eq!(std::mem::offset_of!(KConfig, _pad5), 103);
+    assert_eq!(std::mem::offset_of!(KConfig, follow_keys), 103);
     assert_eq!(std::mem::offset_of!(KConfig, ahash_base_off), 104);
     assert_eq!(std::mem::offset_of!(KConfig, alg_flags_off), 108);
 }
@@ -236,4 +236,29 @@ fn keylen_fold_finds_lengths_that_differ_across_cpus() {
     let failed_only = fold_vkeylen(&[idle, lane(0, 0, 5, -22)]);
     assert_eq!((failed_only.success_obs, failed_only.failed_obs), (0, 5));
     assert_eq!((failed_only.mixed, failed_only.last_status), (0, -22));
+}
+
+/// The sensor writes these values, so the places of their fields are fixed.
+#[test]
+fn values_about_keys_are_read_from_their_places() {
+    use kryprobe_abi::kcrypto_agg::{VKeyUse, VTfmKey};
+    assert_eq!((size_of::<VTfmKey>(), size_of::<VKeyUse>()), (24, 24));
+    let words =
+        |words: &[u64]| -> Vec<u8> { words.iter().flat_map(|word| word.to_le_bytes()).collect() };
+    let key = VTfmKey {
+        alg: 7,
+        key_bytes: 32,
+        _pad: 0,
+        set_ns: 9,
+    };
+    assert_eq!(VTfmKey::from_bytes(&words(&[7, 32, 9])), Some(key));
+    assert_eq!(VTfmKey::from_bytes(&words(&[7, 32])), None);
+    // Three CPUs, of which the second never used the key.
+    let used = VKeyUse::sum(&words(&[2, 32, 5, 0, 0, 0, 3, 48, 5]));
+    let expected = VKeyUse {
+        calls: 5,
+        bytes: 80,
+        kh: 5,
+    };
+    assert_eq!(used, expected);
 }

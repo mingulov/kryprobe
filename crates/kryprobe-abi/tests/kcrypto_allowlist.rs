@@ -46,7 +46,7 @@ const KCONFIG_WANT: &[&str] = &[
     "aead_len_ok",
     "setkey_ok",
     "ahash_base_ok",
-    "_pad5",
+    "follow_keys",
     "ahash_base_off",
     "alg_flags_off",
 ];
@@ -275,7 +275,7 @@ fn field_lists_match_declarations() {
         aead_len_ok,
         setkey_ok,
         ahash_base_ok,
-        _pad5,
+        follow_keys,
         ahash_base_off,
         alg_flags_off,
     } = KConfig::default();
@@ -311,7 +311,7 @@ fn field_lists_match_declarations() {
         aead_len_ok,
         setkey_ok,
         ahash_base_ok,
-        _pad5,
+        follow_keys,
         ahash_base_off,
         alg_flags_off,
     );

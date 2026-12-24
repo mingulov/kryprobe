@@ -53,6 +53,50 @@ fn each_interval_has_its_own_part_of_the_cost() {
     assert!(shown.contains(line), "{shown}");
 }
 
+#[test]
+fn keys_with_the_same_names_and_length_share_a_row() {
+    let now = Cell::new(0);
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&[caller(1, 5)])]);
+    let kh = caller(1, 5).key.kh;
+    let key = |key_bytes, set_ns, calls| KeyInUse {
+        kh,
+        key_bytes,
+        set_ns,
+        calls,
+        bytes: 16 * calls,
+    };
+    let of_unknown = KeyInUse {
+        kh: 77,
+        ..key(16, None, 1)
+    };
+    script.keys = Some(vec![
+        key(16, Some(1), 3),
+        key(32, Some(2), 9),
+        key(16, None, 4),
+        of_unknown,
+    ]);
+    let (outcome, text) = play(&setup(Some(10)), &mut script, None);
+    outcome.expect("finished");
+    let interval = intervals(&text).remove(0);
+    let keys = interval.keys.expect("asked for");
+    let rows: Vec<_> = (keys.rows.iter())
+        .map(|row| {
+            (
+                row.key_bytes,
+                row.keys,
+                row.older_keys,
+                row.calls_max,
+                row.bytes_max,
+            )
+        })
+        .collect();
+    assert_eq!(rows, [(32, 1, 0, 9, 144), (16, 2, 1, 4, 64)]);
+    // Without its names a key cannot be shown.
+    assert!(!keys.complete);
+    let shown = summary(&text).expect("valid").render();
+    assert!(shown.contains("some keys are missing"), "{shown}");
+}
+
 /// The numbers of the file are totals, and stay correct over intervals.
 #[test]
 fn the_metrics_file_adds_up_the_intervals() {

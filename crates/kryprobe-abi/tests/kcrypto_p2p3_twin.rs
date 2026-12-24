@@ -52,7 +52,7 @@ fn bpf_kconfig_carries_p2p3_tail_in_order() {
         "pub aead_len_ok: u8,",
         "pub setkey_ok: u8,",
         "pub ahash_base_ok: u8,",
-        "pub _pad5: u8,",
+        "pub follow_keys: u8,",
         "pub ahash_base_off: u32,",
         "pub alg_flags_off: u32,",
     ] {

@@ -5,6 +5,30 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
+## 0.13.0 - not released
+
+KryProbe can run all the time, and other programs can use what it finds.
+
+### New
+
+- **`kryprobe service`** prints a unit of systemd that records all the time. A new page tells
+  [how to run it](docs/monitoring.md), with log rotation and monitoring.
+- **`--metrics-file FILE`** writes the totals for Prometheus after each interval.
+- **`kryprobe export`** writes a saved file as a CBOM (CycloneDX 1.6), or as metrics for OpenTelemetry.
+- **`--keys`** shows the keys in use by algorithm and size: how many, how old, and how often the most used one was used.
+  It never shows the keys themselves.
+- **`--cost`** shows how much processor time KryProbe itself takes.
+
+### Fixed
+
+- A kernel module that was loaded, used and removed again between two looks at the tables was not noticed. Now the
+  report says that something is missing.
+
+### For developers
+
+- The same commit and tools give the same bytes in every folder.
+- Rust 1.101.0.
+
 ## 0.12.0 - 2026-12-24
 
 A smaller project: about 100,000 lines less, most of them tools for measuring and demonstrations. What

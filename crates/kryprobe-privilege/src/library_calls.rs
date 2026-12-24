@@ -457,7 +457,7 @@ fn functions_gone(absent: &BTreeSet<&str>, loaded: Option<&BTreeSet<String>>) ->
     let gone = |name: &&str| absent.contains(name) && loaded.is_none_or(|all| all.contains(*name));
     let functions = FUNCTIONS
         .iter()
-        .filter(|function| function.modules.iter().any(|name| gone(name)));
+        .filter(|function| function.modules.iter().any(&gone));
     functions.count() as u64
 }
 

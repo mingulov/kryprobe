@@ -82,6 +82,8 @@ privileges.
   --wide           more columns: program, user, service, driver
   --all            all rows, each process for itself, and calls inside calls
   --no-library     without the calls of the crypto library: starts faster
+  --keys           the keys in use at the end: how old they are, and how many
+                   calls and bytes the most used one had. Never the keys
   --cost           how much processor time KryProbe itself takes (needs root).
                    Until the end the kernel measures all BPF programs, which
                    makes each run of them a little slower

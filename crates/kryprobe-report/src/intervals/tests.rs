@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::super::{Cost, Driver, Library, LibraryTotals, Loss, Missed};
+use super::super::{Cost, Driver, Keys, KeysInUse, Library, LibraryTotals, Loss, Missed};
 use super::*;
 
 const SESSION: &str = "6f1c2c1e-0f5e-4a53-9a0b-0a5a3f1f2d10";
@@ -95,6 +95,7 @@ fn interval(seq: u64, rows: u64, calls: u64, loss: Vec<Loss>) -> IntervalRecord 
         filtered_calls: 0,
         library: None,
         cost: None,
+        keys: None,
     })
 }
 
@@ -568,6 +569,7 @@ fn impossible_numbers_are_refused_and_do_not_overflow() {
                 filtered_calls: 0,
                 library: None,
                 cost: None,
+                keys: None,
             }),
         ],
     ] {
@@ -780,10 +782,16 @@ fn the_published_schema_names_the_same_fields() {
     let mut with_cost = interval(1, 0, 0, vec![loss.clone()]);
     if let IntervalRecord::Interval(interval) = &mut with_cost {
         interval.cost = Some(Cost::default());
+        interval.keys = Some(KeysInUse::default());
     }
     let cost = serde_json::to_value(Cost::default()).expect("cost");
     let known = &schema["$defs"]["interval"]["properties"]["cost"]["properties"];
     assert_eq!(keys(&cost), keys(known));
+    let known = &schema["$defs"]["interval"]["properties"]["keys"]["properties"];
+    let in_use = serde_json::to_value(KeysInUse::default()).expect("keys");
+    assert_eq!(keys(&in_use), keys(known));
+    let row = serde_json::to_value(Keys::default()).expect("keys");
+    assert_eq!(keys(&row), keys(&known["rows"]["items"]["properties"]));
     let records = [
         start(1, 1),
         calls(1, "curl", 1),
@@ -803,7 +811,9 @@ fn the_published_schema_names_the_same_fields() {
         let is_old = |key: &String| {
             let is_new = matches!(
                 (kind.as_str(), key.as_str()),
-                ("start" | "interval", "library") | ("interval", "cost") | ("end", "library_calls")
+                ("start" | "interval", "library")
+                    | ("interval", "cost" | "keys")
+                    | ("end", "library_calls")
             );
             !is_new
         };

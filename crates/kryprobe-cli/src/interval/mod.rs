@@ -14,14 +14,14 @@ pub(crate) use session::{Subject, run, run_with};
 use crate::live::LiveError;
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
 use kryprobe_privilege::kcrypto_backend::{
-    CallIdentity, Caller, CumulativeReading, FinalReading, RetireCandidate,
+    CallIdentity, Caller, CumulativeReading, FinalReading, KeyInUse, RetireCandidate,
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
 use kryprobe_privilege::places::{container_of, service_of};
 use kryprobe_privilege::probe_cost::ProbeCost;
 use kryprobe_report::intervals::{
-    Calls, Cost, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Library,
-    LibraryTotals, Loss, LossReason, Missed, Rotated, Start, View, render_interval,
+    Calls, Cost, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Keys, KeysInUse,
+    Library, LibraryTotals, Loss, LossReason, Missed, Rotated, Start, View, render_interval,
 };
 use ledger::{Change, Ledger};
 use metrics_file::MetricsFile;
@@ -57,6 +57,11 @@ trait Counters {
     fn switched_off(&mut self) -> bool;
     /// What observing cost so far, when somebody asked for it.
     fn cost(&mut self) -> Result<Option<ProbeCost>, LiveError> {
+        Ok(None)
+    }
+    /// The keys in use now, when somebody asked for them, and whether some are
+    /// missing.
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, bool)>, LiveError> {
         Ok(None)
     }
 }
@@ -546,6 +551,8 @@ fn capture(
             filtered_calls: filtered_library_calls,
             functions_unavailable: library_unavailable,
         });
+        let keys =
+            (counters.keys()?).map(|(keys, full)| keys_in_use(&keys, full, reading, setup.filter));
         let interval = Interval {
             schema: INTERVALS_V2.to_owned(),
             session: setup.session.clone(),
@@ -574,6 +581,7 @@ fn capture(
                     process_ns: now.process_ns.saturating_sub(before.process_ns),
                 }
             }),
+            keys,
         };
         calls = calls.saturating_add(interval.calls);
         library_calls = library_calls
@@ -639,6 +647,45 @@ fn capture(
         }
         retire(counters, &mut ledger, &change)?;
     }
+}
+
+/// Keys with the same names and length share a row, the most used first.
+fn keys_in_use(
+    keys: &[KeyInUse],
+    full: bool,
+    reading: &CumulativeReading,
+    filter: &Filter,
+) -> KeysInUse {
+    let mut rows: BTreeMap<_, Keys> = BTreeMap::new();
+    let mut complete = !full;
+    for key in keys {
+        let Some(identity) = reading.identities.get(&key.kh) else {
+            // Its first call came after the names were read.
+            complete = false;
+            continue;
+        };
+        let names = (identity.family, &identity.algorithm, &identity.driver);
+        let row = rows.entry((names, key.key_bytes)).or_insert_with(|| Keys {
+            family: identity.family.to_owned(),
+            algorithm: identity.algorithm.clone(),
+            driver: identity.driver.clone(),
+            key_bytes: key.key_bytes,
+            ..Keys::default()
+        });
+        row.keys += 1;
+        row.older_keys += u64::from(key.set_ns.is_none());
+        let age = key
+            .set_ns
+            .map(|set_ns| reading.read_end_ns.saturating_sub(set_ns));
+        row.oldest_ns = row.oldest_ns.max(age);
+        row.calls_max = row.calls_max.max(key.calls);
+        row.bytes_max = row.bytes_max.max(key.bytes);
+    }
+    let mut rows: Vec<_> = rows.into_values().collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.calls_max));
+    let keys = KeysInUse { complete, rows };
+    // The options allow no other filters.
+    keys.filtered(filter).unwrap_or_default()
 }
 
 /// Makes room in the kernel's table. Only after the last calls of these rows

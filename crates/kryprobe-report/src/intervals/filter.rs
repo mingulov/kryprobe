@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Which rows of a capture to show.
 
-use super::Calls;
 use super::table::command;
+use super::{Calls, Keys};
 use std::collections::BTreeMap;
 
 /// Limits a capture to some of its rows. Values of one filter are
@@ -142,6 +142,27 @@ impl Filter {
             false
         });
         (left_out, unknown)
+    }
+
+    /// Whether these keys pass; `None` when a filter looks at something that is
+    /// not known about keys, such as the process.
+    pub(super) fn passes(&self, keys: &Keys) -> Option<bool> {
+        let mut passes = true;
+        for (field, values) in &self.by {
+            let name = match field {
+                Field::Algorithm => Some(&keys.algorithm),
+                Field::Driver => keys.driver.as_ref(),
+                _ => return None,
+            };
+            passes &= name.is_some_and(|name| values.iter().any(|value| like(value, name)));
+        }
+        Some(passes)
+    }
+
+    /// Whether these filters can be used for keys, too.
+    #[must_use]
+    pub fn is_for_keys(&self) -> bool {
+        self.passes(&Keys::default()).is_some()
     }
 
     /// What the filters say about a row.

@@ -15,7 +15,7 @@ exclude = ["crates/bpf-kcrypto", "crates/kryprobe-bpf-shared"]
 [workspace.package]
 # Not for crates.io. The dependencies on each other need no version for that.
 publish = false
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.101"

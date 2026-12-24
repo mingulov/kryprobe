@@ -59,7 +59,7 @@ fn quoted(word: &str) -> Option<String> {
     if word.chars().any(char::is_control) {
         return None;
     }
-    let text = word.replace('%', "%%").replace('$', "$$");
+    let text = word.replace('%', "%%");
     let plain = |c: char| c.is_ascii_alphanumeric() || "/._-=:,@%$+".contains(c);
     if !text.is_empty() && text.chars().all(plain) {
         return Some(text);
@@ -75,10 +75,16 @@ fn unit(program: &Path, arguments: &[String], metrics_file: Option<&Path>) -> Op
     for argument in arguments {
         let _ = write!(command, " {}", quoted(argument)?);
     }
-    // The service sees all other folders as read-only.
-    let metrics = match metrics_file.and_then(Path::parent) {
-        Some(folder) => format!("ReadWritePaths={}\n", quoted(folder.to_str()?)?),
-        None => String::new(),
+    // Only in commands it is the begin of a variable.
+    let command = command.replace('$', "$$");
+    // The service sees all other folders as read-only. This one can belong to
+    // another user than root.
+    let (metrics, also) = match metrics_file.and_then(Path::parent) {
+        Some(folder) => (
+            format!("ReadWritePaths={}\n", quoted(folder.to_str()?)?),
+            " CAP_DAC_OVERRIDE",
+        ),
+        None => (String::new(), ""),
     };
     Some(format!(
         "\
@@ -100,8 +106,9 @@ LogsDirectory=kryprobe
 LogsDirectoryMode=0700
 {metrics}ProtectSystem=strict
 NoNewPrivileges=yes
-RestrictAddressFamilies=none
-CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_SYSLOG CAP_DAC_READ_SEARCH
+# For the messages of the kernel about loaded modules.
+RestrictAddressFamilies=AF_NETLINK
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_PTRACE CAP_SYSLOG CAP_DAC_READ_SEARCH{also}
 
 [Install]
 WantedBy=multi-user.target
@@ -120,7 +127,7 @@ mod tests {
             ("--interval", "--interval"),
             ("/usr/bin/kryprobe", "/usr/bin/kryprobe"),
             ("50%", "50%%"),
-            ("$HOME", "$$HOME"),
+            ("$HOME", "$HOME"),
             ("*aes*", "\"*aes*\""),
             ("a b", "\"a b\""),
             ("say \"hi\" \\", "\"say \\\"hi\\\" \\\\\""),
@@ -128,6 +135,18 @@ mod tests {
         ] {
             assert_eq!(quoted(word).as_deref(), Some(expected));
         }
+        let words = ["$HOME".to_owned()];
+        let text = unit(
+            Path::new("/usr/bin/kryprobe"),
+            &words,
+            Some(Path::new("/$a/x")),
+        );
+        let text = text.expect("a unit");
+        assert!(
+            text.contains("\nExecStart=/usr/bin/kryprobe $$HOME\n"),
+            "{text}"
+        );
+        assert!(text.contains("\nReadWritePaths=/$a\n"), "{text}");
         // A new line would begin a setting of its own.
         assert_eq!(quoted("x\nExecStartPre=/tmp/evil"), None);
     }
@@ -141,8 +160,11 @@ mod tests {
             with.contains("\nReadWritePaths=\"/var/lib/node exporter\"\n"),
             "{with}"
         );
+        // The folder can belong to the user of `node_exporter`.
+        assert!(with.contains(" CAP_DAC_OVERRIDE\n"), "{with}");
         let without = text(None);
         assert!(!without.contains("ReadWritePaths"), "{without}");
+        assert!(!without.contains("CAP_DAC_OVERRIDE"), "{without}");
         assert!(without.contains("\nExecStart=/usr/bin/kryprobe report --json\n"));
     }
 }

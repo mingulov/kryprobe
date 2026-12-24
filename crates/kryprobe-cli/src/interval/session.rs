@@ -17,8 +17,8 @@ use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_privilege::host::{self, STALL_LIMIT};
 use kryprobe_privilege::kallsyms;
 use kryprobe_privilege::kcrypto_backend::{
-    CallIdentity, Caller, Callers, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend,
-    RetireCandidate, register_kcrypto_profile,
+    CallIdentity, Caller, Callers, CumulativeReading, FinalReading, KCryptoBackend, KeyInUse,
+    ProfileBackend, RetireCandidate, register_kcrypto_profile,
 };
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::{ProcCryptoEntry, snapshot_proc_crypto};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
@@ -276,6 +276,9 @@ fn configure(
         capacity = capacity.with_library(cpus.unwrap_or(u32::MAX));
     }
     concrete.stage_session_inputs(object);
+    if request.keys {
+        capacity = capacity.with_keys(cpus.unwrap_or(u32::MAX));
+    }
     concrete.stage_context_capacity(capacity);
     live::note_attaching();
     backend
@@ -388,6 +391,7 @@ fn observe(
         pausing_noted: setup.probes.as_deref() != Some(ProbeKind::Trampoline.name())
             || probe_kind::tasks_can_pause() != Some(false),
         measuring,
+        keys_max: request.keys.then_some(capacity.keys),
         seen_off: &seen_off,
         off_noted: false,
     };
@@ -425,6 +429,8 @@ struct LiveCounters<'a, 'b> {
     pausing_noted: bool,
     /// The kernel measures as long as this lives.
     measuring: Option<Measuring>,
+    /// Room for keys, when somebody asked for them.
+    keys_max: Option<u32>,
     seen_off: &'a Cell<bool>,
     off_noted: bool,
 }
@@ -477,6 +483,13 @@ impl Counters for LiveCounters<'_, '_> {
             .session_cost(self.generation)
             .map(Some)
             .map_err(|err| live::backend_err("own cost", err))
+    }
+
+    fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, bool)>, LiveError> {
+        self.keys_max
+            .map(|max| self.backend.session_keys(self.generation, max))
+            .transpose()
+            .map_err(|err| live::backend_err("keys", err))
     }
 
     fn switched_off(&mut self) -> bool {
