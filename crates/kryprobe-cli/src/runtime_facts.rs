@@ -302,6 +302,8 @@ mod tests {
                 "0" => FipsState::Disabled,
                 _ => FipsState::Unreadable,
             },
+            // Some kernels are built without a FIPS mode.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => FipsState::Unsupported,
             Err(_) => FipsState::Unreadable,
         };
         assert_eq!(kernel_fips_state(), expected);
