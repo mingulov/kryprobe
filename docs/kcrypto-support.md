@@ -71,7 +71,7 @@ are, and `report -v` names them.
 | 6.12.114, 6.6.160 | 31 | none |
 | 6.1.196 | 28 | 4: `chacha20poly1305_encrypt`, `chacha20poly1305_decrypt` and the same two with `x` |
 | 5.19.17, 5.15.223, 5.13.19 | 27, 25, 26 | 5: these four and `sha1_init` |
-| 5.10.276 | 15 | 13: `sha1_init` and 12 in modules |
+| 5.10.276 | 15 | 14: `sha1_init` and 13 in modules |
 
 These are the functions of the kernel itself and of the modules that were loaded in the test. The
 kernels up to 6.1 cannot hook a function with more than six arguments, and modules have
