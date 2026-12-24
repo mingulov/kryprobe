@@ -66,11 +66,12 @@ pub fn fsession_capable() -> ProbeOutcome {
 /// `EINVAL` is the normal answer of a kernel that does not know the attach
 /// type: nothing is broken.
 fn refused_fsession(errno: i32) -> String {
-    if errno == libc::EINVAL {
-        format!("the kernel refused an fsession program (errno 22); {ONLY_LIFECYCLE}")
+    let reason = if errno == libc::EINVAL {
+        ONLY_LIFECYCLE
     } else {
-        format!("attach type 58 refused (errno {errno}) despite session kfuncs")
-    }
+        "despite session kfuncs"
+    };
+    format!("attach type 58 refused (errno {errno}); {reason}")
 }
 
 /// Info-only: is vmlinux BTF present on this host?
@@ -202,6 +203,8 @@ mod tests {
     fn a_missing_kernel_feature_is_explained() {
         let normal = refused_fsession(libc::EINVAL);
         assert!(normal.contains(ONLY_LIFECYCLE));
+        // `lifecycle_verdict` in scripts/sudo_lane.py looks for these words.
+        assert!(normal.starts_with("attach type 58 refused (errno 22)"));
         assert!(refused_fsession(libc::ENOMEM).contains("errno 12"));
         assert!(!refused_fsession(libc::ENOMEM).contains(ONLY_LIFECYCLE));
     }

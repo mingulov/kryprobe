@@ -1674,7 +1674,9 @@ class PreparedIntegrity(unittest.TestCase):
             self.assertEqual((root / "summary.json").read_text(), "first run terminal verdict\n")
 
     def test_only_the_runtime_fsession_refusal_counts_as_supported_refusal(self):
-        reason = "report: unsupported: kcrypto_fsession_unavailable (attach type 58 refused (errno 22) despite session kfuncs)"
+        # The text of `refused_fsession` in kryprobe-privilege/src/probe/host_rows.rs.
+        reason = ("report: unsupported: kcrypto_fsession_unavailable (attach type 58 refused (errno 22); "
+                  "Linux before 7.0 does not have this)")
         self.assertEqual(lane.lifecycle_verdict(4, reason), "SUPPORTED_REFUSAL")
         # 10 hooks, and up to 2 more where the kernel has the function.
         for attached in (10, 11, 12):
