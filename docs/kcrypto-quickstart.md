@@ -143,7 +143,7 @@ more than usual.
 | `FENCE quiescent` | No probe was running when the counters were read |
 | `KH TGID COMM UID CALLS OP ALGORITHM ORIGIN` | Callers: process ID, thread name, user ID, what they called, and [where the calls come from](call-origin.md). `KH` identifies the row of the first table |
 | `ORIGIN of calls` | The calls of all callers by origin |
-| `MISSED` | The kernel skipped probe runs, so the counts are too low. It happens when several busy tasks share a CPU, on kernels with [certain preemption modes](kcrypto-capture-allowlist.md#calls-the-kernel-skips-fexit-guard-skips-fix-wave-g-c1) |
+| `MISSED` | The kernel skipped probe runs, so the counts are too low. It happens when several busy tasks share a CPU, on kernels with [certain preemption modes](kcrypto-support.md#missed-calls-on-busy-cpus) |
 | `WINDOW` | Requested and actual time. It begins when all hooks are attached |
 
 Lines on stderr that start with `kryprobe:` are progress and diagnostics.
