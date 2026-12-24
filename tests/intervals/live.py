@@ -430,7 +430,8 @@ def a_late_module_is_a_loss(binary, directory):
         known = subprocess.run(["modprobe", "--dry-run", name], capture_output=True)
         return known.returncode == 0 and not Path("/sys/module", name).exists()
 
-    module = next(filter(can_come, ["libcurve25519", "libarc4", "libdes", "libsm3"]), None)
+    # Both have the same functions in all kernels.
+    module = next(filter(can_come, ["libarc4", "libdes"]), None)
     if module is None:
         return "not tested: this kernel has no such module that is not loaded"
     try:
