@@ -51,5 +51,22 @@ journalctl -b -o short-monotonic -u kryprobe-boot.service | grep 'live canary=32
 live=$(python3 -c 'import json; print(int(json.load(open("timing.json"))["live_since_ns"]) // 1000)')
 [ "$live" -lt "$(systemctl show -P UserspaceTimestampMonotonic)" ]
 kryprobe report session.json | head -n 25
+
+# The unit of docs/monitoring.md, with all its limits.
+mkdir -p /var/lib/metrics
+chown nobody /var/lib/metrics
+kryprobe service --interval 5s --keys --metrics-file /var/lib/metrics/kryprobe.prom \
+    >/etc/systemd/system/kryprobe.service
+systemd-analyze verify /etc/systemd/system/kryprobe.service
+systemctl daemon-reload
+systemctl start kryprobe.service
+sleep 8
+head -c 100000 /dev/urandom | sha256sum
+sleep 8
+systemctl is-active kryprobe.service
+grep '^kryprobe_intervals_total [1-9]' /var/lib/metrics/kryprobe.prom
+systemctl stop kryprobe.service
+[ "$(systemctl show -P Result kryprobe.service)" = success ]
+kryprobe report /var/log/kryprobe/crypto.jsonl | head -n 25
 [ "$(getenforce)" = Enforcing ]
 echo "BOOT TEST passed on $(uname -r)"

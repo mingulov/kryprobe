@@ -25,6 +25,7 @@ impl KeysInUse {
             out.push_str("  no key with a call\n");
         } else {
             let heads = [
+                "TYPE",
                 "ALGORITHM",
                 "DRIVER",
                 "KEY",
@@ -55,6 +56,8 @@ fn line(keys: &Keys) -> Vec<String> {
         None => "-".to_owned(),
     };
     vec![
+        // A keyed hash can be both `ahash` and `shash`: two layers, two keys.
+        sanitize_cell(&keys.family),
         sanitize_cell(&keys.algorithm),
         sanitize_cell(keys.driver.as_deref().unwrap_or("-")),
         (u64::from(keys.key_bytes) * 8).to_string(),
