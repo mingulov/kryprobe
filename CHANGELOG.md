@@ -5,7 +5,7 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
-## 0.11.0 - not released
+## 0.11.0 - 2026-12-24
 
 Reports show for whom the kernel uses its crypto library, not only the crypto API.
 
@@ -24,9 +24,18 @@ Reports show for whom the kernel uses its crypto library, not only the crypto AP
   key size, tag size and failed authentication.
 - **Public-key operations** by algorithm: RSA, ECDSA, ML-DSA, DH, ECDH and Curve25519.
 - The origin `wireguard`. The random number generator of `/dev/urandom` has the origin `random`.
-- Reports say how many functions of the library the running kernel hides, and `-v` names them.
+- Reports say how many functions of the library cannot be observed on the running kernel, and `-v` names them.
+  `diff` does not compare calls of functions that only one of the two kernels lets KryProbe observe.
 - Functions of modules that are loaded during a capture are observed from then on. That interval says that
   something is missing.
+- New reasons for something missing: `skipped_library_probes` and `library_caller_table_full`. Both are about
+  the library only.
+
+### Fixed
+
+- Some calls were taken for calls inside others, so they were missing from the table and only `--all` showed them:
+  hashes of a key derivation (`keyctl`, Kerberos) and allocations by `crypto_clone_*` and `crypto_get_default_*`.
+- `diff` said "no calls in either of them" when the only calls were of functions that it does not compare.
 
 ## 0.10.0 - 2026-12-24
 

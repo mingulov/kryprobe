@@ -9,7 +9,7 @@ algorithms, drivers and key sizes, how often, and with which errors. For example
 $ sudo kryprobe report
 2026-12-24T12:00:51Z .. 2026-12-24T12:01:51Z
   KryProbe 0.11.0 on web1, kernel 6.12.114 x86_64, FIPS mode disabled
-  83374 calls to the crypto API and 914 to its library, nothing is missing
+  83374 calls to the crypto API and 1096 to its library, nothing is missing
 
   COMMAND    PID     ALGORITHM                 KEY  OPERATION  RESULT   ORIGIN    CALLS     BYTES
   kworker/*  4 PIDs  xts(aes)                  512  encrypt    ok       dm-crypt  81920  41943040
@@ -24,9 +24,10 @@ $ sudo kryprobe report
 Crypto library and public keys, not included in the calls above:
   COMMAND    PID     ALGORITHM         KEY  OPERATION  RESULT  ORIGIN     CALLS   BYTES
   kworker/*  6 PIDs  chacha20poly1305  256  decrypt    ok      wireguard    303  374492
-  kworker/*  7 PIDs  chacha20poly1305  256  encrypt    ok      wireguard    303  369644
-  kworker/*  3 PIDs  blake2s           -    update     ok      wireguard    200    8754
-  kworker/*  3 PIDs  blake2s           -    final      ok      wireguard    102       0
+  kworker/*  6 PIDs  chacha20poly1305  256  encrypt    ok      wireguard    303  369644
+  (kernel)   -       blake2s           -    update     ok      wireguard    216    9074
+  (kernel)   -       blake2s           -    update     ok      random       158    1012
+  (kernel)   -       blake2s           -    final      ok      wireguard    110       0
   kworker/*  3 PIDs  curve25519        256  derive     ok      wireguard      6       0
 ```
 

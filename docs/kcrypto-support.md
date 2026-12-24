@@ -18,7 +18,7 @@ accepted prior verdicts forward, marked as such.
 One binary for all of them. It has no list of kernels: at each start it looks
 at the functions, types and program kinds that the running kernel has, and
 uses those. `sudo kryprobe doctor` shows the result for your kernel. Tested with
-0.10.0:
+0.11.0:
 
 | Kernel | Hooks of `report` and `watch` | `request-lifecycle` |
 |---|---|---|
@@ -83,12 +83,18 @@ are, and `report -v` names them.
 | 6.12.114, 6.6.160 | 31 | none |
 | 6.1.196 | 28 | 4: `chacha20poly1305_encrypt`, `chacha20poly1305_decrypt` and the same two with `x` |
 | 5.19.17, 5.15.223, 5.13.19 | 27, 25, 26 | 5: these four and `sha1_init` |
-| 5.10.276 | 15 | 17: `sha1_init`, and all functions in modules |
+| 5.10.276 | 15 | 13: `sha1_init` and 12 in modules |
 
 These are the functions of the kernel itself and of the modules that were loaded in the test. The
 kernels up to 6.1 cannot hook a function with more than six arguments, and modules have
 type information only since 5.11. Functions that are not observed do not make a report incomplete:
 the report names them, and says nothing about their calls.
+
+Without root, KryProbe can read the type information of modules only with the capability `CAP_SYS_ADMIN`.
+Without it, the functions of modules are among those that cannot be observed.
+
+`BYTES` is the length that the caller gives to the function. For `chacha20poly1305_decrypt()` it includes
+the tag of 16 bytes, for AES-GCM it does not. In JSON it is `null` where a function does not get a length.
 
 A driver of the crypto API can have the same name as a function of the library, for example
 `md5_update` on RHEL 9. Its calls are in the first table, so it is not observed again.
@@ -130,7 +136,9 @@ runs that the kernel skipped, which can be more than the number of calls.
 library while a probe runs on the same CPU, and the kernel then skips the inner probe. The random number generator does that
 up to once a second on each CPU. Measured on 7.4, with CPUs that did nothing but crypto calls: 2 missed calls beside 2,500,000
 counted ones. The report then says `missing: skipped_library_probes (1)` and ends with exit code 3. The table of the crypto
-API is complete all the same. `--no-library` leaves the library out.
+API is complete all the same. Very rarely the skipped probe is one of the crypto API: on 7.0.14 that was
+1 call of 3,600,000, in one of 20 captures. The report then says `missing: skipped_probes (1)`. With `--no-library` there
+was no loss in 20 captures.
 
 **What to do on 5.12 to 6.13 with the mode `full`:** start the kernel with the option
 `preempt=voluntary`. `doctor` says so when it applies.

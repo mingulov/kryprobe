@@ -49,7 +49,8 @@ rules for a program that reads them:
   several, for example `sha256_update` and `sha256_final`, and rows of parts of an observed
   call have `"inner": true`. `family` is `library` or `public-key`.
 - **`library.functions_unavailable`** in `start` names functions of the library that this kernel
-  has and does not let KryProbe observe. Their calls are missing, and no `loss` says so. Without
+  has and that KryProbe cannot observe. Their calls are missing, and no `loss` says so. An `interval`
+  has the same field when a module with such functions was loaded in it. Without
   `library` (0.10, or `--no-library`) no call of the library was observed.
 - **`"result": "queued"`** means that the kernel finishes the call later. KryProbe does not
   see its end.
