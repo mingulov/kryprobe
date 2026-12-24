@@ -61,7 +61,7 @@ case "$1" in
 esac
 kryprobe --version
 # Offline command contract only, not a live-kernel qualification.
-kryprobe library-counts --help | grep -Fq -- '--system'
+kryprobe library-counts --help | grep -Fq -- '--duration T'
 kryprobe doctor --versions --json >/tmp/kryprobe-doctor.json
 grep -Fq '"profile_pins_enforced":true' /tmp/kryprobe-doctor.json
 kryprobe selftest synthetic --out /tmp/kryprobe-test.json >/tmp/kryprobe-synthetic.log

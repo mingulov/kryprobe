@@ -105,9 +105,14 @@ runs that the kernel skipped, which can be more than the number of calls.
 **What to do on 5.12 to 6.13 with the mode `full`:** start the kernel with the option
 `preempt=voluntary`. `doctor` says so when it applies.
 
-**Cost:** `fexit` takes about 0.07 µs for each call, `kprobe.session` about 0.2 µs (7.4, at
-2.8 GHz). While probes of the second kind are attached, the kernel also keeps 4 KB of
-memory for each thread of the system.
+**Cost:** while a report runs, one call takes about 1.3 to 1.5 µs longer on 7.4, and 3.5 to
+3.9 µs on 6.12.114. That was measured in a virtual machine with two CPUs and a program that
+does nothing but short calls: it still made 92,000 to 106,000 calls a second on 7.4, and
+46,000 to 52,000 on 6.12.114, instead of 112,000 to 140,000. Other work slows down less.
+Compared with 0.9.0 that is the same on 7.4, and about 10 % fewer calls a second on 6.12.114.
+
+While probes of the kind `kprobe.session` are attached, the kernel also keeps 4 KB of memory
+for each thread of the system.
 
 ## Hook basis (verified)
 
