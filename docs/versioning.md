@@ -1,75 +1,59 @@
-# Versions
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+# What stays stable
+
+For people who build scripts, monitoring or other programs on KryProbe.
+
+## Stays as it is
+
+| What | The promise |
+|---|---|
+| Commands and options in [commands](commands.md) | They keep their names and meaning. When one gets a better name, the old one goes on working: `token mint` still does what `caps grant` does. |
+| [Exit codes](commands.md) | No code changes its meaning. |
+| JSON with a `schema` of its own | See [JSON output](json.md). Fields and records are never removed and never change their meaning under the same name of the format. `kryprobe.intervals/v2` can get new fields and new records, so skip what you do not know. The older formats do not change at all. |
+| Saved files | A newer KryProbe reads the files of older ones, with one exception: workload reports version 1 need 0.9 or older. |
+| Policy files | `version: 1` keeps its meaning. |
+| Paths of the packages | `/usr/bin/kryprobe` and `/usr/lib/kryprobe`. |
+
+A change that breaks one of these comes only with a new name of the format, or with a
+line under "Can affect your scripts" in the [changelog](../CHANGELOG.md).
+
+## Can change in any release
+
+- Tables, their columns and all other text for people, on standard output and standard
+  error. Read `--json` in scripts.
+- The lines of `doctor`. Its exit code stays. Fields can be added to `doctor --json`.
+- Which crypto functions are observed. A new kernel can have others, and a report names
+  those that it cannot observe.
+- The words in `loss`, `origin` and other lists can become more.
+- Environment variables, except those in [commands](commands.md).
+- The files of the build, and the interfaces between the Rust crates. They are not published.
+
+## Kernels
+
+KryProbe looks at what the running kernel can do, not at its version. The
+[tested kernels](kcrypto-support.md#kernels-tested) are the oldest, all long-term and the
+newest ones. A new kernel can rename or remove what KryProbe observes. It then says so and
+does not guess.
 
 ## Releases
 
-`[workspace.package].version` in `Cargo.toml` is the only place with the version of
-KryProbe. The [releases page](https://github.com/mingulov/kryprobe/releases) shows which
-versions are published; release notes in the source tree do not mean that. 0.2.0 to
-0.5.0 are not there: 0.5.1 contains them.
+The [releases page](https://github.com/mingulov/kryprobe/releases) shows which versions
+are published. 0.2.0 to 0.5.0 are not there: 0.5.1 contains them. A published tag is never
+moved, and the files of a release are never replaced. A release that only updates
+dependencies changes the last number of the version.
 
-A published tag is never moved, and the files of a release are never replaced. A new
-version of KryProbe does not change the numbers below.
+## All formats
 
-## Internal surfaces
+| Format | Where | Versions that can be read |
+|---|---|---|
+| `kryprobe.intervals` | JSON of `report`, `watch` and `run` | v1, v2 |
+| `kryprobe/library-entry-counts` | JSON of `library-counts` | v1, and v2 with `--all`; not read by `report FILE` |
+| `kryprobe.rng-reference` | JSON of `report --compare-rng-reference` | v1; not read by `report FILE` |
+| `kryprobe.event` | older event files | v0 |
+| API-return session | `--session-out`, and boot capture | v1; v2 for a native ahash |
+| Workload report and snapshot | `--format workload-json` | reports v2 to v5, snapshots v1 |
+| `kryprobe.kcrypto.lifecycle` and its session | `request-lifecycle` | v1, v2 |
+| Policy | `check --policy` | `version: 1` |
 
-The independent markers below are not product releases. Each marker versions
-exactly one surface; a change to one surface never bumps another
-marker's version.
-
-| Marker | Surface | Scheme | Current |
-|---|---|---|---|
-| `ABI_VERSION` (`kryprobe-abi/src/ids.rs`) | BPF↔host wire header (`RawEventHeader`) | `u16`, exact match | `0` |
-| `EVENT_SCHEMA_V0` (`kryprobe-report/src/lib.rs`) | JSONL event envelope `schema` field | frozen string | `kryprobe.event/v0` |
-| `CONTRACT_VERSION_V0` (`kryprobe-report/src/lib.rs`) | `session_start` payload `contract_version` | frozen string | `v0-proposed` |
-| policy `version` (`kryprobe-policy/src/rule.rs`) | policy file (JSON; also YAML until 0.11) | `u32`, exact match | `1` |
-| `KCRYPTO_LIFECYCLE_V1` (`kryprobe-report/src/lib.rs`) | kcrypto lifecycle payload `schema` (standalone report JSON; no v0 envelope carriage) | frozen string (bytes freeze after T05 review) | `kryprobe.kcrypto.lifecycle/v1` |
-| `KCRYPTO_LIFECYCLE_V2` (`kryprobe-report/src/lib.rs`) | enriched kcrypto lifecycle payload `schema` (v1 six keys + optional submit-pinned evidence words; tier-2 U2) | frozen string (bytes freeze after review) | `kryprobe.kcrypto.lifecycle/v2` |
-| lifecycle session envelope | streamed JSONL rows, one payload pin per session | closed reader per envelope | v1 / v2 |
-| API-return session | readiness and terminal reconciliation | closed reader per schema | v1; v2 for qualified native ahash/final |
-| workload report | stored workload evidence and human replay | closed reader per schema | v2, v3, v4 and v5; v1 until 0.9 |
-| capture | JSON lines of `report`, `watch` and `run`, read back by `report FILE` and `diff` | string in every record; new fields can come, see [JSON output](json.md) | `kryprobe.intervals/v2`; v1 can be read |
-| library entry counts | JSON of `library-counts`; not readable by `report FILE` | frozen string | `kryprobe/library-entry-counts/v1`; `/v2` with `--all` |
-| RNG reference comparison | JSON of `report --compare-rng-reference` | frozen string | `kryprobe.rng-reference/v1` |
-
-## Bump rules
-
-- A marker bumps only when its surface's wire/parse contract changes in
-  a way an old reader could misread (removed/renamed field, changed
-  semantics, widened enum with new meaning). Additive, ignorable
-  changes do not bump.
-- Bumping means adding the new const/value next to the old one and
-  updating this table — never editing a frozen value in place.
-- `ABI_VERSION` is carried in every BPF event header; the BPF and host
-  sides must agree or `split_header` refuses the event (fail-closed).
-
-## Reader tolerance
-
-Input validation is version-specific. Supporting a newer wire format never
-changes what an old one can prove:
-
-- `split_header` rejects any `RawEventHeader.version != ABI_VERSION`.
-- The JSONL validator requires exactly `EVENT_SCHEMA_V0` on every
-  record.
-- `validate_lifecycle_v1` requires exactly `KCRYPTO_LIFECYCLE_V1`
-  (any other version is an `UnknownVersion` finding, fail-closed);
-  `validate_lifecycle_v2` likewise requires exactly
-  `KCRYPTO_LIFECYCLE_V2` for the enriched payload.
-- The lifecycle session validator accepts the two released
-  pairings (tier-2 U2 accept-N/N-1 on this surface): envelope
-  `lifecycle-session/v1` pinning payload-v1, or envelope
-  `lifecycle-session/v2` pinning payload-v2. Cross-version pins
-  and mixed-version records refuse fail-closed.
-- The policy parser accepts only `version: 1` (any other version is a
-  usage error, exit 2).
-- Stored workload v1 can be read with KryProbe 0.9 or before. V2
-  carries no window claim; v3 requires a window; v4 adds closed evidence
-  words and supports the original counted digest readiness receipt. V5
-  identifies a separately qualified native ahash/final receipt. A final
-  observation must not be relabelled as a digest to fit an older schema.
-- Raw API-return session v1 preserves its original digest receipt; v2 has
-  the native final-operation receipt. Both still require valid row,
-  readiness and terminal accounting. A reported algorithm name or successful
-  package installation alone never qualifies either live shape.
-
-See the [frozen schemas](../schemas/), [release notes](releases/)
-and [profile/coverage limits](kcrypto-support.md).
+A reader takes only the versions that it knows, and refuses others with a message. A new
+version gets a new name beside the old one. The [schemas](../schemas/) are part of the packages.

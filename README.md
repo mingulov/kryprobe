@@ -58,6 +58,7 @@ Recording needs root, or `sudo kryprobe caps grant` once.
 - [Kernel support, limits and cost](docs/kcrypto-support.md)
 - [Record a system start](docs/kcrypto-boot-capture.md), before disks are unlocked
 - [Check a policy](docs/policy.md)
+- [What stays stable](docs/versioning.md)
 - [Changes](CHANGELOG.md), [open work](ROADMAP.md) and [security reports](SECURITY.md)
 - [Work on KryProbe itself](https://github.com/mingulov/kryprobe/blob/main/docs/development.md)
 

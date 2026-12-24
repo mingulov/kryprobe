@@ -40,8 +40,9 @@ cd kryprobe-stage
 sudo sh packaging/install.sh --stage "$PWD/stage"      # --uninstall removes it
 ```
 
-The installer needs `cmp`, `getcap` and `setcap`, which only very small systems
-and container images lack.
+The installer needs `cmp`, and `--uninstall` needs `getcap` and `setcap`: package `libcap2-bin`
+on Debian and Ubuntu, `libcap` on Fedora and RHEL. On RHEL and similar systems `sudo` does not
+look into `/usr/local/bin`, so call `sudo /usr/local/bin/kryprobe` there, or take the RPM.
 
 If you change from the tarball to a package, remove the old installation
 first, with `sudo sh packaging/install.sh --uninstall`. Otherwise the shell still finds
@@ -183,4 +184,4 @@ Next: [all commands](commands.md), [kernel support](kcrypto-support.md),
 [what the numbers mean](kcrypto-evidence.md), [installation and rights](deployment.md),
 [when something does not work](runbook.md),
 [boot capture](kcrypto-boot-capture.md), [random-number bursts](kcrypto-drbg-field-guide.md),
-[older reports](older-reports.md).
+[older reports](older-reports.md), [what stays stable](versioning.md).

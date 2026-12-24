@@ -47,7 +47,7 @@ OPERATOR_DOCS = (
     "docs/kcrypto-dracut-module.md", "docs/kcrypto-drbg-field-guide.md",
     "docs/kcrypto-evidence.md", "docs/kcrypto-quickstart.md",
     "docs/kcrypto-support.md", "docs/older-reports.md", "docs/policy.md",
-    "docs/runbook.md",
+    "docs/runbook.md", "docs/versioning.md",
     "schemas/api-return-session-v1.schema.json", "schemas/api-return-session-v2.schema.json",
     "schemas/event-v0.schema.json", "schemas/intervals-v1.schema.json",
     "schemas/intervals-v2.schema.json", "schemas/kcrypto-lifecycle-session-v1.schema.json",
