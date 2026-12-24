@@ -373,14 +373,8 @@ impl Collected {
     fn lose(&mut self, loss: &Loss) {
         match self.loss.iter_mut().find(|sum| sum.reason == loss.reason) {
             Some(sum) => {
-                sum.count = sum
-                    .count
-                    .zip(loss.count)
-                    .map(|(sum, more)| match loss.reason {
-                        // The same hooks again.
-                        LossReason::HooksNotAttached => sum.max(more),
-                        _ => sum.saturating_add(more),
-                    });
+                let both = sum.count.zip(loss.count);
+                sum.count = both.map(|(sum, more)| sum.saturating_add(more));
             }
             None => self.loss.push(loss.clone()),
         }

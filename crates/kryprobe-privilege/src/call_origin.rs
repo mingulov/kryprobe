@@ -328,18 +328,34 @@ impl CallOrigin {
     }
 }
 
-/// Whether this function only passes a call on: another way to make it, for the
-/// convenience of the caller. No hook counts these, so a call inside of them is
-/// inside of nothing that a report shows.
-fn is_other_name(function: &str) -> bool {
-    function.starts_with("crypto_alloc_")
-        || [
-            "crypto_shash_tfm_digest",
-            // Linux 6.5 to 6.12. The algorithm behind it is counted.
-            "crypto_sig_sign",
-            "crypto_sig_verify",
-        ]
-        .contains(&function)
+/// Whether a call inside of this function says nothing about a counted call
+/// around it: the function belongs to the crypto API, but no hook counts it.
+///
+/// These are all exported functions of Linux 5.10 to 7.4 that call a hooked one
+/// and are not a part of an algorithm. A function that is only known to be in the
+/// module of a driver can be called by anybody: `crypto_sig_verify()` calls
+/// `ecdsa_x962_verify()`.
+fn proves_nothing(function: &str) -> bool {
+    const STARTS: [&str; 7] = [
+        OF_DRIVER,
+        "crypto_alloc_",
+        "crypto_clone_",
+        "crypto_get_default_",
+        "crypto_kdf108_",
+        "crypto_krb5_",
+        "crypto_put_default_",
+    ];
+    const NAMES: [&str; 7] = [
+        "crypto_del_default_rng",
+        "crypto_hash_digest",
+        "crypto_shash_tfm_digest",
+        "crypto_shash_update_sg",
+        // Linux 6.5 to 6.12. The algorithm behind it is counted.
+        "crypto_sig_sign",
+        "crypto_sig_verify",
+        "crypto_stdrng_get_bytes",
+    ];
+    STARTS.iter().any(|start| function.starts_with(start)) || NAMES.contains(&function)
 }
 
 impl Origin {
@@ -355,7 +371,7 @@ impl Origin {
         // With some probes the called function itself is the first one.
         let mut callers = names
             .enumerate()
-            .filter(|(i, name)| (*i > 0 || *name != hook) && !is_other_name(name))
+            .filter(|(i, name)| (*i > 0 || *name != hook) && !proves_nothing(name))
             .map(|(_, name)| (Function::of_name(name), name));
         let inner = (callers.clone())
             .take_while(|(function, _)| function.is_crypto())
@@ -945,6 +961,56 @@ mod tests {
     }
 
     #[test]
+    fn a_function_that_no_hook_counts_does_not_hide_the_calls_inside() {
+        let driver = format!("{OF_DRIVER}ecdsa_x962_verify");
+        let of = |stack: &[&str]| {
+            let names: Vec<_> = stack.iter().map(|name| Some(*name)).collect();
+            let origin = Origin::of_stack(&names, stack[0], &HashSet::from(["ecdsa_verify"]));
+            let origin = origin.expect("names");
+            (origin.function.unwrap_or_default(), origin.inner)
+        };
+        let shown = |user: &str| (user.to_owned(), false);
+        // Linux 6.13 and newer, where `ecdsa_generic` is a module.
+        let signature = [
+            "ecdsa_verify",
+            driver.as_str(),
+            "crypto_sig_verify",
+            "public_key_verify_signature",
+        ];
+        assert_eq!(of(&signature), shown("public_key_verify_signature"));
+        // `keyctl dh_compute_kdf`.
+        let derived = [
+            "crypto_shash_update",
+            "crypto_kdf108_ctr_generate",
+            "keyctl_dh_compute_kdf",
+        ];
+        assert_eq!(of(&derived), shown("keyctl_dh_compute_kdf"));
+        for wrapper in [
+            "crypto_alloc_shash",
+            "crypto_clone_ahash",
+            "crypto_del_default_rng",
+            "crypto_get_default_rng",
+            "crypto_hash_digest",
+            "crypto_kdf108_setkey",
+            "crypto_krb5_calc_PRFplus",
+            "crypto_put_default_null_skcipher",
+            "crypto_shash_update_sg",
+            "crypto_stdrng_get_bytes",
+        ] {
+            assert_eq!(of(&["hook", wrapper, "user"]), shown("user"), "{wrapper}");
+        }
+        // These are parts of a call that is counted.
+        for part in [
+            "crypto_authenc_encrypt",
+            "hmac_setkey",
+            "cryptd_hash_digest",
+        ] {
+            let (user, inner) = of(&["hook", part, "user"]);
+            assert_eq!((user.as_str(), inner), ("user", true), "{part}");
+        }
+    }
+
+    #[test]
     fn functions_in_the_module_of_a_driver_are_crypto() {
         let proc_crypto = "name         : cbc(des3_ede)\n\
                            driver       : cbc-des3_ede-asm\n\
@@ -959,6 +1025,7 @@ mod tests {
                         2000 t set_the_key.isra.0\t[des3_ede_x86_64]\n\
                         2800 d table\t[des3_ede_x86_64]\n\
                         3000 T crypto_skcipher_setkey\n\
+                        3800 T crypto_skcipher_encrypt\n\
                         4000 t set_the_key\t[cifs]\n\
                         4800 d table\t[cifs]\n\
                         5000 T vfs_read\n\

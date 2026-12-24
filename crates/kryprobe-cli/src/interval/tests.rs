@@ -228,6 +228,33 @@ fn probes_that_the_kernel_does_not_run_are_a_loss() {
     assert_eq!(counts, [vec![Some(2)], vec![None], vec![Some(2)]]);
 }
 
+/// Two modules came within one interval, and the kernel lacks other hooks.
+#[test]
+fn hooks_of_several_late_modules_are_added_up() {
+    let now = Cell::new(0);
+    let late = |hooks| {
+        let mut later = reading(&[]);
+        later.losses.late_hooks = hooks;
+        later
+    };
+    let mut script = Script::new(&now, vec![late(0), late(3), late(8), late(8)]);
+    let often = Setup {
+        read_every_ns: 5 * NANOS,
+        hook_loss: Some(Loss {
+            reason: LossReason::HooksNotAttached,
+            count: Some(2),
+        }),
+        ..setup(Some(15))
+    };
+    let (outcome, text) = play(&often, &mut script, None);
+    outcome.expect("finished");
+    let counts: u64 = (intervals(&text).iter())
+        .flat_map(|one| one.loss.iter().map(|loss| loss.count.expect("known")))
+        .sum();
+    // The missing hooks are a loss of each interval.
+    assert_eq!(counts, 8 + 2 * intervals(&text).len() as u64);
+}
+
 #[test]
 fn a_core_hook_that_the_kernel_lacks_is_a_loss() {
     use super::session::hook_loss;

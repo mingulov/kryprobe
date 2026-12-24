@@ -218,6 +218,7 @@ impl Comparison {
         let (mut left_out_of_old, mut left_out_of_new) = (Names::new(), Names::new());
         let old = self.rows(old, &unseen_by(&self.new), &mut left_out_of_old);
         let new = self.rows(new, &unseen_by(&self.old), &mut left_out_of_new);
+        let left_out = !(left_out_of_old.is_empty() && left_out_of_new.is_empty());
         for (other, functions) in [("NEW", left_out_of_old), ("OLD", left_out_of_new)] {
             if !functions.is_empty() {
                 let names = Vec::from_iter(functions).join(", ");
@@ -228,7 +229,11 @@ impl Comparison {
             }
         }
         if old.is_empty() && new.is_empty() {
-            out.push_str("\nno calls in either of them\n");
+            out.push_str(if left_out {
+                "\nno other calls in either of them\n"
+            } else {
+                "\nno calls in either of them\n"
+            });
             return;
         }
         let only = |rows: &Rows, others: &Rows| {
@@ -487,5 +492,9 @@ mod tests {
             assert!(!text.contains("ccm(aes)"), "{text}");
             assert!(text.contains(" sha256 "), "still compared: {text}");
         }
+        // NEW has calls, but none that can be compared.
+        let new = text(&[of("new_function", "ccm(aes)")], "nothing_else");
+        let text = compare(&old, &new, View::default()).render();
+        assert!(text.contains("no other calls in either of them"), "{text}");
     }
 }
