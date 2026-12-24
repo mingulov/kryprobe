@@ -3,8 +3,7 @@
 
 KryProbe shows which programs use the crypto API of the Linux kernel, with
 which algorithms and how often. This page goes from a download to a first
-result. `VERSION` stands for the release that you downloaded, for example
-`0.11.0`.
+result. `VERSION` stands for the number of the release that you downloaded.
 
 Reading saved files needs no privileges and no special kernel. A live
 capture needs privileges and Linux 5.10 or newer (not 6.0) with BTF, for
@@ -45,8 +44,8 @@ The installer needs `cmp`, `getcap` and `setcap`, which only very small systems
 and container images lack.
 
 If you change from the tarball to a package, remove the old installation
-first. Otherwise `/usr/local/bin/kryprobe` stays first in the search path; see
-[the packaging guide](../packaging/release/README.md#migrating-a-default-tar-installation-to-a-native-package).
+first, with `sudo sh packaging/install.sh --uninstall`. Otherwise the shell still finds
+the old program in `/usr/local/bin`. More: [installation and rights](deployment.md).
 
 ## 2. Look whether it can work
 
@@ -55,7 +54,7 @@ sudo kryprobe doctor
 ```
 
 The last line must say `ready`. If not, it says what to do; see also the
-[runbook](runbook.md). A computer that starts with Secure Boot can have a locked-down
+[this page](runbook.md). A computer that starts with Secure Boot can have a locked-down
 kernel. KryProbe works in the lockdown mode `integrity`, which most distributions use, but
 not in `confidentiality`.
 
@@ -149,17 +148,15 @@ says so.
 
 ## 7. Check a policy
 
-```yaml
-version: 1
-rules:
-  - id: no-md5
-    source: kernel-crypto
-    match: {stage: returned, algorithm: md5}
-    decision: deny
+```json
+{"version": 1, "rules": [
+  {"id": "no-md5", "source": "kernel-crypto",
+   "match": {"stage": "returned", "algorithm": "md5"}, "decision": "deny"}
+]}
 ```
 
 ```sh
-sudo kryprobe check --policy policy.yaml --duration 30s
+sudo kryprobe check --policy policy.json --duration 30s
 ```
 
 Exit 10 means that a forbidden call was seen. Exit 3 means that none was seen; KryProbe
@@ -180,9 +177,10 @@ cannot prove that there was none, so this command never exits 0. See the
   algorithms that ordinary users can have through `AF_ALG` (`/proc/sys/crypto/af_alg_restrict`).
 
 Observation costs time, because the kernel does extra work for each call: see
-[the measurements](kcrypto-support.md#p9-measured-performance-and-first-release-limits-t14).
+[the measurements](kcrypto-support.md#missed-calls-on-busy-cpus).
 
 Next: [all commands](commands.md), [kernel support](kcrypto-support.md),
-[what the numbers prove](kcrypto-evidence.md), [deployment](deployment.md),
+[what the numbers mean](kcrypto-evidence.md), [installation and rights](deployment.md),
+[when something does not work](runbook.md),
 [boot capture](kcrypto-boot-capture.md), [random-number bursts](kcrypto-drbg-field-guide.md),
 [older reports](older-reports.md).

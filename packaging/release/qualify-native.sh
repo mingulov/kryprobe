@@ -37,11 +37,8 @@ test "${standalone%% *}" = "${installed%% *}"
 # Check the real installed manual when package policy includes documentation.
 # Do not silently skip a missing page: print its name before failing.
 qualify_manual() {
-    for page in README.md SECURITY.md docs/commands.md docs/kcrypto-support.md \
-        docs/kcrypto-quickstart.md docs/interval-capture.md docs/releases/v0.11.0.md \
-        docs/decisions/ADR-0016.md schemas/intervals-v1.schema.json \
-        schemas/library-entry-counts-v1.schema.json \
-        schemas/library-entry-counts-v2.schema.json; do
+    for page in README.md CHANGELOG.md docs/commands.md docs/json.md \
+        docs/kcrypto-quickstart.md docs/kcrypto-support.md schemas/intervals-v2.schema.json; do
         test -s "/usr/share/doc/kryprobe/$page" || {
             echo "missing installed operator asset: $page" >&2; return 1;
         }

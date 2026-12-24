@@ -1,107 +1,57 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# Operations runbook (4B-M3)
+# When something does not work
 
-Triage on any exit-4/outage page. The tools are `doctor` and
-`caps status` (unprivileged). Both return exit 3 when their
-result is degraded or unavailable. Start every page with:
+Begin with `sudo kryprobe doctor`. Its last lines say what is missing and what to do; `-v` shows every check.
 
-```sh
-kryprobe doctor --json   # verdict.status + verdict.missing drive this page
-kryprobe caps status     # capabilities of the program file
-kryprobe doctor --versions  # what is actually deployed (binary + objects + pins)
-```
+## `not ready`
 
-## Exit-4 decision tree (verdict-missing order)
+Solve the first word; the others can depend on it.
 
-Work `verdict.missing` in order — `symbols, caps, btf, attach,
-object` (`cmd_doctor.rs: coverage_verdict`). Fix the first entry
-before reading the rest.
+| Word | Meaning | What to do |
+|---|---|---|
+| `symbols` | This kernel lacks functions that KryProbe observes, or their type data is unclear, as on Linux 6.0 | Use another kernel, or a newer KryProbe if the kernel is newer. `doctor -v` names the functions |
+| `caps` | No rights | Use `sudo`, or `sudo kryprobe caps grant` once. After an update you need the latter again |
+| `btf` | `/sys/kernel/btf/vmlinux` is missing | Use a kernel that was built with `CONFIG_DEBUG_INFO_BTF`, as those of the distributions |
+| `attach` | The kernel refused the probes | The line `next:` has the reason if KryProbe knows it. Otherwise read the line `attach` of `doctor -v` |
+| `object` | A BPF file is missing or was changed | Install KryProbe again. Do not copy the file from another computer |
 
-- `symbols`: the kcrypto trace points are absent from the running
-  kernel (kallsyms/BTF lookup failed). Confirm the kernel still
-  provides them (`doctor -v` names the missing point);
-  after a kernel upgrade that moved or renamed them, a newer KryProbe is needed.
-- `caps`: the process has no BPF capability. `caps status` says
-  whether the binary lost its file caps (see cap-loss recovery
-  below).
-- `btf`: `/sys/kernel/btf/vmlinux` is missing or unreadable.
-  The host needs BTF enabled (kernel built with
-  `CONFIG_DEBUG_INFO_BTF`, BTF readable by the kryprobe user).
-  No operator workaround — fix the host, then re-run `doctor`.
-- `attach`: the object loaded but zero points attached. Read the
-  `attach` row of `doctor -v`: `loaded+attach-failed:<detail>` names the
-  failing point (permissions, or a kernel that refuses the probes). When
-  KryProbe knows the reason, the line `next:` says it: a kernel in lockdown mode
-  `confidentiality`, function tracing that is switched off
-  (`sysctl kernel.ftrace_enabled`), or type data that is ambiguous (Linux 6.0).
-  `report` then exits with 4 and the same reason. The mode `integrity`, which
-  Secure Boot sets on most distributions, is no obstacle. Nothing in KryProbe can
-  change the mode `confidentiality`: it needs another boot configuration.
-- `object`: the kcrypto object did not resolve. See object
-  recovery below.
+Reasons for `attach` that no setting of KryProbe can change:
 
-## Cap-loss recovery (4B-M2)
+- **Lockdown mode `confidentiality`:** no program can read kernel data. It needs another boot configuration. The mode
+  `integrity`, which Secure Boot sets on most distributions, is no obstacle.
+- **Function tracing is off:** `sudo sysctl kernel.ftrace_enabled=1`.
+- **Rootless container:** run KryProbe on the host.
 
-Any binary swap (upgrade, recompile, `cp`) silently strips the
-`security.capability` xattr. Symptom: `caps` in
-`verdict.missing` right after a deploy, with `caps status`
-showing no effective caps.
+## A capture ends with 3: something is missing
 
-```sh
-sudo kryprobe caps grant --bin $PREFIX/bin/kryprobe   # cap_bpf,cap_perfmon+ep
-kryprobe caps status                                  # confirm effective caps
-kryprobe doctor                                        # verdict back to ready
-```
+The report has lines that begin with `missing:`. [This table](interval-capture.md) explains each word. The usual ones:
 
-`--bin` is resolved and the opened target is checked; granting to
-anything but the running kryprobe binary needs `--force`.
-**Re-mint after every binary swap. No exceptions.**
+- `skipped_probes`: many busy processes on one CPU, on Linux 5.12 to 6.13 with full preemption. The kernel option
+  `preempt=voluntary` prevents it. See [missed calls](kcrypto-support.md#missed-calls-on-busy-cpus).
+- `caller_table_full`: more different callers in a few seconds than the table has rows, usually 16,384. That takes hundreds
+  of new processes in a second. In a container a long capture can be the reason too: capture on the host.
+- `not_known_to_filter`: a filter by service or container, and a process that ended too early to know it.
 
-## Object recovery
+On Linux 5.10 and 5.11 a report always ends with 3: these kernels do not tell whether they skipped a probe.
 
-Symptom: `object` in `verdict.missing`, or exit 4
-`kcrypto_object_unreadable`. The `kcrypto_object` row shows where
-the locator looked. Elevated kryprobe loads ONLY the exe-bundled
-tier — `$PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o`
-(`docs/deployment.md`); env and CWD tiers are refused.
+The [older reports](older-reports.md) with `--require-ready` or `check` can end with 3 although nothing is wrong: their format
+never says that work which the kernel queued has finished.
 
-1. Confirm the bundled object exists at the trusted path above.
-   If it is missing, re-run the install (`sudo
-   packaging/install.sh`) — never hand-copy an object from
-   another host without checking its digest against the release
-   evidence.
-2. Confirm the digest: `kryprobe doctor --versions` prints the
-   resolved path + sha256 and the `pins_enforced` bit. A digest
-   that matches no release pin is a finding, not a
-   configuration — treat the host as suspect (see below) and do
-   not mint caps onto it.
+## A report is empty
 
-## Untrusted object suspected (H-SEC-01 response)
+- Nothing used the crypto of the kernel in that time. Most programs use OpenSSL or another library, which KryProbe does not
+  see. Try `sudo kryprobe run -- sha256sum --version` against `sudo kryprobe run -- cryptsetup benchmark`: the second one
+  uses the kernel.
+- It happened before KryProbe was attached. At a system start, use [boot capture](kcrypto-boot-capture.md).
+- A filter excludes it. The report says how many calls were left out.
 
-If the object path deviates from the trusted path, or its digest
-is unpinned on a pinned build:
+## The BPF files are not the right ones
 
-1. Stop scheduling captures on the host; do not re-mint.
-2. Preserve evidence: `doctor --versions --json` output, the
-   suspect file's sha256, `ls -l` + mtimes of the
-   `kryprobe-bpf/` dir.
-3. Reinstall from the release bundle, re-mint, re-verify with
-   `doctor`, and compare digests against the release evidence
-   before returning the host to service.
+When `kryprobe doctor --versions` shows another path than [expected](deployment.md#where-the-files-are), or KryProbe refuses a
+file because of its SHA-256, somebody or something changed the installation. Keep the output of
+`kryprobe doctor --versions --json` and a copy of the file, find out why, and install the package again.
 
-## Rollback unit (4B-M1)
+## Exit codes
 
-Binary + BPF objects + caps move as a unit in both directions.
-Rollback is the previous bundle + re-mint + `doctor` re-verify
-(`docs/deployment.md`): reinstall the previous release bundle,
-re-mint caps onto the restored binary (the swap stripped them),
-and confirm `verdict: ready` plus matching `doctor --versions`
-digests before resuming captures.
-
-## Not an outage
-
-- An older report (`--require-ready`, `check`) that ends as `partial` with
-  `missing: [capture-integrity, completion]`: these formats never claim that work which
-  the kernel queued has finished.
-- `request-lifecycle` ends with exit code 4 on kernels before 7.0.
-- Crypto from before KryProbe was attached is not seen, also not at a system start.
+They are in the [README](../README.md#exit-codes). An error message that does not help is a bug: please
+[report it](https://github.com/mingulov/kryprobe/issues), with the output of `kryprobe doctor --json`.

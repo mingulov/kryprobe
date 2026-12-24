@@ -1,9 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-# Decisions (3B-H1/M5)
+# Decisions
 
-Index of Architecture Decision Records. `AGENTS.md` requires reading
-this file before editing; the procedure is: read the index, then any
-ADR your change touches, then the owning code.
+Why KryProbe is built as it is. Before you change something that a record decides, read it.
 
 ## Index
 

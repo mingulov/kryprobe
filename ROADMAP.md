@@ -48,5 +48,5 @@ Done in 0.7:
   [`library-counts --all`](docs/decisions/ADR-0016.md).
   ([#31](https://github.com/mingulov/kryprobe/issues/31))
 
-Limits of the current release are in its [release notes](docs/releases/v0.11.0.md)
-and in [kernel support](docs/kcrypto-support.md).
+Limits of a release are in its [release notes](docs/releases) and in
+[kernel support](docs/kcrypto-support.md).

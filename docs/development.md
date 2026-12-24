@@ -2,7 +2,7 @@
 # Work on KryProbe itself
 
 [Architecture](architecture.md) shows the parts, [decisions](DECISIONS.md) says why they are so,
-and [`AGENTS.md`](../AGENTS.md) has the rules for AI agents.
+and [`AGENTS.md`](../AGENTS.md) has the rules for changes.
 
 ## Build and test
 
@@ -69,6 +69,25 @@ workflow `kernels` does that in virtual machines with old and new kernels.
 A release build always refuses files that it does not know. As root, every build takes them only from
 the directory `kryprobe-bpf` beside the program: see [deployment](deployment.md).
 
-## Releases
+## Making a release
 
-[How packages are made](../packaging/release/README.md) and [versions](versioning.md).
+1. `scripts/new-version.sh X.Y.Z` sets the version. Write `docs/releases/vX.Y.Z.md` and a section of
+   `CHANGELOG.md`.
+2. Open a pull request from a branch `release/vX.Y.Z`: that tests all kernels, not only three. Merge it when
+   everything is green, also the checks that are not required, and wait for the run of `ci` on `main`.
+3. `scripts/release.sh X.Y.Z` makes the tag and a draft with all files. GitHub builds them twice, and both
+   must be the same.
+4. Read the draft and publish it. Never move a published tag.
+
+**When only dependencies or tools changed,** that is all. A new Rust version is such a change; new style rules
+of it do not fail the checks.
+
+**When own code changed,** also do this by hand before step 3 and write the result into the release notes:
+
+- `tests/intervals/live.py --busy PROGRAM` on each kernel in [kernel support](kcrypto-support.md#kernels-tested),
+  for example with `virtme-ng`;
+- the same on RHEL 9 and 10 in FIPS mode, with the RPM of the pull request;
+- the new version reads files of the last one, and the last one reads new files or refuses them clearly;
+- somebody who did not write the change reads it and tries to break it.
+
+More: [how packages are made](../packaging/release/README.md) and [versions](versioning.md).

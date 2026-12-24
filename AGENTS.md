@@ -1,48 +1,40 @@
-# KryProbe product agent rules
+# Rules for changes to KryProbe
 
-Paths below are relative to this product repo root (`kryprobe/`). Product work happens only in an assigned workspace worktree (`.worktrees/<task-id>`); never edit the nested checkout in place for task work.
+For people and for assistants. How to build, test and release: [docs/development.md](docs/development.md).
 
-## Mission
+## What KryProbe is
 
-Build a Linux runtime observer of the kernel crypto API that runs on any kernel with BTF + fexit + ringbuf (kernel-only scope; see `docs/decisions/ADR-0004.md`). Capability probes decide support, never the release number. Preserve evidence meaning and privacy. Do not expand into network/TLS plaintext, generic scanning, enforcement, daemon/server/UI, or dynamic privileged plugins.
+It shows who uses the crypto API and the crypto library of the Linux kernel. One program runs on any kernel that has
+type data (BTF), and looks at the running kernel to decide what works, never at its version number.
 
-## Before editing
+Not planned: network or TLS content, scanning of files, enforcement, a server or a user interface, plugins.
 
-Read the assigned TASK, current base SHA, `docs/DECISIONS.md`, relevant requirements/contracts/backend spec, and source manifest. Verify branch/worktree/status and isolated `CARGO_TARGET_DIR`.
+## Never
 
-## Path ownership
+- Record keys, PINs, passwords, data before or after encryption, digests, signatures or IVs. New facts read from the
+  kernel need a fixed size, a reason and a test.
+- Say more than was seen. "Zero observed" is not "absent", and a call that returned is not an operation that completed.
+  What is missing is counted and named, and then a report is not `complete`.
+- Relate two events only because they happened at nearly the same time.
+- Go on when a kernel structure or a file is not what the code expects. Refuse, and say why.
+- Weaken a security setting of the system to make a test pass.
+- Change the meaning of a released format. New optional fields are fine: see [versions](docs/versioning.md).
 
-Edit only assigned paths. Root manifests/lockfile/toolchain/xtask, ABI/schema/stable IDs, shared BPF maps and authority interfaces have one assigned writer. Stop for an ADR/task handoff if a backend needs a shared-contract change.
+## Code
 
-## KISS / DRY / eBPF
+- The smallest change that does the job. No framework for a possible later use.
+- BPF code: no loops without a limit, no sizes chosen by the observed program. Copied code is fine there when the kernel's
+  verifier needs it.
+- Raw system calls and `unsafe` belong into the few files that `cargo xtask check` allows.
+- Decisions with their reasons are in [docs/DECISIONS.md](docs/DECISIONS.md). Add one when you change such a decision.
 
-- Make the smallest contract-preserving change.
-- No unrelated refactor or speculative framework.
-- Share stable host mechanisms; keep backend state machines separate.
-- Small deliberate duplication in verifier-sensitive BPF code is allowed when abstraction changes instructions/verifier state/coupling. Document it and share tests, not necessarily code.
-- Do not introduce dynamic dispatch, allocation, unbounded loops or target-controlled sizes into BPF code.
-- Use one source of truth for stable IDs/generated files; never edit generated output.
+## Tests
 
-## Evidence semantics
+- For a bug, first a test that fails. Fix all places with the same mistake.
+- Check numbers that you know from elsewhere, not only the exit code. A test that could not run is skipped by name, not passed.
+- Do not repair a race with a longer wait.
+- `cargo xtask check` before each push. Changes to the BPF code or to `kryprobe-privilege` also need the tests as root.
 
-Discovered != selected != entered != returned != completed != succeeded. Zero observed != absent. Native result/operation names remain available. Counts, detailed events, attribution and correlation have separate integrity.
+## Commits
 
-Unknown build/layout/variant fails closed. Timestamp proximity cannot create cross-layer correlation.
-
-## Privacy
-
-Never retain keys, PINs, passwords, plaintext/ciphertext payloads, digest/signature bytes, arbitrary buffers/memory or unreviewed target strings. New metadata reads require bounded allowlist/lifetime/alias/privacy tests.
-
-## Privilege
-
-Backends never perform privileged operations directly. They produce plans consumed by authority/attachment code. A BPF token is not PID confinement. Do not weaken Yama/seccomp/LSM/lockdown/unprivileged-BPF settings to pass a test.
-
-## Testing
-
-Use actual source/test commands. Behavioral fixes require deterministic failing oracle then passing targeted/broader gates. Parse expected totals/positive controls, not only exit status. Mark unavailable privileged lanes `NOT_RUN`.
-
-Do not fix races by increasing timeouts or expected skips. Do not run signal-sensitive gates under `nohup`.
-
-## Commits and handoff
-
-Focused `feat/fix/test/docs/build/refactor` commits. No force push/tag/public push. Handoff includes SHAs, changed paths, requirement/decision/issue IDs, exact commands/results/evidence hashes, NOT_RUN lanes, limitations and cleanup state.
+`feat`, `fix`, `test`, `docs`, `build` or `refactor`, one topic each. Published tags and `main` are never rewritten.

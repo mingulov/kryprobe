@@ -1,21 +1,14 @@
-# Versioning policy (1B-M5)
+# Versions
 
-## Product releases
+## Releases
 
-The product version is `[workspace.package].version` in `Cargo.toml`.
-The published first release is `0.1.0` at Git tag `v0.1.0`.
-`0.3.0`, tagged `v0.3.0` without published assets, absorbs the
-unreleased `0.2.0` candidate, which was never published or tagged.
-`0.4.0` is tagged `v0.4.0` without published assets. `0.5.0` and `0.5.1`
-are published at tags `v0.5.0` and `v0.5.1`, `0.6.0` at `v0.6.0`, `0.7.0`
-at `v0.7.0`, `0.8.0` at `v0.8.0`, `0.9.0` at `v0.9.0`, `0.10.0` at
-`v0.10.0`, and `0.11.0` at `v0.11.0`. Release
-notes in the source tree do not mean that a version is published; the
-[releases page](https://github.com/mingulov/kryprobe/releases) shows that.
-Published tags identify immutable commits and are never moved to replace
-released bytes. Source and binary assets record their source revision and
-checksums. A product release does not imply a bump of the internal markers
-below or completion of every qualification milestone.
+`[workspace.package].version` in `Cargo.toml` is the only place with the version of
+KryProbe. The [releases page](https://github.com/mingulov/kryprobe/releases) shows which
+versions are published; release notes in the source tree do not mean that. 0.2.0 to
+0.5.0 are not there: 0.5.1 contains them.
+
+A published tag is never moved, and the files of a release are never replaced. A new
+version of KryProbe does not change the numbers below.
 
 ## Internal surfaces
 
@@ -28,7 +21,7 @@ marker's version.
 | `ABI_VERSION` (`kryprobe-abi/src/ids.rs`) | BPF↔host wire header (`RawEventHeader`) | `u16`, exact match | `0` |
 | `EVENT_SCHEMA_V0` (`kryprobe-report/src/lib.rs`) | JSONL event envelope `schema` field | frozen string | `kryprobe.event/v0` |
 | `CONTRACT_VERSION_V0` (`kryprobe-report/src/lib.rs`) | `session_start` payload `contract_version` | frozen string | `v0-proposed` |
-| policy `version` (`kryprobe-policy/src/rule.rs`) | policy YAML language | `u32`, exact match | `1` |
+| policy `version` (`kryprobe-policy/src/rule.rs`) | policy file (JSON; also YAML until 0.11) | `u32`, exact match | `1` |
 | `KCRYPTO_LIFECYCLE_V1` (`kryprobe-report/src/lib.rs`) | kcrypto lifecycle payload `schema` (standalone report JSON; no v0 envelope carriage) | frozen string (bytes freeze after T05 review) | `kryprobe.kcrypto.lifecycle/v1` |
 | `KCRYPTO_LIFECYCLE_V2` (`kryprobe-report/src/lib.rs`) | enriched kcrypto lifecycle payload `schema` (v1 six keys + optional submit-pinned evidence words; tier-2 U2) | frozen string (bytes freeze after review) | `kryprobe.kcrypto.lifecycle/v2` |
 | lifecycle session envelope | streamed JSONL rows, one payload pin per session | closed reader per envelope | v1 / v2 |
