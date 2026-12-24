@@ -23,6 +23,8 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "packaging"
+sys.path.insert(0, str(PACK))
+import shell_help
 HOST = ("kryprobe", "kryprobe-workload-helper")
 MUSL_NOTICE = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
 
@@ -116,6 +118,10 @@ def populate(stage, vendor, root, version):
         "Host code: GPL-3.0-or-later; BPF objects: GPL-2.0-only.\n"
         "Full licenses and bundled dependency notices: /usr/share/licenses/kryprobe/\n")
     copy_operator_docs(doc, version)
+    for name, text in shell_help.files(stage / "bin/kryprobe", version).items():
+        path = root / "usr/share" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
 
 
 def normalize_notices(licenses, epoch):

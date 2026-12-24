@@ -43,6 +43,7 @@ qualify_manual() {
             echo "missing installed operator asset: $page" >&2; return 1;
         }
     done
+    grep -Fq '.TH KRYPROBE 1' /usr/share/man/man1/kryprobe.1
 }
 case "$1" in
     rpm) qualify_manual ;;
@@ -57,6 +58,8 @@ case "$1" in
         ;;
 esac
 kryprobe --version
+# Completions know the commands of this program.
+grep -Fq 'library-counts' /usr/share/bash-completion/completions/kryprobe
 # Offline command contract only, not a live-kernel qualification.
 kryprobe library-counts --help | grep -Fq -- '--duration T'
 kryprobe doctor --versions --json >/tmp/kryprobe-doctor.json
@@ -91,7 +94,8 @@ case "$1" in
     test ! -e /usr/bin/kryprobe
     # One package only. No change to the image's persistent dpkg policy.
     dpkg --path-include='/usr/share/doc/kryprobe' \
-         --path-include='/usr/share/doc/kryprobe/*' -i /artifacts/*.deb
+         --path-include='/usr/share/doc/kryprobe/*' \
+         --path-include='/usr/share/man/man1/kryprobe.1' -i /artifacts/*.deb
     test "$(dpkg-query -W -f='${Status}' kryprobe)" = "install ok installed"
     qualify_manual
     # Compare the entire installed manual, including all nested schemas, to

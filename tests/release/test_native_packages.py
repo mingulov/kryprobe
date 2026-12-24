@@ -163,8 +163,10 @@ class PortableNativeArtifacts(unittest.TestCase):
             rust_docs = sysroot / "share/doc/rust"
             (rust_docs / "licenses").mkdir(parents=True)
             (rust_docs / "COPYRIGHT-library.html").write_text("fixture")
-            with patch.object(native, "run", return_value=SimpleNamespace(stdout=str(sysroot))):
+            with patch.object(native, "run", return_value=SimpleNamespace(stdout=str(sysroot))), \
+                    patch.object(native.shell_help, "files", return_value={"man/man1/x.1": "x"}):
                 native.populate(Path(work), Path(work), root, "1.2.3")
+            self.assertEqual((root / "usr/share/man/man1/x.1").read_text(), "x")
             doc = root / "usr/share/doc/kryprobe"
             here, web = 0, 0
             tag = "https://github.com/mingulov/kryprobe/blob/v1.2.3/"

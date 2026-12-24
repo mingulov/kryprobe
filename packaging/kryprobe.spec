@@ -35,3 +35,7 @@ cp -a "$KRYPROBE_FILETREE/." "%{buildroot}/"
 /usr/lib/kryprobe
 /usr/share/doc/kryprobe
 /usr/share/licenses/kryprobe
+/usr/share/man/man1/kryprobe.1
+/usr/share/bash-completion/completions/kryprobe
+/usr/share/zsh/site-functions/_kryprobe
+/usr/share/fish/vendor_completions.d/kryprobe.fish
