@@ -391,12 +391,12 @@
               "family": {"type": "string"},
               "algorithm": {"type": "string"},
               "driver": {"type": ["string", "null"]},
-              "key_bytes": {"description": "Length of each key, as in `calls`; `null` when it is unknown", "$ref": "#/$defs/count"},
+              "key_bytes": {"description": "Length of each key, as in `calls`; `null` when it is unknown", "$ref": "#/$defs/calls/properties/key_bytes"},
               "keys": {"description": "How many keys", "$ref": "#/$defs/number"},
-              "keys_of_unknown_age": {"description": "Those of them that were set before the capture, or copied from another one. Their earlier calls are not counted", "$ref": "#/$defs/number"},
-              "oldest_ns": {"description": "Age of the oldest of the others; `null` when there is none", "$ref": "#/$defs/count"},
+              "keys_of_unknown_age": {"description": "Those of them that were set before the capture, or copied from another one. Their earlier calls are not counted", "$ref": "#/$defs/count"},
+              "oldest_ns": {"description": "Age of the oldest of the others; `null` when there is none", "oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]},
               "calls_max": {"description": "Calls with the key that has the most", "$ref": "#/$defs/number"},
-              "bytes_max": {"description": "Bytes of the key that has the most", "$ref": "#/$defs/number"}
+              "bytes_max": {"description": "Bytes of the key that has the most; `null` when the kernel does not tell them", "oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]}
             }
           }
         }

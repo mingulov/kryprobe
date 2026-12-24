@@ -84,12 +84,19 @@ fn keys_with_the_same_names_and_length_share_a_row() {
         // A hash without a key, and one whose key is older than the capture.
         key(4, None, None, 8),
         key(5, None, None, 1),
-        // Its first call came after the reading.
+        // The table of names was full.
         key(77, Some(16), Some(1), 1),
     ]);
     script.keys_without_place = 6;
-    let (outcome, text) = play(&setup(Some(20)), &mut script, None);
+    let old_kernel = Setup {
+        hooks_unavailable: vec!["crypto_ahash_update".to_owned()],
+        ..setup(Some(20))
+    };
+    let (outcome, text) = play(&old_kernel, &mut script, None);
     outcome.expect("finished");
+    // First the keys, then the reading with the names of their last calls. At the
+    // end nothing is called any more, and the order does not matter.
+    assert_eq!(script.readings_after_keys, [2, 0]);
     let interval = intervals(&text).remove(0);
     let keys = interval.keys.expect("asked for");
     let rows: Vec<_> = (keys.iter())
@@ -100,10 +107,11 @@ fn keys_with_the_same_names_and_length_share_a_row() {
         })
         .collect();
     let expected = [
-        ("cbc", Some(32), (1, 0), 9, 144),
-        ("cbc", Some(16), (2, 1), 4, 64),
-        ("rfc4106", Some(16), (1, 0), 2, 32),
-        ("hmac", None, (1, 1), 1, 16),
+        ("cbc", Some(32), (1, 0), 9, Some(144)),
+        ("cbc", Some(16), (2, 1), 4, Some(64)),
+        ("rfc4106", Some(16), (1, 0), 2, Some(32)),
+        // The bytes came with steps that this kernel hides.
+        ("hmac", None, (1, 1), 1, None),
     ];
     assert_eq!(rows, expected);
     // Missing keys are a loss as any other. Each interval names the same ones.

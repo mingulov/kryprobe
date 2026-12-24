@@ -44,15 +44,16 @@ impl KCryptoBackend {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let state = configured(&mut guard, generation)?;
         let maps = &state.sensor.loaded.maps;
-        let keys = keys(&maps.key_use, &maps.keys, max as usize)
+        let (keys, all) = keys(&maps.key_use, &maps.keys, max as usize)
             .map_err(|err| protocol("kcrypto_keys", &err.to_string()))?;
         let drops = snapshot_drops(&state.sensor)
             .map_err(|err| protocol("kcrypto_keys", &err.to_string()))?;
-        Ok((keys, drops[KDROP_KEY]))
+        Ok((keys, drops[KDROP_KEY].saturating_add(u64::from(!all))))
     }
 }
 
-fn keys(used: &OwnedFd, keys: &OwnedFd, max: usize) -> Result<Vec<KeyInUse>, MapOpsError> {
+/// The keys, and whether these are all.
+fn keys(used: &OwnedFd, keys: &OwnedFd, max: usize) -> Result<(Vec<KeyInUse>, bool), MapOpsError> {
     let (_, value_len) = percpu_buffer_len(size_of::<VKeyUse>())?;
     let mut found = BTreeMap::new();
     let mut last: Option<Vec<u8>> = None;
@@ -60,7 +61,9 @@ fn keys(used: &OwnedFd, keys: &OwnedFd, max: usize) -> Result<Vec<KeyInUse>, Map
     for _ in 0..max.saturating_mul(4) {
         // SAFETY: the key is a `u64`.
         let next = unsafe { map_get_next_key(used, last.as_deref(), 8, "keys/next") }?;
-        let Some(tfm) = next else { break };
+        let Some(tfm) = next else {
+            return Ok((found.into_values().collect(), true));
+        };
         // First this one. The sensor removes it last, so a key that goes away now
         // does not look like one of unknown length.
         // SAFETY: `HashMap<u64, VTfmKey>`.
@@ -81,7 +84,7 @@ fn keys(used: &OwnedFd, keys: &OwnedFd, max: usize) -> Result<Vec<KeyInUse>, Map
         }
         last = Some(tfm);
     }
-    Ok(found.into_values().collect())
+    Ok((found.into_values().collect(), false))
 }
 
 fn present(value: Result<Vec<u8>, MapOpsError>) -> Result<Option<Vec<u8>>, MapOpsError> {

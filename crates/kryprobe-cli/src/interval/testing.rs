@@ -122,6 +122,8 @@ pub(super) struct Script<'a> {
     /// The keys in use, when somebody asked for them.
     pub(super) keys: Option<Vec<KeyInUse>>,
     pub(super) keys_without_place: u64,
+    /// Readings that were still to come when the keys were read.
+    pub(super) readings_after_keys: Vec<usize>,
 }
 
 impl<'a> Script<'a> {
@@ -140,6 +142,7 @@ impl<'a> Script<'a> {
             measured: false,
             keys: None,
             keys_without_place: 0,
+            readings_after_keys: Vec::new(),
         }
     }
 
@@ -211,6 +214,7 @@ impl Counters for Script<'_> {
     }
 
     fn keys(&mut self) -> Result<Option<(Vec<KeyInUse>, u64)>, LiveError> {
+        self.readings_after_keys.push(self.readings.len());
         Ok(self
             .keys
             .clone()

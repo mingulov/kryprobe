@@ -91,10 +91,13 @@ groups:
         expr: time() - kryprobe_last_interval_timestamp_seconds > 300
       - alert: OldCryptoInUse
         expr: |
-          increase(kryprobe_calls_total{algorithm=~".*(des|md5|arc4|other).*", origin!="self-test"}[1h]) > 0
-          or (kryprobe_calls_total{algorithm=~".*(des|md5|arc4|other).*", origin!="self-test"}
+          increase(kryprobe_calls_total{algorithm=~".*(des|md5|arc4|other).*", result=~"ok|queued", origin!="self-test"}[1h]) > 0
+          or (kryprobe_calls_total{algorithm=~".*(des|md5|arc4|other).*", result=~"ok|queued", origin!="self-test"}
               unless kryprobe_calls_total offset 1h)
 ```
+
+The rule has `other` in it because algorithms without a series or row of their own are called `(other)` or
+`(other names)`.
 
 ## OpenTelemetry
 
@@ -103,7 +106,8 @@ sudo kryprobe report --interval 60s --json | kryprobe export --format otlp - >> 
 ```
 
 Each interval is one line in the JSON form of OTLP, with the metrics `kryprobe.calls`, `kryprobe.bytes` and
-`kryprobe.missing`: what happened in this interval, not totals. The receiver `otlpjsonfile` of the
+`kryprobe.missing`: what happened in this interval, not totals. Do not add up `kryprobe.missing`: intervals can name the
+same hooks again. The receiver `otlpjsonfile` of the
 OpenTelemetry Collector reads such files.
 
 ## CBOM

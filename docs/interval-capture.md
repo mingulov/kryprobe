@@ -59,7 +59,7 @@ Otherwise `loss` names what is missing and how much:
 | `skipped_library_probes` | The same for functions of the crypto library only. The calls of the crypto API are complete |
 | `hooks_not_attached` | Hooks that could not be attached, or core hooks that this kernel lacks. Without a number: somebody has switched the function tracing of the kernel off (`kernel.ftrace_enabled=0`), and nothing is seen until it is on again |
 | `probes_still_running` | Calls that a probe was still counting at the last reading |
-| `key_table_full` | Only with `--keys`: new keys, and calls with a key, that found no free place, since the begin of the capture. The table of keys is not complete then. The calls are |
+| `key_table_full` | Only with `--keys`: new keys, and calls with a key, that found no free place, since the begin of the capture. The table of keys is not complete then. The calls are. Hashes without a key need a place, too |
 | `not_known_to_filter` | Calls that a filter left out although it could not decide. For example, the service of a process that has ended before KryProbe looked is not known |
 
 `complete` covers the hooks in the `start` record. `hooks_unavailable` there also names

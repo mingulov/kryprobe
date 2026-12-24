@@ -70,7 +70,7 @@ report is incomplete or could not be saved, it ends with 3 or 1.
   many, how old the oldest is, and how many calls and bytes the most used one had. This shows
   keys that are used for too long. Never the keys themselves. The age is `unknown` for a key from
   before the start, and only its calls since then count. One key can have a row for each layer of the
-  kernel, for example `gcm(aes)` and `ctr(aes)`. Only keys of the crypto API are in the table, and nobody
+  kernel, for example `gcm(aes)` and `ctr(aes)`. Only keys of the crypto API are in the table, without public keys, and nobody
   knows whose they are, so only `--filter-algorithm` and `--filter-driver` can be used with it.
 - **`--cost`**: how much processor time KryProbe itself took, in its probes and in its process. It
   needs root. Until the end of the capture the kernel measures all BPF programs of the computer.

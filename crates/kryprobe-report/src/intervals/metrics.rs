@@ -256,8 +256,12 @@ pub fn otlp_line(
                 sum("kryprobe.incomplete_intervals", "{interval}",
                     "Intervals in which something is missing",
                     vec![point(Vec::new(), metrics.incomplete)]),
-                sum("kryprobe.missing", "{event}",
-                    "What is missing, as far as it can be counted", missing),
+                // No sum: intervals can name the same hooks and keys again.
+                {
+                    "name": "kryprobe.missing", "unit": "{event}",
+                    "description": "What is missing in this interval at least",
+                    "gauge": {"dataPoints": missing},
+                },
             ],
         }],
     }]});

@@ -73,7 +73,7 @@ fn line(keys: &Keys) -> Vec<String> {
         keys.keys.to_string(),
         oldest,
         keys.calls_max.to_string(),
-        keys.bytes_max.to_string(),
+        (keys.bytes_max).map_or_else(|| "?".to_owned(), |bytes| bytes.to_string()),
     ]
 }
 
@@ -99,7 +99,7 @@ mod tests {
             keys_of_unknown_age,
             oldest_ns: Some(7_300_000_000_000),
             calls_max: 4_294_967_296,
-            bytes_max: 5,
+            bytes_max: key_bytes.map(|_| 5),
         };
         vec![
             row("gcm(aes)", Some(32), 0),

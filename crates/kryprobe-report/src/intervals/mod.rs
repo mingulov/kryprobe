@@ -350,8 +350,8 @@ pub struct Keys {
     pub oldest_ns: Option<u64>,
     /// Calls with the key that has the most.
     pub calls_max: u64,
-    /// Bytes of the key that has the most.
-    pub bytes_max: u64,
+    /// Bytes of the key that has the most; `null` when the kernel does not tell them.
+    pub bytes_max: Option<u64>,
 }
 
 /// Processor time that KryProbe itself used.

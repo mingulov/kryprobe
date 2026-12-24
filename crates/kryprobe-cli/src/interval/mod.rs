@@ -483,6 +483,11 @@ fn capture(
             }
             None => None,
         };
+        // Before the reading, so that this one has the names of all of them.
+        let mut keys = match &last {
+            None if until >= deadline => counters.keys()?,
+            _ => None,
+        };
         let running = match last {
             Some(_) => None,
             None => Some(counters.read()?),
@@ -552,14 +557,18 @@ fn capture(
             filtered_calls: filtered_library_calls,
             functions_unavailable: library_unavailable,
         });
-        let keys = counters.keys()?.map(|(keys, without_place)| {
+        if keys.is_none() {
+            // The interval ends here because its table is full, or the capture ends.
+            keys = counters.keys()?;
+        }
+        let keys = keys.map(|(keys, without_place)| {
             if without_place > 0 {
                 loss.push(Loss {
                     reason: LossReason::KeyTableFull,
                     count: Some(without_place),
                 });
             }
-            keys_in_use(&keys, reading, setup.filter)
+            keys_in_use(&keys, reading, setup)
         });
         let interval = Interval {
             schema: INTERVALS_V2.to_owned(),
@@ -658,11 +667,10 @@ fn capture(
 }
 
 /// Keys with the same names and length share a row, the most used first.
-fn keys_in_use(keys: &[KeyInUse], reading: &CumulativeReading, filter: &Filter) -> Vec<Keys> {
+fn keys_in_use(keys: &[KeyInUse], reading: &CumulativeReading, setup: &Setup) -> Vec<Keys> {
     let mut rows: BTreeMap<_, Keys> = BTreeMap::new();
     for key in keys {
-        // Without names its first call came after this reading, or the table of
-        // names is full, which is a loss of its own.
+        // Without names the table of names is full, which is a loss of its own.
         let Some(identity) = reading.identities.get(&key.kh) else {
             continue;
         };
@@ -683,12 +691,14 @@ fn keys_in_use(keys: &[KeyInUse], reading: &CumulativeReading, filter: &Filter) 
         let age = (key.set_ns).map(|set_ns| reading.read_end_ns.saturating_sub(set_ns));
         row.oldest_ns = row.oldest_ns.max(age);
         row.calls_max = row.calls_max.max(key.calls);
-        row.bytes_max = row.bytes_max.max(key.bytes);
+        if identity.bytes_known && !hides_steps(setup, identity.family) {
+            row.bytes_max = row.bytes_max.max(Some(key.bytes));
+        }
     }
     let mut rows: Vec<_> = rows.into_values().collect();
     rows.sort_by_key(|row| std::cmp::Reverse(row.calls_max));
     // The options allow no other filters.
-    keys_that_pass(rows, filter).unwrap_or_default()
+    keys_that_pass(rows, setup.filter).unwrap_or_default()
 }
 
 /// Makes room in the kernel's table. Only after the last calls of these rows
@@ -808,8 +818,14 @@ fn add(sum: &mut Calls, more: Calls) {
 /// Whether the number of bytes is known. The last step of a hash has none
 /// itself: they came with the steps before it, which this kernel may hide.
 fn shows_bytes(setup: &Setup, identity: &CallIdentity) -> bool {
-    let update = format!("crypto_{}_update", identity.family);
-    identity.operation != "final" || !setup.hooks_unavailable.contains(&update)
+    identity.operation != "final" || !hides_steps(setup, identity.family)
+}
+
+/// Whether bytes of hashes can come with steps that this kernel hides. Newer
+/// kernels have neither of these functions: there each step is a `finup`.
+fn hides_steps(setup: &Setup, family: &str) -> bool {
+    let hidden = |step| (setup.hooks_unavailable).contains(&format!("crypto_{family}_{step}"));
+    hidden("update") && !hidden("final")
 }
 
 /// Size of the key itself, from the length that a driver was given.
