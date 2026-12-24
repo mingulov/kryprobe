@@ -250,9 +250,9 @@ pub fn parse_spine_object(bytes: &[u8]) -> Result<ParsedSpine, LoaderError> {
     })
 }
 
-/// Maximum kcrypto programs in one object: 23 hooks in two forms, and one
-/// start program.
-const KCRYPTO_PROG_MAX: usize = 47;
+/// Maximum kcrypto programs in one object: 25 hooks in two forms, and ten
+/// start programs.
+const KCRYPTO_PROG_MAX: usize = 60;
 
 /// Parse a kcrypto object: license, KCRYPTO dims, one insn stream per
 /// program section (main section ++ `.text` when present), relocs
@@ -611,8 +611,10 @@ mod tests {
         // 5 ctx-v1 maps (KCTX, KCTX_DROPS, KCTLCLOSED, KCTLCOUNT,
         // KCTXOVF; ADR-0009) + KATTRLOSS (F02 WHO-loss flag) +
         // KQSKIP (tier-2 C5 queued-omission counter) + KCALL and KOUTER
-        // (calls that run now) + KFAILED (names that do not exist) + KZERO.
-        assert_eq!(good.len(), 22);
+        // (calls that run now) + KFAILED (names that do not exist) + KZERO +
+        // KTFMKEY and KKEYAT (lengths of keys) + KQUEUED (requests that a
+        // driver can queue).
+        assert_eq!(good.len(), 25);
         assert!(valid_kcrypto_dims(&good));
         for ctx in ["KCTX", "KCTX_DROPS", "KCTLCLOSED", "KCTLCOUNT", "KCTXOVF"] {
             assert!(

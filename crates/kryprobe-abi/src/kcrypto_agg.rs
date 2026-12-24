@@ -168,8 +168,12 @@ pub const KPROG_AEADDEC_LEN: u32 = 20;
 pub const KPROG_RNGRESET: u32 = 21;
 /// `crypto_shash_tfm_digest` exit (route hook).
 pub const KPROG_TFMDIGEST: u32 = 22;
+/// `crypto_shash_setkey` exit (route hook): the length of the key only.
+pub const KPROG_SETKEY_SHASH: u32 = 23;
+/// `crypto_ahash_setkey` exit (route hook): the length of the key only.
+pub const KPROG_SETKEY_AHASH: u32 = 24;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 23;
+pub const N_KPROGS: u32 = 25;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).
@@ -391,8 +395,14 @@ pub struct KConfig {
     /// setkey identity chase on this; userspace renders key length
     /// unknown with `layout_unresolved` when false).
     pub setkey_ok: u8,
+    /// Nonzero iff [`KConfig::ahash_base_off`] resolved.
+    pub ahash_base_ok: u8,
     /// Reserved, zero.
-    pub _pad5: [u8; 2],
+    pub _pad5: u8,
+    /// `crypto_ahash.base` (bytes), from the frontend to its transform.
+    pub ahash_base_off: u32,
+    /// `crypto_alg.cra_flags` (bytes). 0 = not known.
+    pub alg_flags_off: u32,
 }
 
 impl KConfig {
@@ -438,16 +448,19 @@ impl KConfig {
         "sk_base_off",
         "aead_len_ok",
         "setkey_ok",
+        "ahash_base_ok",
         "_pad5",
+        "ahash_base_off",
+        "alg_flags_off",
     ];
 
     /// `KCFG` value size in bytes (the [`KConfig::to_bytes`] wire).
-    pub const WIRE_SIZE: usize = 124;
+    pub const WIRE_SIZE: usize = 132;
 
     /// Little-endian wire bytes for the `KCFG` map update (x86-64 target).
     #[must_use]
-    pub fn to_bytes(&self) -> [u8; 124] {
-        let mut out = [0u8; 124];
+    pub fn to_bytes(&self) -> [u8; 132] {
+        let mut out = [0u8; 132];
         out[0..4].copy_from_slice(&self.sk_req_base.to_le_bytes());
         out[4..8].copy_from_slice(&self.async_tfm.to_le_bytes());
         out[8..12].copy_from_slice(&self.tfm_alg.to_le_bytes());
@@ -484,7 +497,10 @@ impl KConfig {
         out[116..120].copy_from_slice(&self.sk_base_off.to_le_bytes());
         out[120] = self.aead_len_ok;
         out[121] = self.setkey_ok;
-        out[122..124].copy_from_slice(&self._pad5);
+        out[122] = self.ahash_base_ok;
+        out[123] = self._pad5;
+        out[124..128].copy_from_slice(&self.ahash_base_off.to_le_bytes());
+        out[128..132].copy_from_slice(&self.alg_flags_off.to_le_bytes());
         out
     }
 }
@@ -742,6 +758,9 @@ pub struct VWho {
     pub identity_present: u32,
     /// Reserved, zero.
     pub _rsv: u32,
+    /// Name of the process: `comm` of its first thread (zeros when the
+    /// chase failed).
+    pub leader_comm: [u8; 16],
 }
 
 impl VWho {
@@ -760,7 +779,55 @@ impl VWho {
         "last_ns",
         "identity_present",
         "_rsv",
+        "leader_comm",
     ];
+}
+
+/// `KKEYAT` value: the way from a transform to the length of its key, for
+/// keys that were set before the sensor ran.
+///
+/// Twin: `VKeyAt` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct VKeyAt {
+    /// Pointers to follow, by their distance (bytes); [`Self::NO_STEP`] =
+    /// there is none.
+    pub steps: [u32; 3],
+    /// From there to the memory of the driver (bytes).
+    pub memory: u32,
+    /// The driver uses that memory from the next multiple of this.
+    pub align: u32,
+    /// The length, from there (bytes).
+    pub length: u32,
+    /// The driver keeps so many keys of this length.
+    pub keys: u32,
+    /// The caller gives so many bytes more to the driver, for its nonces.
+    pub salt: u32,
+}
+
+impl VKeyAt {
+    /// No pointer to follow.
+    pub const NO_STEP: u32 = u32::MAX;
+
+    /// The value as the map holds it.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 32] {
+        let words = [
+            self.steps[0],
+            self.steps[1],
+            self.steps[2],
+            self.memory,
+            self.align,
+            self.length,
+            self.keys,
+            self.salt,
+        ];
+        let mut bytes = [0; 32];
+        for (place, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *place = word.to_le_bytes();
+        }
+        bytes
+    }
 }
 
 /// `KPARAMS` value: per-`kh` crypto parameters (16B).
@@ -1127,7 +1194,7 @@ pub fn try_fold_vwho(lanes: &[VWho]) -> Option<VWho> {
 /// Only the unique source and latest writer need the two full identity records.
 #[must_use]
 pub fn try_fold_vwho_bytes(bytes: &[u8]) -> Option<VWho> {
-    let (lanes, tail) = bytes.as_chunks::<88>();
+    let (lanes, tail) = bytes.as_chunks::<104>();
     if !tail.is_empty() {
         return None;
     }
@@ -1317,16 +1384,18 @@ pub fn kwho_key_from_bytes(bytes: &[u8]) -> Option<KWhoKey> {
     })
 }
 
-/// Decode a `VWho` map value from exactly 88 bytes (`None` otherwise).
+/// Decode a `VWho` map value from exactly 104 bytes (`None` otherwise).
 #[must_use]
 pub fn vwho_from_bytes(bytes: &[u8]) -> Option<VWho> {
-    if bytes.len() != 88 {
+    if bytes.len() != 104 {
         return None;
     }
     let mut comm = [0u8; 16];
     comm.copy_from_slice(bytes.get(0..16)?);
     let mut pcomm = [0u8; 16];
     pcomm.copy_from_slice(bytes.get(36..52)?);
+    let mut leader_comm = [0u8; 16];
+    leader_comm.copy_from_slice(bytes.get(88..104)?);
     Some(VWho {
         comm,
         tid: lane_u32(bytes, 16)?,
@@ -1340,6 +1409,7 @@ pub fn vwho_from_bytes(bytes: &[u8]) -> Option<VWho> {
         last_ns: lane_word(bytes, 72)?,
         identity_present: lane_u32(bytes, 80)?,
         _rsv: lane_u32(bytes, 84)?,
+        leader_comm,
     })
 }
 
@@ -1563,6 +1633,7 @@ mod tests {
             last_ns: tally.2,
             identity_present: if marked { KWHO_IDENTITY_PRESENT } else { 0 },
             _rsv: 0,
+            leader_comm: [0; 16],
         }
     }
 
@@ -1751,7 +1822,7 @@ mod tests {
         assert!(kwho_key_from_bytes(&key_bytes[..15]).is_none());
         assert!(kwho_key_from_bytes(&[0u8; 17]).is_none());
 
-        let mut who_bytes = [0u8; 88];
+        let mut who_bytes = [0u8; 104];
         who_bytes[0..7].copy_from_slice(b"python3");
         who_bytes[16..20].copy_from_slice(&4243u32.to_le_bytes());
         who_bytes[20..24].copy_from_slice(&1000u32.to_le_bytes());
@@ -1764,7 +1835,8 @@ mod tests {
         who_bytes[72..80].copy_from_slice(&222u64.to_le_bytes());
         who_bytes[80..84].copy_from_slice(&KWHO_IDENTITY_PRESENT.to_le_bytes());
         who_bytes[84..88].copy_from_slice(&0u32.to_le_bytes());
-        let who = vwho_from_bytes(&who_bytes).expect("88B decodes");
+        who_bytes[88..95].copy_from_slice(b"python3");
+        let who = vwho_from_bytes(&who_bytes).expect("104B decodes");
         assert_eq!(&who.comm[..7], b"python3");
         assert_eq!(who.tid, 4243);
         assert_eq!(who.uid, 1000);
@@ -1777,8 +1849,9 @@ mod tests {
         assert_eq!(who.last_ns, 222);
         assert_eq!(who.identity_present, KWHO_IDENTITY_PRESENT);
         assert_eq!(who._rsv, 0);
-        assert!(vwho_from_bytes(&who_bytes[..87]).is_none());
-        assert!(vwho_from_bytes(&[0u8; 89]).is_none());
+        assert_eq!(&who.leader_comm[..8], b"python3\0");
+        assert!(vwho_from_bytes(&who_bytes[..103]).is_none());
+        assert!(vwho_from_bytes(&[0u8; 105]).is_none());
         // The pre-F01 80B shape no longer decodes (layout pin moved).
         assert!(vwho_from_bytes(&[0u8; 80]).is_none());
 
@@ -1832,7 +1905,7 @@ mod tests {
             ..KConfig::default()
         };
         let wire = cfg.to_bytes();
-        assert_eq!(wire.len(), 124);
+        assert_eq!(wire.len(), KConfig::WIRE_SIZE);
         assert_eq!(u32::from_le_bytes([wire[0], wire[1], wire[2], wire[3]]), 32);
         assert_eq!(
             u32::from_le_bytes([wire[44], wire[45], wire[46], wire[47]]),

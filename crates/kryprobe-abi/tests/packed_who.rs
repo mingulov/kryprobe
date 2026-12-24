@@ -4,8 +4,8 @@
 use kryprobe_abi::kcrypto_agg::{
     KWHO_IDENTITY_PRESENT, VWho, try_fold_vwho_bytes, vwho_from_bytes,
 };
-fn lane(i: u8, calls: u64, first: u64, last: u64, mark: u32) -> [u8; 88] {
-    let mut b = [i; 88];
+fn lane(i: u8, calls: u64, first: u64, last: u64, mark: u32) -> [u8; 104] {
+    let mut b = [i; 104];
     b[56..64].copy_from_slice(&calls.to_le_bytes());
     b[64..72].copy_from_slice(&first.to_le_bytes());
     b[72..80].copy_from_slice(&last.to_le_bytes());
@@ -15,7 +15,7 @@ fn lane(i: u8, calls: u64, first: u64, last: u64, mark: u32) -> [u8; 88] {
 // Independent order-statistic definition: unique marked lane; earliest lane at
 // maximal last stamp; checked sum; minimum first stamp among nonzero counts.
 fn reference(bytes: &[u8]) -> Option<VWho> {
-    let (chunks, tail) = bytes.as_chunks::<88>();
+    let (chunks, tail) = bytes.as_chunks::<104>();
     if !tail.is_empty() {
         return None;
     }
@@ -94,7 +94,7 @@ fn independent_oracle_covers_ties_idle_malformed_markers_and_saturation() {
 }
 #[test]
 fn realistic_high_cpu_counts_use_only_the_observed_identity_and_latest_writer() {
-    let mut bytes = Vec::with_capacity(2048 * 88);
+    let mut bytes = Vec::with_capacity(2048 * 104);
     for n in [1, 8, 128, 2048] {
         bytes.clear();
         for i in 0..n {

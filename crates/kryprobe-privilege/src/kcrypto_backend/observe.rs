@@ -482,6 +482,8 @@ mod tests {
                 tgid: 1000,
                 uid: 1000,
                 start_ns,
+                key_bytes: 0,
+                errno: 0,
             },
             val: VCtx {
                 calls: 5,
@@ -549,6 +551,7 @@ mod tests {
                 last_ns: 22,
                 identity_present: 1,
                 _rsv: 0,
+                leader_comm: [0; 16],
             },
             stack_ips: Vec::new(),
             first_errno: None,

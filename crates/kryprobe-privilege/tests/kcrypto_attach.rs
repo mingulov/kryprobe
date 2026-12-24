@@ -95,7 +95,7 @@ fn parse_reports_kcrypto_dims() {
 fn parse_finds_all_hooks_in_both_forms() {
     let bytes = kcrypto_bytes();
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
-    // The sensor: 9 core fexit programs + 12 route programs (route
+    // The sensor: 9 core fexit programs + 14 route programs (route
     // programs load as Missing where the kernel lacks the out-of-line
     // function) + the 2 v0.5.0 P3 AEAD lengths twins in their own
     // `_len`-suffixed sections (same-named sections would merge at
@@ -106,12 +106,21 @@ fn parse_finds_all_hooks_in_both_forms() {
         .filter(|prog| !prog.section.starts_with("fentry/"))
         .partition(|prog| prog.section.starts_with("fexit/"));
     // What runs at the start of a call, next to the fexit form.
-    let starts: Vec<&str> = parsed
+    let starts: BTreeSet<&str> = parsed
         .programs
         .iter()
         .filter_map(|prog| prog.section.strip_prefix("fentry/"))
         .collect();
-    assert_eq!(starts, ["crypto_shash_tfm_digest"]);
+    // Those of requests, which a driver can queue, and of a digest that makes
+    // another one.
+    let requests = ["crypto_skcipher_", "crypto_aead_", "crypto_ahash_"];
+    let wanted = KCRYPTO_SYMBOLS.iter().chain(KCRYPTO_ROUTE_SYMBOLS);
+    let wanted = wanted.copied().filter(|hook| {
+        let request = requests.iter().any(|family| hook.starts_with(family));
+        (request && !hook.ends_with("_setkey")) || *hook == "crypto_shash_tfm_digest"
+    });
+    assert_eq!(starts, wanted.collect());
+    assert_eq!(starts.len(), 10);
     // Every hook has the same body once more as `kprobe.session`.
     let hooks = |progs: &[&ParsedProg]| -> BTreeSet<String> {
         let hook = |prog: &&ParsedProg| {
@@ -121,9 +130,9 @@ fn parse_finds_all_hooks_in_both_forms() {
         };
         progs.iter().filter_map(hook).collect()
     };
-    assert_eq!((fexit.len(), session.len()), (23, 23));
+    assert_eq!((fexit.len(), session.len()), (25, 25));
     assert_eq!(hooks(&fexit), hooks(&session));
-    let mut suffixes: Vec<&str> = Vec::with_capacity(23);
+    let mut suffixes: Vec<&str> = Vec::with_capacity(25);
     for prog in fexit {
         let suffix = prog.section.strip_prefix("fexit/").unwrap_or_else(|| {
             panic!("section must be fexit/*, got {}", prog.section);
@@ -139,7 +148,7 @@ fn parse_finds_all_hooks_in_both_forms() {
     want.sort_unstable();
     assert_eq!(
         suffixes, want,
-        "fexit sections must cover the 9 core + 11 route symbols + the 2 AEAD twin sections"
+        "fexit sections must cover the 9 core + 14 route symbols + the 2 AEAD twin sections"
     );
 }
 
@@ -252,7 +261,8 @@ fn destroy_exit_does_not_read_released_transform_memory() {
     // runs. A successful probe read would still not establish a live
     // object. This bytecode regression catches the actual helper-based
     // chase that produced name-read losses on 6.12 (and could read reused
-    // storage). Only the skip counter is valid at this boundary.
+    // storage). Only the skip counter and the address as a number are valid
+    // at this boundary.
     let parsed = parse_kcrypto_object(&kcrypto_bytes()).expect("real object must parse");
     let destroy = parsed
         .programs
@@ -266,8 +276,8 @@ fn destroy_exit_does_not_read_released_transform_memory() {
         .map(|insn| insn.imm)
         .collect();
     assert!(
-        !helpers.is_empty() && helpers.iter().all(|&helper| helper == 1),
-        "destroy exit may only look up its skip counter, not probe released memory: {helpers:?}"
+        !helpers.is_empty() && helpers.iter().all(|&helper| matches!(helper, 1 | 3)),
+        "destroy exit may only look up and remove, not probe released memory: {helpers:?}"
     );
     // Positive control: parse the real operation's probe-read helper too,
     // so a parser that erased helper calls cannot satisfy the audit.

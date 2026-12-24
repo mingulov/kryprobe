@@ -23,7 +23,7 @@
 pub(crate) mod integrity;
 mod interval;
 pub use interval::{
-    CallIdentity, Caller, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
+    CallIdentity, Caller, Callers, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
 };
 pub(crate) mod object;
 pub(crate) mod observe;
@@ -50,7 +50,7 @@ pub use object::{
     profile_pins_enforced, resolve_kcrypto_object, resolve_lifecycle_object, sha256_hex,
 };
 pub use observe::{observation_for_ctx, observation_for_who};
-pub use snapshot_ctx::{CtxSnapshot, snapshot_ctx, snapshot_ctx_terminal};
+pub use snapshot_ctx::{CtxSnapshot, snapshot_ctx, snapshot_ctx_rows, snapshot_ctx_terminal};
 pub use snapshot_drops::{
     KDROP_DESTROY, KDROP_SITES, SnapshotError, fold_drop_lanes, snapshot_drops, snapshot_twin_drops,
 };
@@ -996,6 +996,7 @@ mod tests {
             last_ns: tally.2,
             identity_present: if marked { KWHO_IDENTITY_PRESENT } else { 0 },
             _rsv: 0,
+            leader_comm: [0; 16],
         }
     }
 
@@ -1531,6 +1532,7 @@ mod tests {
                     err: fd(),
                     params: fd(),
                     keylen: fd(),
+                    key_at: fd(),
                     drops: fd(),
                     ctx: fd(),
                     ctx_drops: fd(),
@@ -1544,6 +1546,7 @@ mod tests {
                 symbols: Vec::new(),
                 starts: Vec::new(),
                 kind: crate::probe_kind::ProbeKind::Trampoline,
+                softirqs_known: true,
             },
             links: Vec::new(),
             start_links: Vec::new(),

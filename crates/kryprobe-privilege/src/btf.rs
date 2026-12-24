@@ -1036,6 +1036,14 @@ impl<'a> Btf<'a> {
                 let (id, pointee) = self.setkey_proto_id(name, "crypto_aead")?;
                 (id, pointee, "crypto_aead")
             }
+            "crypto_shash_setkey" => {
+                let (id, pointee) = self.setkey_proto_id(name, "crypto_shash")?;
+                (id, pointee, "crypto_shash")
+            }
+            "crypto_ahash_setkey" => {
+                let (id, pointee) = self.setkey_proto_id(name, "crypto_ahash")?;
+                (id, pointee, "crypto_ahash")
+            }
             // v0.5.0 Issue 5: RNG reseed shape (3-arg
             // `rng_reset_proto_id` — arg0 frontend identity,
             // arg1 POINTER-SHAPED ONLY (the seed buffer address
@@ -2378,6 +2386,84 @@ impl SplitBtf<'_, '_, '_, '_> {
                     name: name.to_owned(),
                 })
             }
+        }
+    }
+
+    /// Distance from the start of struct `name` to the first wanted member
+    /// inside of it, as (struct, member). `None` also when several structs
+    /// have this name and disagree, and when the types are damaged.
+    pub(crate) fn offset_inside(&self, name: &str, wanted: &[(&str, &str)]) -> Option<u32> {
+        let is_struct = |rec: &&TypeRec| matches!(rec.kind, KIND_STRUCT | KIND_UNION);
+        let of_module = self.module.types.iter().zip(self.start_id..);
+        let mut ids: Vec<u32> = of_module
+            .filter(|(rec, _)| is_struct(rec) && self.module_name_is(rec, name))
+            .map(|(_, id)| id)
+            .collect();
+        if ids.is_empty() {
+            let of_kernel = self.base.types.iter().zip(1..);
+            ids = of_kernel
+                .filter(|(rec, _)| is_struct(rec) && self.base.name_is(rec, name).unwrap_or(false))
+                .map(|(_, id)| id)
+                .collect();
+        }
+        let mut found = ids.into_iter().map(|id| self.first_inside(id, wanted, 0));
+        let first = found.next()??;
+        found.all(|other| other == Some(first)).then_some(first)
+    }
+
+    fn module_name_is(&self, rec: &TypeRec, want: &str) -> bool {
+        self.module_str(rec.name_off)
+            .is_ok_and(|name| name == want.as_bytes())
+    }
+
+    fn first_inside(&self, id: u32, wanted: &[(&str, &str)], depth: usize) -> Option<u32> {
+        if depth > DESCENT_CAP {
+            return None;
+        }
+        let id = self.chase(id).ok()?;
+        let (Routed::Base(rec) | Routed::Module(rec)) = self.rec(id).ok()?;
+        match rec.kind {
+            KIND_STRUCT | KIND_UNION => {
+                let is_wanted = |name: &str| self.name_is(id, name).unwrap_or(false);
+                let member = wanted.iter().find(|(of, _)| is_wanted(of));
+                for at in 0..rec.vlen as usize {
+                    let word = |word| self.aux_u32(id, at * 3 + word).ok();
+                    let (name_off, inner, bits) = (word(0)?, word(1)?, word(2)?);
+                    let start = if rec.kind_flag {
+                        bits & 0x00ff_ffff
+                    } else {
+                        bits
+                    } / 8;
+                    match member {
+                        Some((_, member)) => {
+                            let name = match self.rec(id).ok()? {
+                                Routed::Base(_) => self.base.str_at(name_off),
+                                Routed::Module(_) => self.module_str(name_off),
+                            };
+                            if name.ok()? == member.as_bytes() {
+                                return Some(start);
+                            }
+                        }
+                        None => {
+                            if let Some(inside) = self.first_inside(inner, wanted, depth + 1) {
+                                return start.checked_add(inside);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            // Room for a struct, as bytes: `u8 raw_ctx[sizeof(struct x)]`.
+            KIND_ARRAY => {
+                let bytes = self.aux_u32(id, 2).ok()?;
+                wanted.iter().find_map(|(of, member)| {
+                    let root = self.base.find_struct(of).ok()?;
+                    let size = self.base.rec(root).ok()?.size_or_type;
+                    let offset = self.base.member_typed_in(root, of, member).ok()?.0;
+                    (size == bytes).then_some(offset)
+                })
+            }
+            _ => None,
         }
     }
 
@@ -4786,6 +4872,92 @@ mod tests {
         aux.extend_from_slice(&Img::member_aux(req, 6, 16 * 8));
         img.rec(op, KIND_STRUCT, 3, 24, &aux);
         img.image()
+    }
+
+    const AES: [(&str, &str); 2] = [("crypto_aes_ctx", "key_length"), ("aes_enckey", "len")];
+
+    /// Kernel types: `crypto_aes_ctx` with its length at 480, `aes_enckey`
+    /// with its length at 4.
+    fn aes_kernel(img: &mut Img) {
+        img.int("unsigned int", 4);
+        img.int("unsigned char", 1);
+        for (name, member, at, size) in [
+            ("crypto_aes_ctx", "key_length", 480, 484),
+            ("aes_enckey", "len", 4, 256),
+        ] {
+            let (name, first, member) = (img.str(name), img.str("k"), img.str(member));
+            let mut aux = Img::member_aux(first, 1, 0).to_vec();
+            aux.extend_from_slice(&Img::member_aux(member, 1, at * 8));
+            img.rec(name, KIND_STRUCT, 2, size, &aux);
+        }
+    }
+
+    /// Struct `name` with members of these types at these offsets.
+    fn holder(img: &mut Img, name: &str, members: &[(u32, u32)]) -> u32 {
+        let name = img.str(name);
+        let mut aux = Vec::new();
+        for (kind, at) in members {
+            let member = img.str("member");
+            aux.extend_from_slice(&Img::member_aux(member, *kind, at * 8));
+        }
+        img.rec(name, KIND_STRUCT, members.len() as u32, 1024, &aux)
+    }
+
+    #[test]
+    fn offset_inside_of_nested_structs_and_reserved_room() {
+        let mut img = Img::new();
+        aes_kernel(&mut img);
+        // The first key counts, not the first member.
+        holder(&mut img, "gcm", &[(2, 0), (3, 16), (4, 512)]);
+        let inner = holder(&mut img, "inner", &[(4, 8)]);
+        holder(&mut img, "outer", &[(inner, 32)]);
+        let anon = img.anon();
+        let mut room = |bytes: u32| {
+            let aux = [2, 1, bytes].map(u32::to_le_bytes).concat();
+            img.rec(anon, KIND_ARRAY, 0, 0, &aux)
+        };
+        let (fits, too_small) = (room(484), room(16));
+        holder(&mut img, "raw", &[(too_small, 0), (fits, 64)]);
+        holder(&mut img, "other", &[(1, 0), (too_small, 8)]);
+        let bytes = img.image();
+        let kernel = Btf::parse(&bytes).expect("parses");
+        let types = SplitBtf::new(&kernel, &kernel);
+        for (name, want) in [
+            ("crypto_aes_ctx", Some(480)),
+            ("gcm", Some(16 + 480)),
+            ("outer", Some(32 + 8 + 4)),
+            ("raw", Some(64 + 480)),
+            ("other", None),
+            ("missing", None),
+        ] {
+            assert_eq!(types.offset_inside(name, &AES), want, "{name}");
+        }
+    }
+
+    /// The types of a module win, and two structs with one name must agree.
+    #[test]
+    fn offset_inside_of_structs_with_the_same_name() {
+        let mut img = Img::new();
+        aes_kernel(&mut img);
+        holder(&mut img, "gcm", &[(4, 0)]);
+        holder(&mut img, "same", &[(3, 0)]);
+        holder(&mut img, "same", &[(3, 0), (4, 512)]);
+        holder(&mut img, "differs", &[(3, 0)]);
+        holder(&mut img, "differs", &[(4, 0)]);
+        let bytes = img.image();
+        let kernel = Btf::parse(&bytes).expect("parses");
+        let mut img = Img::new_split(kernel.str_len() as u32);
+        holder(&mut img, "gcm", &[(3, 16)]);
+        let bytes = img.image();
+        let module = Btf::parse(&bytes).expect("parses");
+        let of_kernel = SplitBtf::new(&kernel, &kernel);
+        let of_module = SplitBtf::new(&kernel, &module);
+        assert_eq!(of_kernel.offset_inside("gcm", &AES), Some(4));
+        assert_eq!(of_module.offset_inside("gcm", &AES), Some(16 + 480));
+        for types in [&of_kernel, &of_module] {
+            assert_eq!(types.offset_inside("same", &AES), Some(480));
+            assert_eq!(types.offset_inside("differs", &AES), None);
+        }
     }
 
     #[test]

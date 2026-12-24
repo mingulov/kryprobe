@@ -611,6 +611,11 @@ fn enrichment_projection_folds_entry_truncation() {
             priority: None,
             module: None,
             flags: None,
+            internal: false,
+            selftest: None,
+            fips: None,
+            iv_bytes: None,
+            key_bytes: None,
             truncated,
             name_truncated: false,
         }

@@ -29,6 +29,19 @@ pub enum CallOrigin {
     Other,
 }
 
+/// What a call stack tells about a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The code that made the call.
+    pub kind: CallOrigin,
+    /// The first function outside of the crypto API; `None` without a name.
+    pub function: Option<String>,
+    /// The crypto API made the call itself, as a part of another call: a
+    /// cipher mode calls the cipher. A layer that only passes a call on can
+    /// be missing in the stack.
+    pub inner: bool,
+}
+
 /// What a function in a stack stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Function {
@@ -111,7 +124,29 @@ const FUNCTIONS: [(Function, &[&str]); 10] = [
     ),
     (
         Function::Crypto,
-        &["crypto_*", "shash_*", "gcm_*", "hmac_*", "simd_*"],
+        &[
+            "crypto_*",
+            "shash_*",
+            "ahash_*",
+            "skcipher_*",
+            "aead_*",
+            "simd_*",
+            "cryptd_*",
+            "pcrypt_*",
+            "gcm_*",
+            "ccm_*",
+            "hmac_*",
+            "xts_*",
+            "lrw_*",
+            "essiv_*",
+            "seqiv_*",
+            "echainiv_*",
+            "rfc4106_*",
+            "chachapoly_*",
+            "adiantum_*",
+            "hctr2_*",
+            "pkcs1pad_*",
+        ],
     ),
     (
         Function::Socket,
@@ -147,6 +182,10 @@ const FUNCTIONS: [(Function, &[&str]); 10] = [
 ];
 
 impl Function {
+    fn of(name: Option<&str>) -> Self {
+        name.map_or(Self::Nameless, Self::of_name)
+    }
+
     fn of_name(name: &str) -> Self {
         let name = name.split('.').next().unwrap_or(name);
         let is = |pattern: &&str| match pattern.strip_suffix('*') {
@@ -179,11 +218,11 @@ impl CallOrigin {
     /// The origin of a call with this stack; `None` when it is unknown.
     #[must_use]
     pub fn of_frames(frames: &[Frame]) -> Option<Self> {
-        let function = |frame: &Frame| match &frame.sym {
-            Some(name) => Function::of_name(name),
-            None => Function::Nameless,
-        };
-        Self::of_stack(frames.iter().map(function))
+        Self::of_stack(
+            frames
+                .iter()
+                .map(|frame| Function::of(frame.sym.as_deref())),
+        )
     }
 
     /// The origin of a call with this stack, innermost function first;
@@ -212,40 +251,82 @@ impl CallOrigin {
     }
 }
 
+impl Origin {
+    /// The origin of a call of `hook`; `stack` holds the function names,
+    /// innermost first.
+    fn of_stack(stack: &[Option<&str>], hook: &str) -> Option<Self> {
+        let kind = CallOrigin::of_stack(stack.iter().map(|name| Function::of(*name)))?;
+        let names = stack.iter().flatten().map(|name| {
+            // Without the suffix that a compiler adds to a copy.
+            name.split('.').next().unwrap_or(name)
+        });
+        // With some probes the called function itself is the first one. Those
+        // that allocate have several names.
+        let mut callers = names
+            .enumerate()
+            .filter(|(i, name)| (*i > 0 || *name != hook) && !name.starts_with("crypto_alloc_"))
+            .map(|(_, name)| (Function::of_name(name), name))
+            .peekable();
+        let inner = matches!(callers.peek(), Some((Function::Crypto, _)));
+        let function = callers
+            .find(|(function, _)| *function != Function::Crypto)
+            .filter(|(function, _)| *function != Function::End)
+            .map(|(_, name)| name.to_owned());
+        Some(Self {
+            kind,
+            function,
+            inner,
+        })
+    }
+}
+
 /// Finds the origins of call stacks. It can live as long as a capture: it
-/// keeps no names, and reads those of the kernel again only when the modules
-/// have changed.
+/// reads the names of the kernel again only when the modules have changed.
 #[derive(Debug, Default)]
 pub struct Origins {
-    /// Where code of another kind begins, in order.
-    code: Vec<(u64, Function)>,
+    /// Where each function begins, in order, and the place of its name in
+    /// `names`: some megabytes, half of what the kernel's list needs.
+    code: Vec<(u64, std::ops::Range<u32>)>,
+    names: String,
     /// The modules whose functions are included.
     modules: Option<String>,
     /// The kernel keeps the stack of an ID. Only when two processors store the
     /// first stacks of an ID at the same moment, one of them gets the other's.
-    by_id: HashMap<i32, Option<CallOrigin>>,
+    by_id: HashMap<i32, Option<Origin>>,
 }
 
 impl Origins {
     fn read_table(&mut self, symbols: &SymTable) {
+        let mut names = String::new();
+        let mut place = |name: &str| {
+            let start = names.len() as u32;
+            names.push_str(name);
+            start..names.len() as u32
+        };
         let mut code: Vec<_> = symbols
             .entries()
-            .map(|(start, name)| (start, name.map_or(Function::Nameless, Function::of_name)))
+            .map(|(start, name)| (start, place(name.unwrap_or_default())))
             .collect();
-        code.dedup_by_key(|(_, function)| *function);
+        // Data between two functions.
+        code.dedup_by(|next, kept| next.1.is_empty() && kept.1.is_empty());
         code.shrink_to_fit();
-        self.code = code;
+        (self.code, self.names) = (code, names);
     }
 
-    fn of_stack(&self, ips: &[u64]) -> Option<CallOrigin> {
-        CallOrigin::of_stack(ips.iter().map(|ip| {
-            let after = self.code.partition_point(|(start, _)| start <= ip);
-            let code = self.code[..after].last();
-            code.map_or(Function::Nameless, |(_, function)| *function)
-        }))
+    fn name(&self, ip: u64) -> Option<&str> {
+        let after = self.code.partition_point(|(start, _)| *start <= ip);
+        let (_, place) = self.code[..after].last()?;
+        let name = &self.names[place.start as usize..place.end as usize];
+        (!name.is_empty()).then_some(name)
     }
 
-    /// The origin of the stack with this ID; `None` when there is none.
+    fn of_stack(&self, ips: &[u64], hook: &str) -> Option<Origin> {
+        let names: Vec<_> = ips.iter().map(|ip| self.name(*ip)).collect();
+        Origin::of_stack(&names, hook)
+    }
+
+    /// The origin of the stack with this ID, that of a call of the kernel
+    /// function `hook`; `None` when there is none.
     ///
     /// # Errors
     ///
@@ -253,10 +334,11 @@ impl Origins {
     pub fn of_id<E>(
         &mut self,
         id: i32,
+        hook: &str,
         read: impl FnOnce() -> Result<Vec<u64>, E>,
-    ) -> Result<Option<CallOrigin>, E> {
+    ) -> Result<Option<Origin>, E> {
         if let Some(origin) = self.by_id.get(&id) {
-            return Ok(*origin);
+            return Ok(origin.clone());
         }
         let ips = read()?;
         if ips.is_empty() {
@@ -264,8 +346,8 @@ impl Origins {
         }
         let modules = std::fs::read_to_string("/proc/modules").unwrap_or_default();
         self.update(&modules, read_kallsyms);
-        let origin = self.of_stack(&ips);
-        self.by_id.insert(id, origin);
+        let origin = self.of_stack(&ips, hook);
+        self.by_id.insert(id, origin.clone());
         Ok(origin)
     }
 
@@ -291,6 +373,10 @@ mod tests {
     use super::*;
 
     fn origin(stack: &[&str]) -> Option<CallOrigin> {
+        whole_origin(stack, "crypto_ahash_digest").map(|origin| origin.kind)
+    }
+
+    fn whole_origin(stack: &[&str], hook: &str) -> Option<Origin> {
         // Each function gets 0x1000 bytes. `?` has no name.
         let text: String = (1..)
             .zip(stack)
@@ -304,10 +390,69 @@ mod tests {
         let table = SymTable::parse(&text);
         let mut origins = Origins::default();
         origins.read_table(&table);
-        let origin = origins.of_stack(&ips);
+        let origin = origins.of_stack(&ips, hook);
         let frames = crate::kallsyms::symbolize_with(&ips, &table);
-        assert_eq!(CallOrigin::of_frames(&frames), origin, "reports agree");
+        let kind = origin.as_ref().map(|origin| origin.kind);
+        assert_eq!(CallOrigin::of_frames(&frames), kind, "reports agree");
         origin
+    }
+
+    #[test]
+    fn the_first_function_outside_of_the_crypto_api_is_named() {
+        let of = |stack: &[&str], hook| {
+            let origin = whole_origin(stack, hook).expect("names");
+            (origin.function, origin.inner)
+        };
+        let named = |name: &str| Some(name.to_owned());
+        let user = ["crypt_convert.constprop.0", "kcryptd_crypt"];
+        for (stack, hook, expected) in [
+            // The called function is in the stack, or it is not.
+            (
+                &["?", "crypto_skcipher_encrypt"][..],
+                "crypto_skcipher_encrypt",
+                false,
+            ),
+            (&["?"], "crypto_skcipher_encrypt", false),
+            // One layer inside of another.
+            (
+                &["?", "crypto_skcipher_encrypt", "crypto_skcipher_encrypt"],
+                "crypto_skcipher_encrypt",
+                true,
+            ),
+            (
+                &["?", "gcm_hash", "crypto_gcm_encrypt", "crypto_aead_encrypt"],
+                "crypto_ahash_finup",
+                true,
+            ),
+            (
+                &["cryptd_skcipher_encrypt"],
+                "crypto_skcipher_encrypt",
+                true,
+            ),
+            // Functions that only allocate call each other.
+            (
+                &["crypto_alloc_tfm_node", "crypto_alloc_skcipher"],
+                "crypto_alloc_tfm_node",
+                false,
+            ),
+            (
+                &["crypto_alloc_aead", "cryptd_alloc_aead", "simd_aead_init"],
+                "crypto_alloc_tfm_node",
+                true,
+            ),
+        ] {
+            let stack = [stack, &user].concat();
+            assert_eq!(
+                of(&stack, hook),
+                (named("crypt_convert"), expected),
+                "{stack:?}"
+            );
+        }
+        // A kernel thread that only runs ciphers, and an interrupted task.
+        let hook = "crypto_aead_decrypt";
+        assert_eq!(of(&["cryptd_queue_worker"], hook), (None, true));
+        let interrupted = ["crypto_aead_decrypt", "handle_softirqs", "crypt_convert"];
+        assert_eq!(of(&interrupted, hook), (None, false));
     }
 
     /// Stacks of real captures, shortened.
@@ -470,8 +615,8 @@ mod tests {
     fn without_any_name_the_origin_is_unknown() {
         assert_eq!(origin(&["?", "?"]), None);
         let mut origins = Origins::default();
-        assert_eq!(origins.of_id(3, || Ok::<_, ()>(vec![0x10])), Ok(None));
-        assert_eq!(origins.of_id(3, || Err(())), Ok(None), "read once");
+        assert_eq!(origins.of_id(3, "", || Ok::<_, ()>(vec![0x10])), Ok(None));
+        assert_eq!(origins.of_id(3, "", || Err(())), Ok(None), "read once");
     }
 
     #[test]
@@ -498,7 +643,7 @@ mod tests {
         origins.update("af_alg 32768 2 algif_hash, Live 0x4000\n", || {
             kernel.to_owned()
         });
-        let of = |origins: &Origins, ip| origins.of_stack(&[ip]);
+        let of = |origins: &Origins, ip| origins.of_stack(&[ip], "").map(|origin| origin.kind);
         assert_eq!(of(&origins, 0x1fff), Some(CallOrigin::SelfTest));
         assert_eq!(of(&origins, 0x2000), Some(CallOrigin::Other));
         assert_eq!(of(&origins, 0x4010), None);
@@ -515,10 +660,14 @@ mod tests {
     #[test]
     fn a_stack_is_read_only_once() {
         let mut origins = Origins::default();
-        assert_eq!(origins.of_id(-17, || Ok::<_, ()>(Vec::new())), Ok(None));
-        assert_eq!(origins.of_id(3, || Err(())), Err(()));
-        origins.by_id.insert(3, Some(CallOrigin::Tls));
-        let known = Ok(Some(CallOrigin::Tls));
-        assert_eq!(origins.of_id(3, || Err(())), known);
+        assert_eq!(origins.of_id(-17, "", || Ok::<_, ()>(Vec::new())), Ok(None));
+        assert_eq!(origins.of_id(3, "", || Err(())), Err(()));
+        let tls = Origin {
+            kind: CallOrigin::Tls,
+            function: Some("tls_push_record".to_owned()),
+            inner: false,
+        };
+        origins.by_id.insert(3, Some(tls.clone()));
+        assert_eq!(origins.of_id(3, "", || Err(())), Ok(Some(tls)));
     }
 }

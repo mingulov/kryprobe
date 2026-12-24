@@ -212,6 +212,31 @@ macro_rules! note {
     };
 }
 
+/// [`note!`] about the inner workings, not wanted after [`host::be_brief`].
+///
+/// [`host::be_brief`]: crate::host::be_brief
+#[macro_export]
+macro_rules! detail {
+    ($($arg:tt)*) => {
+        if !$crate::host::is_brief() {
+            $crate::note!($($arg)*);
+        }
+    };
+}
+
+static BRIEF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on, [`detail!`](crate::detail) says nothing.
+pub fn be_brief() {
+    BRIEF.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`be_brief`] was called.
+#[must_use]
+pub fn is_brief() -> bool {
+    BRIEF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `CLOCK_MONOTONIC` now in nanoseconds (unprivileged; the ring-clock
 /// domain — lifecycle session walls and the `finish` stop stamp).
 /// The CLI owns no `libc` (ADR-0002 Rule B), so the syscall lives

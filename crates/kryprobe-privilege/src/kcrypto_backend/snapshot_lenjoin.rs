@@ -66,7 +66,7 @@ fn pair_live(points: &[ConfiguredPoint], classify: fn(&str) -> bool) -> bool {
 /// Map order for the key rows.
 pub fn snapshot_len_join(sensor: &ConfiguredKcrypto) -> Result<LenJoinSnapshot, SnapshotError> {
     let keylen = snapshot_keylen(sensor)?;
-    // SAFETY: KCFG is Array<u8; 124> with 1 slot (bpf-kcrypto map
+    // SAFETY: KCFG is Array<u8; 132> with 1 slot (bpf-kcrypto map
     // def; `KConfig::to_bytes` is the 124B wire).
     let raw = unsafe {
         map_lookup_bytes(

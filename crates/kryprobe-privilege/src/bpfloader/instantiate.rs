@@ -261,7 +261,7 @@ pub fn load_kcrypto_as(
     }
     let preempt_count = resolve_preempt_count().unwrap_or(None);
     if preempt_count.is_none() {
-        crate::note!(
+        crate::detail!(
             "kryprobe: note: this kernel does not show which work it does in a softirq, for \
              example for received packets; such calls are listed under the process that was \
              interrupted"
@@ -350,6 +350,7 @@ pub fn load_kcrypto_as(
                 err: take("KERR")?,
                 params: take("KPARAMS")?,
                 keylen: take("KKEYLEN")?,
+                key_at: take("KKEYAT")?,
                 drops: take("KDROPS")?,
                 ctx: take("KCTX")?,
                 ctx_drops: take("KCTX_DROPS")?,
@@ -363,6 +364,7 @@ pub fn load_kcrypto_as(
             symbols,
             starts,
             kind,
+            softirqs_known: preempt_count.is_some(),
         },
         statuses,
     ))
