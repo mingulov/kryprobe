@@ -45,7 +45,11 @@ use kryprobe_privilege::kcrypto_snapshot::{
 };
 use kryprobe_privilege::mapops::{map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
-use std::path::PathBuf;
+use kryprobe_testkit::lane::kcrypto_bytes;
+
+#[path = "support/hooks.rs"]
+mod hooks;
+use hooks::{lane_ready, require_any_core_hook, require_core_hooks};
 
 // ---------------------------------------------------------------------------
 // Pinned D7 surface (literals pin the snapshot contract; the module consts
@@ -394,124 +398,6 @@ fn shared_losses_ctor_owns_queue_only() {
 // Privileged scaffolding (lane_ready + suite lock + sensor: kcrypto_agg/canary
 // idiom; the ring twin below is a port of the K1 direct-mmap walk).
 // ---------------------------------------------------------------------------
-
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("kryprobe-bpf")
-        .join("kcrypto.bpf.o")
-}
-
-fn kcrypto_bytes() -> Vec<u8> {
-    let path = kcrypto_object_path();
-    assert!(
-        path.is_file(),
-        "missing BPF kcrypto object at {} — run `cargo xtask build --bpf`",
-        path.display()
-    );
-    std::fs::read(&path).expect("test fixture must be readable")
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn btf_available() -> bool {
-    std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
-}
-
-/// Any-kind validated count: the coarse lane gate matches
-/// bring-up/`detect`/canary (≥1 validated hook of either kind) — per-test
-/// `require_*` gates enforce the hooks each test's strict assertions need.
-fn validated_any_links() -> usize {
-    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
-        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
-        .unwrap_or(0)
-}
-
-/// Per-hook require gate (mirrors the `kcrypto_agg` helper): the caller
-/// strictly asserts rows from every listed core hook, so each must be validated
-/// (post layout-darken strip). Prints the bucket diagnosis and returns false
-/// when any hook is missing, drifted, or darkened.
-fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs a readable BTF image: {err}");
-            return false;
-        }
-    };
-    for symbol in symbols {
-        if coverage.core.ids.contains_key(*symbol) {
-            continue;
-        }
-        if coverage.core.missing.iter().any(|m| m == symbol) {
-            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
-            return false;
-        }
-        match coverage
-            .core
-            .incompatible
-            .iter()
-            .find(|drift| drift.symbol == *symbol)
-        {
-            Some(drift) => println!(
-                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
-                drift.reason
-            ),
-            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
-        }
-        return false;
-    }
-    true
-}
-
-/// Any-hook variant of [`require_core_hooks`] for tests whose only
-/// strict assertion is that traffic produced rows: any one listed
-/// hook validated keeps the test live.
-fn require_any_core_hook(test: &str, symbols: &[&str]) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs a readable BTF image: {err}");
-            return false;
-        }
-    };
-    if symbols
-        .iter()
-        .any(|symbol| coverage.core.ids.contains_key(*symbol))
-    {
-        return true;
-    }
-    println!(
-        "SKIP: {test} needs one of {} validated, none is on this kernel",
-        symbols.join("/")
-    );
-    false
-}
-
-/// Privileged-gate: true when this test must run (root + BTF + ≥1
-/// validated hook of either kind). Callers `return` early on false
-/// (honest skip, prints why).
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if !btf_available() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    if validated_any_links() == 0 {
-        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
-        return false;
-    }
-    true
-}
 
 /// Staged-refusal bring-up: the `require_*` gates prove validation, not
 /// observation — a validated hook may still refuse at load

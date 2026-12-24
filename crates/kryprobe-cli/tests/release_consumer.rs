@@ -395,7 +395,13 @@ fn installer_help_is_short_and_names_each_option() {
     let help = String::from_utf8(out.stdout).expect("utf-8");
     assert_eq!(out.status.code(), Some(0));
     assert!(help.lines().count() <= 15, "{help}");
-    for option in ["--prefix", "--destdir", "--no-mint", "--stage", "--uninstall"] {
+    for option in [
+        "--prefix",
+        "--destdir",
+        "--no-mint",
+        "--stage",
+        "--uninstall",
+    ] {
         assert!(help.contains(&format!("\n  {option}")), "{option}: {help}");
     }
 }

@@ -12,12 +12,17 @@
 //! `kryprobe_testkit::skip_needs`, the only skip that
 //! `scripts/root-tests.py` accepts.
 
+use kryprobe_testkit::lane::{is_root, kcrypto_object_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[path = "../../kryprobe-privilege/tests/support/hooks.rs"]
+mod hooks;
+use hooks::{lane_ready, require_core_hooks};
 
 #[path = "support/api_return.rs"]
 mod api_return;
@@ -34,53 +39,6 @@ type DecodedIdentity = (String, String, String, String, String, String);
 /// hashes per alloc identity (split-key robustness).
 type DigestAgg = BTreeMap<(DecodedIdentity, u64), u64>;
 type AllocKh = BTreeMap<DecodedIdentity, BTreeSet<u64>>;
-
-/// Any-kind validated count: the coarse lane gate matches
-/// bring-up/`detect`/canary (≥1 validated hook of either kind) — per-test
-/// `require_*` gates enforce the hooks each test's strict assertions actually
-/// need.
-fn validated_any_links() -> usize {
-    kryprobe_privilege::btf_resolve::resolve_hook_coverage()
-        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
-        .unwrap_or(0)
-}
-
-/// Per-hook require gate (mirrors the `kcrypto_agg` helper): the caller
-/// strictly asserts rows from every listed core hook, so each must be validated
-/// (post layout-darken strip). Prints the bucket diagnosis and returns false
-/// when any hook is missing, drifted, or darkened.
-fn require_core_hooks(test: &str, symbols: &[&str]) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs a readable BTF image: {err}");
-            return false;
-        }
-    };
-    for symbol in symbols {
-        if coverage.core.ids.contains_key(*symbol) {
-            continue;
-        }
-        if coverage.core.missing.iter().any(|m| m == symbol) {
-            println!("SKIP: {test} needs {symbol}, missing on this kernel (no BTF FUNC)");
-            return false;
-        }
-        match coverage
-            .core
-            .incompatible
-            .iter()
-            .find(|drift| drift.symbol == *symbol)
-        {
-            Some(drift) => println!(
-                "SKIP: {test} needs {symbol}, incompatible on this kernel: {}",
-                drift.reason
-            ),
-            None => println!("SKIP: {test} needs {symbol}, in no bucket (resolver gap?)"),
-        }
-        return false;
-    }
-    true
-}
 
 /// Traffic-leg gate for the `hash_traffic`-driven tests: `hash_traffic` invokes
 /// `kcrypto_gen.py 1` with no `--skcipher`, so only `hash_burst` runs — it
@@ -119,41 +77,6 @@ fn require_hash_traffic_hooks(test: &str) -> bool {
 /// Built CLI under test (cargo builds the binary for integration tests).
 fn kryprobe() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_kryprobe"))
-}
-
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o")
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn btf_available() -> bool {
-    std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
-}
-
-/// Privileged-gate: true when this test must run (root + BTF +
-/// ≥1 validated hook of either kind — the coarse gate matches
-/// bring-up/`detect`/canary; per-test `require_*` gates enforce
-/// the hooks each test's strict assertions need).
-/// Callers `return` early on false (honest skip, prints why).
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if !btf_available() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    if validated_any_links() == 0 {
-        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
-        return false;
-    }
-    true
 }
 
 /// Suite serialization lock: live sensors are system-wide. Tests 1–3

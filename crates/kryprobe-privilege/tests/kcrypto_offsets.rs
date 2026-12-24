@@ -9,11 +9,7 @@
 //! Skips honestly when BTF is absent (the `kcrypto_agg` idiom).
 
 use kryprobe_privilege::btf_resolve::resolve_kcrypto_offsets;
-
-/// Live vmlinux BTF must be present for the resolver to run.
-fn btf_available() -> bool {
-    std::path::Path::new("/sys/kernel/btf/vmlinux").exists()
-}
+use kryprobe_testkit::lane::btf_available;
 
 #[test]
 fn k5_offsets_live_btf() {

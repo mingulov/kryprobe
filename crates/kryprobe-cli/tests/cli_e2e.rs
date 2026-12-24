@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! T10: CLI end-to-end (spawns the `kryprobe` binary) + parser unit tests.
 
+use kryprobe_testkit::lane::{btf_available, is_root, kcrypto_object_path};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -176,10 +177,6 @@ const VERDICT_DIMS: [&str; 5] = ["symbols", "caps", "btf", "attach", "object"];
 
 fn btf_available_at(path: &std::path::Path) -> bool {
     std::fs::metadata(path).is_ok()
-}
-
-fn btf_available() -> bool {
-    btf_available_at(std::path::Path::new("/sys/kernel/btf/vmlinux"))
 }
 
 #[test]
@@ -1123,16 +1120,6 @@ fn lane_guard() -> std::sync::MutexGuard<'static, ()> {
     LANE_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o")
 }
 
 /// Privileged-gate: true when this test must run (root + BTF + object).

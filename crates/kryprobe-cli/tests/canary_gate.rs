@@ -13,65 +13,13 @@
 //! default 8).
 //! `scripts/root-tests.py` runs it.
 
+use kryprobe_testkit::lane::{KillOnDrop, fips_state, kernel_release, use_built_object};
 use std::io::Write;
 use std::path::PathBuf;
 
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if std::fs::metadata("/sys/kernel/btf/vmlinux").is_err() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    true
-}
-
-fn digest_hook_present(test: &str) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs readable BTF: {err}");
-            return false;
-        }
-    };
-    if coverage.core.ids.contains_key("crypto_ahash_digest") {
-        return true;
-    }
-    let bucket = if coverage
-        .core
-        .missing
-        .iter()
-        .any(|m| m == "crypto_ahash_digest")
-    {
-        "missing"
-    } else {
-        "incompatible/darkened"
-    };
-    // Kernel-shape env-gate (lane F-C3): the bucket detail rides stderr so
-    // the marker line stays as `scripts/root-tests.py` expects it.
-    eprintln!("canary_gate: {test} digest hook {bucket} on this kernel");
-    kryprobe_testkit::skip_needs(test, "validated-digest-hook");
-    false
-}
-
-fn kernel_release() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "?".to_owned())
-}
-
-fn fips_state() -> String {
-    std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unreadable".to_owned())
-}
+#[path = "../../kryprobe-privilege/tests/support/hooks.rs"]
+mod hooks;
+use hooks::{digest_hook_present, lane_ready};
 
 /// AF_ALG ambient child (foreign tgid): loops hash+skcipher traffic until
 /// `P2A_CHILD_UNTIL_MS` (unix millis). Parent spawns the current test exe
@@ -107,15 +55,6 @@ fn row_kind(obs: &kryprobe_core::evidence::NativeObservation) -> &str {
         .unwrap_or("?")
 }
 
-fn stage_object() {
-    let object_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o");
-    if object_path.is_file() {
-        // SAFETY: test process-global, set once before capture.
-        unsafe { std::env::set_var("KRYPROBE_BPF_DIR", object_path.as_os_str()) };
-    }
-}
-
 fn out_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("P2A_OUT") {
         return PathBuf::from(dir);
@@ -148,19 +87,6 @@ fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
         userns: true,
         yama_scope: 0,
         caps: vec!["CAP_BPF".to_owned(), "CAP_SYS_ADMIN".to_owned()],
-    }
-}
-
-/// Ambient child handle that kills on drop (a panicking parent must never
-/// leave a CPU-burning noise child behind to wedge the lane).
-struct KillOnDrop(Option<std::process::Child>);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
     }
 }
 
@@ -531,7 +457,7 @@ fn canary_gate_afalg() {
         kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     // Foreign-tgid noise across the whole capture (attach + window); the
     // guard kills it at scope end even on panic (the timer is a backstop).
     let until_ms = std::time::SystemTime::now()
@@ -593,7 +519,7 @@ fn canary_gate_overcount() {
         kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     // B7 negative control: a second IN-PROCESS issuer (same tgid, foreign
     // to the canary site) fires continuously across attach + window, so the
     // first post-attach poll already overcounts — R2, deterministically.

@@ -21,18 +21,9 @@ use kryprobe_privilege::btf_resolve::{
     route_symbol_for_program,
 };
 use kryprobe_privilege::probe::bpf_sys::BPF_TRACE_FEXIT;
+use kryprobe_testkit::lane::{btf_available, is_root, kcrypto_bytes, kcrypto_object_path};
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("kryprobe-bpf")
-        .join("kcrypto.bpf.o")
-}
 
 /// Workspace-relative path of the other BPF object.
 fn lifecycle_object_path() -> PathBuf {
@@ -42,16 +33,6 @@ fn lifecycle_object_path() -> PathBuf {
         .join("target")
         .join("kryprobe-bpf")
         .join("kcrypto-lifecycle.bpf.o")
-}
-
-fn kcrypto_bytes() -> Vec<u8> {
-    let path = kcrypto_object_path();
-    assert!(
-        path.is_file(),
-        "missing BPF kcrypto object at {} — run `cargo xtask build --bpf`",
-        path.display()
-    );
-    std::fs::read(&path).expect("test fixture must be readable")
 }
 
 #[test]
@@ -325,12 +306,6 @@ fn refuses_damaged_objects() {
     }
 }
 
-/// Live BTF available (unprivileged read)? Honest-skip gate for the
-/// resolver tests on BTF-less hosts.
-fn btf_available() -> bool {
-    std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
-}
-
 #[test]
 fn core_symbols_partition_live_btf() {
     // Per-hook admission — core absence is ordinary per-kernel variation, so
@@ -508,11 +483,6 @@ fn resolve_lifecycle_offsets_are_structural() {
     assert_eq!(off.req_tfm, agg.async_tfm, "same async_request.tfm");
     assert_eq!(off.tfm_alg, agg.tfm_alg, "same tfm.__crt_alg");
     assert_eq!(off.alg_drv, agg.alg_drv, "same cra_driver_name");
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
 }
 
 /// All 9 attach ids, keyed by section suffix (the honest `load_kcrypto` shape:

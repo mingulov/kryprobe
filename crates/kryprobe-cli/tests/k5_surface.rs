@@ -10,6 +10,7 @@ use kryprobe_core::evidence::{
     ValidityInterval,
 };
 use kryprobe_core::ids::ObservationId;
+use kryprobe_testkit::lane::is_root;
 
 // ---------------------------------------------------------------------------
 // Policy keys (K5: `comm` glob + `uid` u32).
@@ -301,11 +302,6 @@ fn run_cli(argv: &[&str]) -> (i32, String, String) {
         String::from_utf8(stdout).expect("stdout utf-8"),
         String::from_utf8(stderr).expect("stderr utf-8"),
     )
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
 }
 
 /// Serializes the tests that change the environment of the process.

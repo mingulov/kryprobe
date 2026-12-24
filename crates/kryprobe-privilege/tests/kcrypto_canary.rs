@@ -43,40 +43,16 @@ use kryprobe_privilege::btf_resolve::{
 use kryprobe_privilege::kcrypto_backend::{snapshot_ctx, snapshot_keylen};
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
 use kryprobe_testkit::alg_fixture;
+use kryprobe_testkit::lane::{btf_available, kcrypto_bytes};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+#[path = "support/hooks.rs"]
+mod hooks;
+use hooks::lane_ready;
+
 /// Byte-scan needle: every canary fixture buffer starts with this.
 const NEEDLE: &[u8] = b"KPROBE-CANARY";
-
-/// Workspace-relative path of the built kcrypto object.
-fn kcrypto_object_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join("kryprobe-bpf")
-        .join("kcrypto.bpf.o")
-}
-
-fn kcrypto_bytes() -> Vec<u8> {
-    let path = kcrypto_object_path();
-    assert!(
-        path.is_file(),
-        "missing BPF kcrypto object at {} — run `cargo xtask build --bpf`",
-        path.display()
-    );
-    std::fs::read(&path).expect("test fixture must be readable")
-}
-
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn btf_available() -> bool {
-    std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
-}
 
 /// Canary akcipher-link word: mirrors production's optional resolution (staged
 /// bring-up writes zero when the proof fails — the suite must not fail on the
@@ -97,36 +73,6 @@ fn akcipher_base_for_canary(route: &RouteResolution) -> u32 {
         }
     }
     link.unwrap_or(0)
-}
-
-/// Validated-hook count (core + route) behind the zero-validated skip in
-/// [`lane_ready`] (same shape as the `live_session`/`live_k5` gate): bring-up
-/// refuses with `NoPointAttached` where the product has nothing to attach, so
-/// the lane skips instead of failing. Any-kind (not core-only): bring-up
-/// succeeds at ≥1 validated hook of either kind.
-fn validated_hook_count() -> usize {
-    resolve_hook_coverage()
-        .map(|coverage| coverage.core.ids.len() + coverage.route.ids.len())
-        .unwrap_or(0)
-}
-
-/// Privileged-gate: true when this test must run (root + BTF +
-/// ≥1 validated hook). Callers `return` early on false (honest
-/// skip, prints why).
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if !btf_available() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    if validated_hook_count() == 0 {
-        println!("SKIP: {name} needs ≥1 validated hook (none on this kernel)");
-        return false;
-    }
-    true
 }
 
 /// Validated-hook outcome contract: validation proves the hook exists with a

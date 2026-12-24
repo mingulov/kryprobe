@@ -21,60 +21,12 @@
 //! (report dir, default `evidence/kcrypto-v050-p2bc/runs` under the
 //! worktree — the happy leg also persists its v1+v4 bytes there).
 
+use kryprobe_testkit::lane::{KillOnDrop, fips_state, kernel_release, use_built_object};
 use std::path::PathBuf;
 
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if std::fs::metadata("/sys/kernel/btf/vmlinux").is_err() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    true
-}
-
-fn digest_hook_present(test: &str) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs readable BTF: {err}");
-            return false;
-        }
-    };
-    if coverage.core.ids.contains_key("crypto_ahash_digest") {
-        return true;
-    }
-    kryprobe_testkit::skip_needs(test, "validated-digest-hook");
-    false
-}
-
-fn kernel_release() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "?".to_owned())
-}
-
-fn fips_state() -> String {
-    std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unreadable".to_owned())
-}
-
-fn stage_object() {
-    let object_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o");
-    if object_path.is_file() {
-        // SAFETY: test process-global, set once before capture.
-        unsafe { std::env::set_var("KRYPROBE_BPF_DIR", object_path.as_os_str()) };
-    }
-}
+#[path = "../../kryprobe-privilege/tests/support/hooks.rs"]
+mod hooks;
+use hooks::{digest_hook_present, lane_ready};
 
 fn out_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("P2BC_OUT") {
@@ -190,19 +142,6 @@ fn p2bc_oracle_child() {
     eprintln!("p2bc_oracle_child: emitted {digests} post-live digests");
 }
 
-/// Child handle that kills on drop (a panicking parent must never
-/// leave a CPU-burning noise child behind to wedge the lane).
-struct KillOnDrop(Option<std::process::Child>);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn spawn_child(test: &str, env: &[(&str, String)]) -> KillOnDrop {
     let exe = std::env::current_exe().expect("current exe");
     let mut cmd = std::process::Command::new(exe);
@@ -237,7 +176,7 @@ fn p2bc_happy_v1_v4() {
         kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = window_secs();
     let own = std::process::id();
     let t0 = std::time::Instant::now();
@@ -372,7 +311,7 @@ fn p2bc_oracle_and_flood() {
         kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     // The oracle must begin after the start of the window and end before its
     // end. Attaching takes about 2 s. The test checks the order below.
     const SLEEP_SECS: u64 = 8;
@@ -478,7 +417,7 @@ fn p2bc_wrong_family_refuses_with_v1() {
         kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker = {
         let done = std::sync::Arc::clone(&done);
@@ -573,7 +512,7 @@ fn p2bc_interrupt_during_canary_writes_interrupted_v1() {
         kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
-    stage_object();
+    use_built_object();
     // `install_sigint_flag` is pure setup (never clears), so one
     // pre-set survives the whole capture and the gate's first
     // loop-top check observes R4 deterministically (seen=0: the

@@ -77,43 +77,18 @@
 //! fail-child pin), `P2W_SLEEP_MS` (the reap-pin sleeper child's
 //! sleep length).
 
+use kryprobe_testkit::lane::{
+    KillOnDrop, REAP_GRACE, fips_state, kernel_release, reap_after_kill, use_built_object,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-fn is_root() -> bool {
-    // SAFETY: idempotent getter.
-    unsafe { libc::geteuid() == 0 }
-}
-
-fn lane_ready(name: &str) -> bool {
-    if !is_root() {
-        println!("SKIP: {name} requires root (euid != 0)");
-        return false;
-    }
-    if std::fs::metadata("/sys/kernel/btf/vmlinux").is_err() {
-        println!("SKIP: {name} requires /sys/kernel/btf/vmlinux");
-        return false;
-    }
-    true
-}
-
-fn digest_hook_present(test: &str) -> bool {
-    let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
-        Ok(coverage) => coverage,
-        Err(err) => {
-            println!("SKIP: {test} needs readable BTF: {err}");
-            return false;
-        }
-    };
-    if coverage.core.ids.contains_key("crypto_ahash_digest") {
-        return true;
-    }
-    kryprobe_testkit::skip_needs(test, "validated-digest-hook");
-    false
-}
+#[path = "../../kryprobe-privilege/tests/support/hooks.rs"]
+mod hooks;
+use hooks::{digest_hook_present, lane_ready};
 
 /// All four lane prerequisites (root + BTF + digest hook + sha256):
 /// every P2W leg gates on exactly these, with the exact markers.
@@ -126,32 +101,6 @@ fn leg_ready(name: &str) -> bool {
         return false;
     }
     true
-}
-
-fn kernel_release() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "?".to_owned())
-}
-
-fn fips_state() -> String {
-    std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
-        .map(|s| s.trim().to_owned())
-        .unwrap_or_else(|_| "unreadable".to_owned())
-}
-
-fn stage_object() {
-    let object_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o");
-    if object_path.is_file() {
-        // SAFETY: test process-global, set once before capture.
-        unsafe { std::env::set_var("KRYPROBE_BPF_DIR", object_path.as_os_str()) };
-    }
-    // The lane runs dev builds (empty pins): the explicit opt-in
-    // lets elevated loads proceed (binary children inherit it via
-    // `binary_command` below — no reliance on ambient env).
-    // SAFETY: test process-global, set once before capture.
-    unsafe { std::env::set_var("KRYPROBE_ALLOW_UNPINNED", "1") };
 }
 
 fn out_dir() -> PathBuf {
@@ -285,48 +234,6 @@ fn p2w_sleeper_child() {
         None => return,
     };
     std::thread::sleep(Duration::from_millis(ms));
-}
-
-/// Post-kill reap grace: a SIGKILLed child reaps in milliseconds; 5 s is
-/// generous without hanging the lane when a child wedges in uninterruptible
-/// kernel work.
-const REAP_GRACE: Duration = Duration::from_secs(5);
-
-/// Bounded post-kill reap: `try_wait` until `grace` elapses — never a
-/// blocking `wait()`. `Ok(status)` when the child reaped; `Err`
-/// names the unreaped state. The caller reports loudly (the join)
-/// or abandons the handle (the drop guard below); nobody blocks.
-fn reap_after_kill(child: &mut Child, grace: Duration) -> Result<ExitStatus, String> {
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {
-                if start.elapsed() >= grace {
-                    return Err(format!("still running {grace:?} after kill"));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => return Err(format!("unwaitable after kill: {err}")),
-        }
-    }
-}
-
-/// Child handle that kills on drop (a panicking parent must never
-/// leave a noise child behind to wedge the lane).
-struct KillOnDrop(Option<std::process::Child>);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            // Bounded reap: a drop guard must never hang the lane on a D-state
-            // child — reap within the grace, then abandon the handle (a
-            // parent's exit reaps its unreaped children; hanging here wedges
-            // every later leg behind this lane's locks).
-            let _ = reap_after_kill(&mut child, REAP_GRACE);
-        }
-    }
 }
 
 /// Spawns the current test exe filtered to one child body. A
@@ -2365,7 +2272,7 @@ fn p2w_gated_full_batch() {
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = window_secs();
     let digests = oracle_digests();
     let mut oracles = spawn_oracle_pair("full-stamps");
@@ -2582,7 +2489,7 @@ fn p2w_gated_exclude_selftest() {
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = window_secs();
     let digests = oracle_digests();
     let mut oracles = spawn_oracle_pair("exclude-stamps");
@@ -2765,7 +2672,7 @@ fn p2w_gated_workload() {
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = 8u64;
     let raw_path = fresh_run_path("workload", "session-v1.json");
     let t0 = Instant::now();
@@ -3000,7 +2907,7 @@ fn p2w_gated_sigint_gate_time() {
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = 30u64;
     let t0 = Instant::now();
     let mut attempts = 0u32;
@@ -3081,7 +2988,7 @@ fn p2w_gated_sigint_post_live() {
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = 30u64;
     let raw_path = fresh_run_path("sigint-post", "session-v1.json");
     let t0 = Instant::now();
@@ -3171,7 +3078,7 @@ fn p2w_gated_refusal() {
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     // Fresh per-run destination (finding 4): a previous run's R5b
     // file can never satisfy this run's read-back after a
     // persistence failure — re-runs work trivially.
@@ -3277,7 +3184,7 @@ fn p2w_ungated_control() {
     if !leg_ready(name) {
         return;
     }
-    stage_object();
+    use_built_object();
     let secs = 8u64;
     let t0 = Instant::now();
     // Ungated JSON: renders, verdict-consistent exit, no readiness

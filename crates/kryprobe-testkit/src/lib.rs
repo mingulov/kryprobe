@@ -6,6 +6,7 @@ pub mod alg_fixture;
 pub mod capture_gate;
 pub mod golden;
 pub mod kcrypto_rows;
+pub mod lane;
 pub mod links;
 pub mod tempdir;
 
