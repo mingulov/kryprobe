@@ -795,14 +795,16 @@ fn session_end(ctx: *mut c_void, shape: &Shape) -> Call {
 /// write; a refused one touches nothing.
 ///
 /// `$start` also runs when the call starts, and gets the first argument. Next to
-/// the fexit form it is a program of its own.
+/// the fexit form it is a program of its own. `$end` runs when the call ends,
+/// also when the fence refuses the body: it undoes `$start`.
 macro_rules! hook {
-    ($(#[doc = $text:literal])* $symbol:literal, $name:ident, $prog:ident, $shape:expr, $body:expr $(, $start:expr)?) => {
+    ($(#[doc = $text:literal])* $symbol:literal, $name:ident, $prog:ident, $shape:expr, $body:expr $(, $start:expr, $end:expr)?) => {
         $(#[doc = $text])*
         #[unsafe(no_mangle)]
         #[unsafe(link_section = concat!("fexit/", $symbol))]
         extern "C" fn $name(ctx: *mut c_void) -> i32 {
             const SHAPE: Shape = $shape;
+            $($end();)?
             if fence_admit($prog) {
                 $body(fexit_call(ctx, &SHAPE));
                 fence_release($prog);
@@ -821,6 +823,7 @@ macro_rules! hook {
                     return 0;
                 }
                 let call = session_end(ctx, &SHAPE);
+                $($end();)?
                 if fence_admit($prog) {
                     $body(call);
                     fence_release($prog);
@@ -2737,8 +2740,15 @@ fn running() -> u64 {
 
 #[inline(always)]
 fn tfm_digest_starts(shash: u64) {
-    // Without a free place this digest can count twice.
-    let _ = KOUTER.insert(running(), shash, 0);
+    if KOUTER.insert(running(), shash, 0).is_err() {
+        // No free place: this digest can count twice.
+        drop_inc(KPROG_TFMDIGEST, KDROPS_CHASE);
+    }
+}
+
+#[inline(always)]
+fn tfm_digest_ends() {
+    let _ = KOUTER.remove(running());
 }
 
 /// True once for the digest that `crypto_shash_tfm_digest` makes itself.
@@ -2766,12 +2776,12 @@ hook!(
     KPROG_TFMDIGEST,
     shape(Some(2), 4),
     kcrypto_tfmdigest_inner,
-    tfm_digest_starts
+    tfm_digest_starts,
+    tfm_digest_ends
 );
 
 #[inline(always)]
 fn kcrypto_tfmdigest_inner(call: Call) -> i32 {
-    let _ = KOUTER.remove(running());
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_TFMDIGEST, KDROPS_CFG);
         return 0;

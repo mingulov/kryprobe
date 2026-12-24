@@ -277,6 +277,7 @@ impl KCryptoBackend {
         state.misses_at_end = Some(
             snapshot_agg_misses(
                 &state.sensor.loaded.progs,
+                &state.sensor.loaded.starts,
                 &state.sensor.links,
                 &state.miss_sections,
             )

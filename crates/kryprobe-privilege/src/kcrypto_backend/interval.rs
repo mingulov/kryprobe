@@ -167,6 +167,7 @@ fn skipped_runs(state: &ConfiguredSession) -> Option<u64> {
     let current = state.misses_at_end.clone().unwrap_or_else(|| {
         snapshot_agg_misses(
             &state.sensor.loaded.progs,
+            &state.sensor.loaded.starts,
             &state.sensor.links,
             &state.miss_sections,
         )

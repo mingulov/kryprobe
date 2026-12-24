@@ -1284,7 +1284,9 @@ fn ctx_map_full_refuse_new_is_exact() {
 
     let sections = miss_sections_for_object(&object).expect("program sections");
     let misses = || {
-        snapshot_agg_misses(&sensor.loaded.progs, &sensor.links, &sections).expect("miss counters")
+        let loaded = &sensor.loaded;
+        snapshot_agg_misses(&loaded.progs, &loaded.starts, &sensor.links, &sections)
+            .expect("miss counters")
     };
     let misses0 = misses();
 

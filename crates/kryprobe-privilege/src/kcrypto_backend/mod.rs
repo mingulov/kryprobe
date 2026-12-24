@@ -644,7 +644,8 @@ impl Backend for KCryptoBackend {
             capacity,
             |capacity| attach_kcrypto(&bytes, token_fd, capacity),
             |held: &ConfiguredKcrypto| {
-                snapshot_agg_misses(&held.loaded.progs, &held.links, &miss_sections).ok()
+                let loaded = &held.loaded;
+                snapshot_agg_misses(&loaded.progs, &loaded.starts, &held.links, &miss_sections).ok()
             },
             start_counting,
         )

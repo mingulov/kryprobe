@@ -267,17 +267,24 @@ fn read_stats_enabled() -> Option<bool> {
 ///
 /// A `kprobe.session` program has two such counters: one of its own, and one
 /// of its link for calls that the kernel had no room to follow.
+///
+/// `starts` has the programs for the start of a call, by the name of their hook:
+/// when one is skipped, the same digest can count twice.
 pub fn snapshot_agg_misses(
     progs: &[(String, OwnedFd)],
+    starts: &[(String, OwnedFd)],
     links: &[(String, OwnedLink)],
     sections: &HashMap<String, String>,
 ) -> Result<Vec<AggProgMissAbs>, MissError> {
     let stats_enabled = read_stats_enabled();
-    let mut out = Vec::with_capacity(progs.len());
-    for (name, fd) in progs {
+    let mut out = Vec::with_capacity(progs.len() + starts.len());
+    let progs = progs.iter().map(|prog| (prog, FEXIT_PREFIX));
+    let starts = starts.iter().map(|prog| (prog, "fentry/"));
+    for ((name, fd), kind) in progs.chain(starts) {
         let section = sections
             .get(name)
-            .ok_or_else(|| MissError::Unlabeled { name: name.clone() })?;
+            .ok_or_else(|| MissError::Unlabeled { name: name.clone() })?
+            .replacen(FEXIT_PREFIX, kind, 1);
         let stage = format!("prog {section}");
         let mut buf = [0u8; INFO_BUF];
         let got = obj_get_info(fd.as_raw_fd(), &mut buf).map_err(|errno| MissError::GetInfo {
@@ -292,7 +299,7 @@ pub fn snapshot_agg_misses(
             });
         }
         let (section, link_misses) = match u32le(&buf, 0) {
-            BPF_PROG_TYPE_TRACING => (section.clone(), 0),
+            BPF_PROG_TYPE_TRACING => (section, 0),
             BPF_PROG_TYPE_KPROBE => (
                 section.replacen(FEXIT_PREFIX, SESSION_PREFIX, 1),
                 match links.iter().find(|(linked, _)| linked == name) {
@@ -630,9 +637,14 @@ mod tests {
             "kcrypto_skenc".to_owned(),
             "fexit/crypto_skcipher_encrypt".to_owned(),
         );
-        let err = snapshot_agg_misses(&[("kcrypto_skenc".to_owned(), fd)], &[], &table)
-            .expect_err("bad fd refuses");
-        assert!(matches!(err, MissError::GetInfo { .. }), "{err:?}");
+        let progs = [("kcrypto_skenc".to_owned(), fd)];
+        for (progs, starts, kind) in [(&progs[..], &[][..], "fexit"), (&[], &progs, "fentry")] {
+            let err = snapshot_agg_misses(progs, starts, &[], &table).expect_err("bad fd refuses");
+            let MissError::GetInfo { stage, .. } = &err else {
+                panic!("{err:?}");
+            };
+            assert_eq!(*stage, format!("prog {kind}/crypto_skcipher_encrypt"));
+        }
     }
 
     #[test]
@@ -644,7 +656,7 @@ mod tests {
         // SAFETY: ownership transfers from File exactly once.
         let fd = unsafe { crate::fd::OwnedFd::from_raw_fd(file.into_raw_fd()) };
         let table = HashMap::new();
-        let err = snapshot_agg_misses(&[("mystery".to_owned(), fd)], &[], &table)
+        let err = snapshot_agg_misses(&[("mystery".to_owned(), fd)], &[], &[], &table)
             .expect_err("unlabeled refuses");
         assert!(matches!(err, MissError::Unlabeled { .. }), "{err:?}");
     }
