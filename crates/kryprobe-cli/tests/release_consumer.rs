@@ -190,9 +190,9 @@ if [ "$#" -eq 3 ] && [ "$1" = doctor ] && [ "$2" = --versions ] && [ "$3" = --js
     aggregate=$(sha256sum "$objects/kcrypto.bpf.o")
     lifecycle=$(sha256sum "$objects/kcrypto-lifecycle.bpf.o")
     printf '{"pins_enforced":true,"profile_pins_enforced":true,"kcrypto":{"path":"%s/kcrypto.bpf.o","sha256":"%s"},"kcrypto_lifecycle":{"path":"%s/kcrypto-lifecycle.bpf.o","sha256":"%s"}}\n' "$objects" "${aggregate%% *}" "$objects" "${lifecycle%% *}"
-elif [ "$#" -eq 4 ] && [ "$1" = token ] && [ "$3" = --bin ] && [ "$4" = "$0" ]; then
-    case "$2" in mint) : ;; status) exit "${KRYPROBE_TEST_TOKEN_STATUS:-0}" ;; *) exit 98 ;; esac
-elif [ "$#" -eq 1 ] && [ "$1" = doctor ]; then
+elif [ "$#" -eq 4 ] && [ "$1" = caps ] && [ "$3" = --bin ] && [ "$4" = "$0" ]; then
+    case "$2" in grant) : ;; status) exit "${KRYPROBE_TEST_CAPS_STATUS:-0}" ;; *) exit 98 ;; esac
+elif [ "$#" -eq 2 ] && [ "$1" = doctor ] && [ "$2" = -v ]; then
     cat "$KRYPROBE_TEST_DOCTOR_OUT"
     printf '%s\n' 'doctor diagnostic on stderr' >&2
     exit "$KRYPROBE_TEST_DOCTOR_STATUS"
@@ -243,8 +243,8 @@ fi
         Some("destdir") => {
             cmd.arg("--destdir").arg(scratch.path().join("destdir"));
         }
-        Some("token-status") => {
-            cmd.env("KRYPROBE_TEST_TOKEN_STATUS", "4");
+        Some("caps-status") => {
+            cmd.env("KRYPROBE_TEST_CAPS_STATUS", "4");
         }
         Some("non-root") => {}
         None => {}
@@ -253,6 +253,18 @@ fi
     let out = run(&mut cmd);
     assert_eq!(std::fs::read_dir(tmp).expect("private tmp").count(), 0);
     out
+}
+
+/// The other tests use text that was written by hand.
+#[test]
+fn doctor_prints_the_rows_that_the_installer_reads() {
+    let doctor = run(Command::new(env!("CARGO_BIN_EXE_kryprobe")).args(["doctor", "-v"]));
+    let text = String::from_utf8(doctor.stdout).expect("text");
+    for row in PASSING_DOCTOR.lines() {
+        let name = row.split_inclusive(": ").next().expect("a name");
+        let found = text.lines().filter(|line| line.starts_with(name)).count();
+        assert_eq!(found, 1, "{name}\n{text}");
+    }
 }
 
 #[test]
@@ -367,11 +379,11 @@ fn installer_requires_one_well_formed_row_per_selected_predicate() {
 
 #[test]
 fn installer_names_a_failed_token_status() {
-    let out = install_doctor_fixture(b"doctor must not run\n", 7, Some("token-status"));
-    assert_eq!(out.status.code(), Some(4), "token status is preserved");
+    let out = install_doctor_fixture(b"doctor must not run\n", 7, Some("caps-status"));
+    assert_eq!(out.status.code(), Some(4), "caps status is preserved");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("install.sh: token status verify failed (exit 4)"),
+        stderr.contains("install.sh: caps status verify failed (exit 4)"),
         "{stderr}"
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("+ install verified"));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `caps grant` and `token status`.
+//! `caps grant`, `caps status` and `caps revoke`.
 //!
-//! `mint` runs once as root and gives the program file the capabilities
+//! `grant` runs once as root and gives the program file the capabilities
 //! CAP_BPF and CAP_PERFMON. Then `watch`, `report` and `check` need no root.
 
 use crate::token::{
@@ -40,7 +40,7 @@ fn check_mint_identity(target: &Path, current: Option<&Path>, force: bool) -> Re
     match current {
         Some(current) if current == target => Ok(()),
         _ => Err(format!(
-            "refusing to grant caps to {} (not the running kryprobe binary; pass --force to override)",
+            "refusing to change the caps of {} (not the running kryprobe binary; pass --force to override)",
             target.display()
         )),
     }
@@ -367,8 +367,9 @@ pub fn run_grant(
     0
 }
 
-/// Runs `caps revoke`: the program file has no capabilities afterwards.
-pub fn run_revoke(bin: Option<&Path>, stderr: &mut dyn Write) -> i32 {
+/// Runs `caps revoke`: the program file has no capabilities afterwards. Those of
+/// another program are only taken away with `force`: `ping` needs its own.
+pub fn run_revoke(bin: Option<&Path>, force: bool, stderr: &mut dyn Write) -> i32 {
     use kryprobe_privilege::filecaps::{MintTargetError, acquire_mint_lock, open_mint_target};
     let mut end = |code, text: String| {
         let _ = writeln!(stderr, "caps revoke: {text}");
@@ -381,6 +382,10 @@ pub fn run_revoke(bin: Option<&Path>, stderr: &mut dyn Write) -> i32 {
     let shown = target.display();
     if !priv_host::euid_is_root() {
         return end(4, format!("needs root, to change {shown}"));
+    }
+    let current = std::env::current_exe().and_then(std::fs::canonicalize);
+    if let Err(reason) = check_mint_identity(&target, current.ok().as_deref(), force) {
+        return end(2, reason);
     }
     let code_of = |err: &MintTargetError| match err {
         MintTargetError::Unsafe(_) => 2,
@@ -463,7 +468,7 @@ fn caps_line(target: &Path) -> (String, bool) {
     let bytes = match read_caps(target) {
         Ok(bytes) => bytes,
         Err(errno) if priv_host::errno_is_absent_xattr(errno) => {
-            return (String::from("caps: none not-effective"), false);
+            return (String::from("caps: none"), false);
         }
         Err(errno) => {
             return (

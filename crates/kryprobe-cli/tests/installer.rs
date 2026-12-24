@@ -411,7 +411,7 @@ fn script_mints_only_the_kryprobe_binary() {
     let mints: Vec<&str> = text
         .lines()
         .filter(|line| {
-            line.contains("token mint")
+            line.contains("caps grant")
                 && !line.trim_start().starts_with('#')
                 && !line.contains("echo")
         })
