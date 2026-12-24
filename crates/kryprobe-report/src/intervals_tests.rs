@@ -437,7 +437,7 @@ fn a_file_of_version_0_7_has_no_origin() {
             .render()
     };
     assert!(table(&new).contains(" af_alg "), "{}", table(&new));
-    assert_eq!(table(&old).matches(" ? ").count(), 2, "{}", table(&old));
+    assert_eq!(table(&old).matches(" unknown ").count(), 2, "{}", table(&old));
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::kallsyms::{Frame, SymTable, read_kallsyms};
 use std::collections::HashMap;
 
 /// The code that made a call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallOrigin {
     /// The kernel tests an algorithm before its first use.
     SelfTest,
@@ -38,6 +38,9 @@ enum Function {
     Crypto,
     /// The part of the kernel that calls the `sendmsg` of any socket.
     Socket,
+    /// Enters the kernel for a device, a timer or an exception: what follows
+    /// was interrupted and has nothing to do with the call.
+    Interrupt,
     /// Anything else.
     Other,
     /// Without a certain name, such as the probes of KryProbe.
@@ -46,7 +49,10 @@ enum Function {
 
 /// Function names, without the suffix that a compiler adds to a copy. A `*`
 /// stands for the rest of the name.
-const FUNCTIONS: [(Function, &[&str]); 9] = [
+///
+/// A kernel with frame pointers leaves the direct caller of the crypto API out
+/// of the stack, so the callers of that function must be here too.
+const FUNCTIONS: [(Function, &[&str]); 10] = [
     (
         Function::Of(CallOrigin::SelfTest),
         &["alg_test", "cryptomgr_test"],
@@ -58,16 +64,30 @@ const FUNCTIONS: [(Function, &[&str]); 9] = [
     (
         Function::Of(CallOrigin::Signature),
         &[
-            "pkcs7_verify",
+            "pkcs7_*",
             "public_key_verify_signature",
-            "x509_check_for_self_signed",
-            "x509_get_sig_params",
+            "verify_signature",
+            "x509_*",
         ],
     ),
-    (Function::Of(CallOrigin::DmCrypt), &["crypt_*", "kcryptd_*"]),
+    (
+        Function::Of(CallOrigin::DmCrypt),
+        // SMB3 and eCryptfs have other functions that begin with `crypt_`.
+        &[
+            "crypt_alloc_*",
+            "crypt_convert*",
+            "crypt_ctr*",
+            "crypt_iv_*",
+            "crypt_set_key",
+            "crypt_setkey",
+            "kcryptd_*",
+        ],
+    ),
     (
         Function::Of(CallOrigin::Ipsec),
-        &["esp_*", "esp6_*", "ah_*", "ah6_*"],
+        &[
+            "esp_*", "esp6_*", "ah_*", "ah6_*", "xfrm_*", "xfrm4_*", "xfrm6_*",
+        ],
     ),
     (Function::Of(CallOrigin::Tls), &["tls_*"]),
     (
@@ -98,11 +118,24 @@ const FUNCTIONS: [(Function, &[&str]); 9] = [
             "____sys_sendmsg",
             "__sys_sendto",
             "sock_write_iter",
+            "kernel_sendpage",
+            "sock_sendpage",
             "splice_to_socket",
             "sock_recvmsg",
             "____sys_recvmsg",
             "__sys_recvfrom",
             "sock_read_iter",
+        ],
+    ),
+    (
+        Function::Interrupt,
+        &[
+            "__do_softirq",
+            "handle_softirqs",
+            "do_softirq",
+            "common_interrupt",
+            "asm_*",
+            "sysvec_*",
         ],
     ),
 ];
@@ -137,7 +170,7 @@ impl CallOrigin {
         }
     }
 
-    /// The origin of a call with this stack; `None` without a stack.
+    /// The origin of a call with this stack; `None` when it is unknown.
     #[must_use]
     pub fn of_frames(frames: &[Frame]) -> Option<Self> {
         let function = |frame: &Frame| match &frame.sym {
@@ -148,21 +181,26 @@ impl CallOrigin {
     }
 
     /// The origin of a call with this stack, innermost function first;
-    /// `None` without a stack. The first origin in the order of the enum
-    /// wins: a self-test of a random number generator is a self-test.
+    /// `None` when no function has a name. The innermost user of the crypto
+    /// API made the call, unless all of it is a self-test.
     fn of_stack(stack: impl Iterator<Item = Function>) -> Option<Self> {
         let mut origin = None;
         let mut only_crypto = true;
         for function in stack {
             let found = match function {
+                Function::Nameless => continue,
+                Function::Interrupt => break,
+                Function::Of(Self::SelfTest) => return Some(Self::SelfTest),
                 Function::Of(found) => found,
-                // `hash_sendmsg` can end with a jump into the crypto API,
-                // and is then not in the stack. No other socket does that.
+                // The function of the `AF_ALG` socket is missing. No other
+                // socket calls the crypto API directly.
                 Function::Socket if only_crypto => Self::AfAlg,
-                _ => Self::Other,
+                Function::Socket | Function::Crypto | Function::Other => Self::Other,
             };
-            only_crypto &= matches!(function, Function::Crypto | Function::Nameless);
-            origin = origin.min(Some(found)).or(Some(found));
+            only_crypto &= function == Function::Crypto;
+            if matches!(origin, None | Some(Self::Other)) {
+                origin = Some(found);
+            }
         }
         origin
     }
@@ -177,7 +215,8 @@ pub struct Origins {
     code: Vec<(u64, Function)>,
     /// The modules whose functions are included.
     modules: Option<String>,
-    /// The kernel never puts another stack under the same ID.
+    /// The kernel keeps the stack of an ID. Only when two processors store the
+    /// first stacks of an ID at the same moment, one of them gets the other's.
     by_id: HashMap<i32, CallOrigin>,
 }
 
@@ -325,9 +364,79 @@ mod tests {
         assert_eq!(origin(&[]), None);
     }
 
+    /// Kernels with frame pointers leave out the function that called the
+    /// crypto API: `esp_input`, `ah_output`, `x509_get_sig_params` and
+    /// `hash_sendpage`.
+    #[test]
+    fn the_direct_caller_can_be_missing() {
+        for (expected, stack) in [
+            (
+                CallOrigin::Ipsec,
+                &["crypto_aead_decrypt", "xfrm_input", "xfrm4_rcv_encap"][..],
+            ),
+            (
+                CallOrigin::Ipsec,
+                &["crypto_ahash_digest", "xfrm_output_one", "ip_output"],
+            ),
+            (
+                CallOrigin::Signature,
+                &["crypto_shash_digest", "x509_cert_parse", "key_create"],
+            ),
+            (
+                CallOrigin::AfAlg,
+                &["crypto_ahash_finup", "kernel_sendpage", "sock_sendpage"],
+            ),
+        ] {
+            let stack = [&["?"], stack].concat();
+            assert_eq!(origin(&stack), Some(expected), "{stack:?}");
+        }
+    }
+
+    #[test]
+    fn the_innermost_user_made_the_call() {
+        let disk_over_tls = ["crypto_aead_encrypt", "tls_push_record", "crypt_convert"];
+        assert_eq!(origin(&disk_over_tls), Some(CallOrigin::Tls));
+        let tls_over_ipsec = ["crypto_aead_encrypt", "esp_output", "tls_push_record"];
+        assert_eq!(origin(&tls_over_ipsec), Some(CallOrigin::Ipsec));
+    }
+
+    #[test]
+    fn an_interrupted_task_did_not_make_the_call() {
+        for entry in ["handle_softirqs", "__do_softirq", "asm_common_interrupt"] {
+            for task in [
+                "crypt_convert",
+                "drbg_generate",
+                "alg_test",
+                "tls_push_record",
+            ] {
+                let packet = ["crypto_aead_decrypt", "esp_input", entry, task];
+                assert_eq!(origin(&packet), Some(CallOrigin::Ipsec), "{packet:?}");
+                let unknown = ["crypto_aead_decrypt", "macsec_handle_frame", entry, task];
+                assert_eq!(origin(&unknown), Some(CallOrigin::Other), "{unknown:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_any_name_the_origin_is_unknown() {
+        assert_eq!(origin(&["?", "?"]), None);
+        let mut origins = Origins::default();
+        assert_eq!(origins.of_id(3, || Ok::<_, ()>(vec![0x10])), Ok(None));
+    }
+
     #[test]
     fn a_similar_name_is_not_enough() {
-        for name in ["alg_test_descs", "hash_accept_parent", "drbg", "my_drbg_x"] {
+        for name in [
+            "alg_test_descs",
+            "hash_accept_parent",
+            "drbg",
+            "my_drbg_x",
+            // SMB3, eCryptfs and dm-integrity.
+            "crypt_message",
+            "crypt_extent",
+            "crypt_scatterlist",
+            "crypt_journal",
+        ] {
             assert_eq!(Function::of_name(name), Function::Other, "{name}");
         }
     }
@@ -342,8 +451,8 @@ mod tests {
         let of = |origins: &Origins, ip| origins.of_stack(&[ip]);
         assert_eq!(of(&origins, 0x1fff), Some(CallOrigin::SelfTest));
         assert_eq!(of(&origins, 0x2000), Some(CallOrigin::Other));
-        assert_eq!(of(&origins, 0x4010), Some(CallOrigin::Other));
-        assert_eq!(of(&origins, 0x10), Some(CallOrigin::Other));
+        assert_eq!(of(&origins, 0x4010), None);
+        assert_eq!(of(&origins, 0x10), None);
         // Only the number of users is different.
         origins.update("af_alg 32768 3 algif_hash, Live 0x4000\n", || {
             panic!("read without need")
@@ -358,8 +467,8 @@ mod tests {
         let mut origins = Origins::default();
         assert_eq!(origins.of_id(-17, || Ok::<_, ()>(Vec::new())), Ok(None));
         assert_eq!(origins.of_id(3, || Err(())), Err(()));
-        let other = Ok(Some(CallOrigin::Other));
-        assert_eq!(origins.of_id(3, || Ok::<_, ()>(vec![0x10])), other);
-        assert_eq!(origins.of_id(3, || Err(())), other);
+        origins.by_id.insert(3, CallOrigin::Tls);
+        let known = Ok(Some(CallOrigin::Tls));
+        assert_eq!(origins.of_id(3, || Err(())), known);
     }
 }

@@ -709,7 +709,7 @@ fn render_totals(totals: &Totals) -> String {
             sanitize_cell(key.driver.as_deref().unwrap_or("-")),
             sanitize_cell(&key.operation),
             sanitize_cell(&key.result),
-            sanitize_cell(key.origin.as_deref().unwrap_or("?")),
+            sanitize_cell(key.origin.as_deref().unwrap_or("unknown")),
             calls.to_string(),
             bytes.to_string(),
         ]);

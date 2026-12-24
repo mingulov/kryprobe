@@ -20,10 +20,11 @@ So the caller tables of `report`, `watch` and `--interval` have a column
 | `tls` | TLS in the kernel |
 | `af_alg` | A program that uses the crypto API through `AF_ALG` sockets |
 | `other` | Something else. The JSON report has the call stack |
-| `unknown`, in JSON `null` | The kernel stored no call stack |
+| `unknown`, in JSON `null` | There is no usable call stack, see below |
 
-When several fit, the first in this table is shown: a self-test of the random
-number generator is a `self-test`.
+When several fit, the innermost is shown: a TLS record that goes through IPsec
+is encrypted twice, once for `tls` and once for `ipsec`. A self-test is always a
+`self-test`, also that of the random number generator.
 
 ## How sure is it?
 
@@ -34,6 +35,17 @@ same thing for two reasons, for example SHA-512 for a signature and for random
 numbers, has one origin for both. The numbers of calls and bytes do not
 depend on it.
 
-A row without an origin stays in the report. `unknown` appears when the table of
-stacks is full (1024 stacks), or when two stacks fall on the same place in it
-twice.
+Work that the kernel hands to another thread before it calls the crypto API can
+be `other`, because the stack of that thread does not show who asked for it. An
+example is IPsec with an algorithm of the kernel module `cryptd`.
+
+A row with an unknown origin stays in the report. The reasons are:
+
+- KryProbe cannot read the names of kernel functions. Then all origins are
+  unknown. On most systems this needs root or the capability `CAP_SYSLOG`, and
+  `kryprobe token mint` is not enough. If `/proc/sys/kernel/kptr_restrict` is 2,
+  root cannot read them either.
+- The table of stacks is full (1024 stacks), or two stacks fall on the same place
+  in it twice.
+- With `--interval`: a new process has the process ID of an earlier one, and the
+  first call was made by the earlier one.
