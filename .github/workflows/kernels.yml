@@ -63,6 +63,7 @@ jobs:
           case "$KERNELS" in
             listed) kernels="v5.10.275 v5.15.225 v6.1.195 v6.6.165 v6.12.120 v6.18.70 v7.3.10 v7.4" ;;
             newest) kernels=$(scripts/newest-kernel.sh) ;;
+            *) echo "unknown list of kernels: $KERNELS" >&2; exit 1 ;;
           esac
           for kernel in $kernels; do
             echo "::group::$kernel"
@@ -71,7 +72,9 @@ jobs:
               sh -c 'modprobe -a algif_skcipher algif_hash; python3 -B tests/intervals/live.py target/debug/kryprobe'" \
               "$log" | grep -v 'downloading kernel' || true
             echo "::endgroup::"
-            grep -F "\"kernel\": \"${kernel#v}" "$log"
+            # v7.5-rc1 calls itself 7.5.0-070500rc1-generic.
+            release=${kernel#v}
+            grep -F "\"kernel\": \"${release%-rc*}" "$log"
           done
       - name: crypto functions that nobody has looked at yet
         if: inputs.kernels == 'newest'
