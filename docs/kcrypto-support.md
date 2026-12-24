@@ -6,12 +6,13 @@
 One binary for all of them. It has no list of kernels: at each start it looks
 at the functions, types and program kinds that the running kernel has, and
 uses those. `sudo kryprobe doctor` shows the result for your kernel. Tested with
-0.11.0:
+0.13.0 (6.0.19 with 0.11.0):
 
 | Kernel | Hooks of `report` and `watch` | `request-lifecycle` |
 |---|---|---|
 | 7.4.0, 7.3.10 and 7.2.6, mainline builds | 20 of 20 | works |
 | 7.3.9, Fedora 45 | 20 of 20 | works |
+| 7.3.0-23 and 7.0.0-56, Ubuntu 26.04 | 20 of 20 | works |
 | 7.0.14, mainline build | 20 of 20 | works |
 | 6.18.58, mainline build | 20 of 20 | refused, needs 7.0 |
 | 6.12.114 and 6.10.14, mainline builds | 23 of 23 | refused, needs 7.0 |

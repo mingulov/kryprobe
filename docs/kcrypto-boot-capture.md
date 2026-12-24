@@ -8,6 +8,9 @@ native completion and pre-live rows: v1 for digest, v2 for final. A
 synthesized failure without an observed route remains a v1 refusal;
 it is not evidence that a digest occurred.
 
+The 32 requests go through the kernel's crypto socket (`AF_ALG`). Boot capture fails where the kernel has
+none, or where `/proc/sys/crypto/af_alg_restrict` is 2. The ordinary `kryprobe report` does not need it.
+
 ## Purpose
 
 Capture kernel-crypto activity before the first cryptsetup

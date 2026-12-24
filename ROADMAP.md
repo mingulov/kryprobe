@@ -1,15 +1,20 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Roadmap
 
-Open work. Order and dates are not fixed. What is done is in the
-[changelog](CHANGELOG.md).
+No large work is planned. The next releases update the packages that KryProbe is built from. What is done
+is in the [changelog](CHANGELOG.md).
 
-- **0.12: a smaller and simpler project,** and better manuals.
-- **0.13: use by other programs,** for example a CBOM export and metrics for
-  Prometheus.
-
-Other ideas and problems are welcome as
+Ideas and problems are welcome as
 [issues](https://github.com/mingulov/kryprobe/issues).
+
+Done in 0.13:
+
+- **Use by other programs.** A [service](docs/monitoring.md) with metrics for Prometheus, and `kryprobe export` for a
+  CBOM or OpenTelemetry. `--keys` shows the keys in use, `--cost` what KryProbe itself takes.
+
+Done in 0.12:
+
+- **A smaller and simpler project,** and better manuals.
 
 Done in 0.11:
 

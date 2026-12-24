@@ -32,6 +32,10 @@ A checksum from the same page shows only that the download is complete. The
 packages have no OpenPGP signature, so `rpm -U` of RPM 6 refuses them; use
 `dnf`, or `rpm -U --nosignature` after the check above.
 
+`dnf` says that the package is not signed when `/etc/dnf/dnf.conf` has `localpkg_gpgcheck=1`, as security
+guides for RHEL ask. Then add `--nogpgcheck` after the check above, or let your organisation sign the file
+with its own key (`rpmsign --addsign`).
+
 The packages start no service and grant no privileges. For the tarball:
 
 ```sh
