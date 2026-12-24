@@ -55,9 +55,19 @@ pub fn fsession_capable() -> ProbeOutcome {
         Err(errno) if errno == libc::EPERM || errno == libc::EACCES => {
             ProbeOutcome::denied("fsession_load (session kfuncs present)", errno)
         }
-        Err(errno) => ProbeOutcome::failed(format!(
-            "attach type 58 refused (errno {errno}) despite session kfuncs"
-        )),
+        Err(errno) => ProbeOutcome::failed(refused_fsession(errno)),
+    }
+}
+
+/// `EINVAL` is the normal answer of a kernel that does not know the attach
+/// type: nothing is broken.
+fn refused_fsession(errno: i32) -> String {
+    if errno == libc::EINVAL {
+        "the kernel refused an fsession program (errno 22), as Linux before 7.0 does; \
+         only the profile request-lifecycle needs it"
+            .to_owned()
+    } else {
+        format!("attach type 58 refused (errno {errno}) despite session kfuncs")
     }
 }
 
@@ -179,5 +189,18 @@ pub fn uretprobe_seccomp_fork() -> ProbeOutcome {
     match wait_child(pid) {
         Some(0) => ProbeOutcome::pass("fork-ok, no hazard signal"),
         _ => ProbeOutcome::skipped("fork child reported a hazard signal"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_kernel_feature_is_explained() {
+        let normal = refused_fsession(libc::EINVAL);
+        assert!(normal.contains("only the profile request-lifecycle needs it"));
+        assert!(refused_fsession(libc::ENOMEM).contains("errno 12"));
+        assert!(!refused_fsession(libc::ENOMEM).contains("only the profile"));
     }
 }

@@ -29,6 +29,8 @@ version bump.
 - About 6 % of the callers in a boot of RHEL 10 had no call stack, because the
   kernel had stored another one in the same place. Such a stack now gets a
   second place.
+- `doctor` explains the result `failed` of `fsession_capable`: Linux before 7.0
+  does not have this feature, and only the profile `request-lifecycle` needs it.
 
 ## 0.7.0 - 2026-12-24
 
