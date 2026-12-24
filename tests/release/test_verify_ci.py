@@ -26,8 +26,8 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_SHA = "ffffffffffffffffffffffffffffffffffffffff"
 
 THREE_LANE_JOBS = ("host gate", "BPF lane (unprivileged)", "supply chain")
-CURRENT_JOBS = ("host gate", "BPF lane (unprivileged)",
-                "privileged sudo lane", "supply chain")
+FOUR_LANE_JOBS = ("host gate", "BPF lane (unprivileged)",
+                  "privileged sudo lane", "supply chain")
 
 
 def job(name, conclusion="success"):
@@ -45,7 +45,7 @@ def green(required):
 class ValidateRequiredJobsTest(unittest.TestCase):
     """Pure verifier fixtures; every case runs under both lane sets."""
 
-    SETS = {"three-lane": THREE_LANE_JOBS, "current": CURRENT_JOBS}
+    SETS = {"three-lane": THREE_LANE_JOBS, "four-lane": FOUR_LANE_JOBS}
 
     def test_all_green_accepts(self):
         for label, required in self.SETS.items():
@@ -119,12 +119,12 @@ class ValidateRequiredJobsTest(unittest.TestCase):
     def test_legacy_three_success_string_rejects_four_green(self):
         """QUAL-03 regression oracle: the old fixed-count gate refused the
         all-green four-job CI. The new verifier must accept it."""
-        jobs = green(CURRENT_JOBS)
+        jobs = green(FOUR_LANE_JOBS)
         legacy = ",".join(sorted(j["conclusion"] for j in jobs))
         self.assertNotEqual(legacy, "success,success,success")
         self.assertEqual(
             VERIFY_CI.validate_required_jobs(
-                SHA, run_doc(), jobs, CURRENT_JOBS), [])
+                SHA, run_doc(), jobs, FOUR_LANE_JOBS), [])
 
 
 class RequiredSetFromTagTreeTest(unittest.TestCase):
@@ -140,13 +140,13 @@ class RequiredSetFromTagTreeTest(unittest.TestCase):
             with self.subTest(tag=tag):
                 self.assertEqual(
                     VERIFY_CI.required_jobs_from_ci_yml(self.tag_ci(tag)),
-                    CURRENT_JOBS)
+                    FOUR_LANE_JOBS)
 
-    def test_current_tree_parses_to_four_lanes(self):
+    def test_the_jobs_of_this_tree(self):
         self.assertEqual(
             VERIFY_CI.required_jobs_from_ci_yml(
                 (ROOT / ".github/workflows/ci.yml").read_text()),
-            CURRENT_JOBS)
+            ("host gate", "privileged sudo lane", "supply chain"))
 
     def test_empty_or_duplicate_job_set_refuses(self):
         with self.assertRaises(ValueError):

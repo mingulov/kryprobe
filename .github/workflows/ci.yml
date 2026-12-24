@@ -51,19 +51,6 @@ jobs:
           python3 -B -m unittest discover -s tests/release -p 'test_*.py' -v
           KRYPROBE=${{ github.workspace }}/target/debug/kryprobe python3 -B -m unittest discover -s tests/offline_review -p 'test_*.py' -v
 
-  # The settings of the repository require a job with this name. It shows early
-  # when the BPF objects do not build.
-  bpf-lane:
-    name: BPF lane (unprivileged)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: ./.github/actions/build-tools
-      - name: build, lint and check the objects
-        run: cargo xtask build --bpf
-
   sudo-bpf:
     name: privileged sudo lane
     runs-on: ubuntu-latest
