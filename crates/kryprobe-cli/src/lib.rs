@@ -146,9 +146,12 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             out,
         } => interval::run(
             &interval::Request {
-                interval_seconds: interval,
+                command: "report",
+                interval_seconds: Some(interval),
                 duration_seconds: duration,
-                human: !jsonl,
+                default_duration: false,
+                tables: (!jsonl).then(kryprobe_report::intervals::View::default),
+                filter: &kryprobe_report::intervals::Filter::default(),
                 out: out.as_deref(),
             },
             stdout,

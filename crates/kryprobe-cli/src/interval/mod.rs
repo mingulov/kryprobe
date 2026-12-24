@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `report --system --interval N`: a capture that reports as it goes
-//! (ADR-0017).
+//! Captures for `report`, `watch` and `run`: one engine that reads the
+//! counters again and again, and reports what changed (ADR-0017, ADR-0018).
 
 mod ledger;
 mod session;
@@ -15,14 +15,16 @@ use kryprobe_abi::kcrypto_ctx::KCtxKey;
 use kryprobe_privilege::kcrypto_backend::{
     CallIdentity, Caller, CumulativeReading, FinalReading, RetireCandidate,
 };
+use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
+use kryprobe_privilege::places::{container_of, service_of};
 use kryprobe_report::intervals::{
-    Calls, End, INTERVALS_V1, Interval, IntervalRecord, Loss, LossReason, Rotated, Start,
-    render_interval,
+    Calls, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Loss, LossReason, Missed,
+    Rotated, Start, View, render_interval,
 };
 use ledger::{Change, Ledger};
 use sink::{Destination, Sink};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 const NANOS: u64 = 1_000_000_000;
 
@@ -40,7 +42,9 @@ const WAITING_MAX: usize = 64 * 1024 * 1024;
 trait Counters {
     fn read(&mut self) -> Result<CumulativeReading, LiveError>;
     /// Names and origins of these callers, in the same order.
-    fn callers(&mut self, keys: &[KCtxKey]) -> Result<Vec<Caller>, LiveError>;
+    fn callers(&mut self, rows: &[(KCtxKey, &CallIdentity)]) -> Result<Vec<Caller>, LiveError>;
+    /// What the kernel says about a driver.
+    fn driver(&mut self, name: &str) -> Option<ProcCryptoEntry>;
     /// Removes rows and returns the removed ones.
     fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError>;
     /// Detaches all hooks and reads the counters for the last time.
@@ -64,14 +68,19 @@ struct Setup<'a> {
     session: String,
     kernel: String,
     boot_id: String,
-    interval_seconds: u64,
+    host: Option<String>,
+    fips: Option<String>,
+    /// `None`: the whole capture is one interval.
+    interval_seconds: Option<u64>,
     duration_seconds: Option<u64>,
+    filter: &'a Filter,
     hooks_expected: u64,
     hooks_attached: u64,
     hooks_unavailable: Vec<String>,
     /// Kind of probe on the hooks.
     probes: Option<String>,
     origins_known: bool,
+    softirqs_known: bool,
     /// Loss that every interval has because hooks are not attached.
     hook_loss: Option<Loss>,
     caller_rows_max: u64,
@@ -118,7 +127,10 @@ struct Waiting {
 /// The records of one capture on their way out.
 struct Output<'a, 'out> {
     sink: Sink<'out>,
-    human: bool,
+    /// Tables for people instead of records.
+    human: Option<View>,
+    /// Records of all drivers so far.
+    drivers: BTreeMap<String, Driver>,
     setup: &'a Setup<'a>,
     part: u64,
     monotonic_ns: u64,
@@ -132,7 +144,7 @@ impl Output<'_, '_> {
     fn start(&self, next_seq: u64, time: &str) -> IntervalRecord {
         let setup = self.setup;
         IntervalRecord::Start(Start {
-            schema: INTERVALS_V1.to_owned(),
+            schema: INTERVALS_V2.to_owned(),
             session: setup.session.clone(),
             part: self.part,
             next_seq,
@@ -151,13 +163,27 @@ impl Output<'_, '_> {
             calls_before_start: self.calls_before_start,
             probes: setup.probes.clone(),
             origins_known: Some(setup.origins_known),
+            softirqs_known: Some(setup.softirqs_known),
+            host: setup.host.clone(),
+            arch: Some(std::env::consts::ARCH.to_owned()),
+            fips: setup.fips.clone(),
+            filters: (!setup.filter.is_empty()).then(|| setup.filter.describe()),
         })
+    }
+
+    /// Begins a file: the `start` record, and the drivers of earlier files.
+    fn head(&self, next_seq: u64, time: &str) -> Result<String, String> {
+        let mut head = String::new();
+        push_line(&mut head, &self.start(next_seq, time))?;
+        for driver in self.drivers.values() {
+            push_line(&mut head, &IntervalRecord::Driver(driver.clone()))?;
+        }
+        Ok(head)
     }
 
     /// Begins the stream. A file that cannot be written now is an error.
     fn begin(&mut self, time: &str) -> Result<(), String> {
-        let start = self.start(1, time);
-        push_line(&mut self.waiting.start, &start)?;
+        self.waiting.start = self.head(1, time)?;
         self.waiting.first_seq = 1;
         self.deliver(time)
     }
@@ -180,11 +206,9 @@ impl Output<'_, '_> {
                 }
             }
             Err(detail) => {
-                self.waiting.detached_start.clear();
                 self.part += 1;
-                let start = self.start(self.waiting.first_seq, time);
+                self.waiting.detached_start = self.head(self.waiting.first_seq, time)?;
                 self.part -= 1;
-                push_line(&mut self.waiting.detached_start, &start)?;
                 if !self.sink.can_recover() || self.waiting.records.len() > WAITING_MAX {
                     return Err(detail);
                 }
@@ -206,7 +230,7 @@ impl Output<'_, '_> {
             Destination::Emptied => true,
             Destination::Moved => {
                 let rotated = IntervalRecord::Rotated(Rotated {
-                    schema: INTERVALS_V1.to_owned(),
+                    schema: INTERVALS_V2.to_owned(),
                     session: self.setup.session.clone(),
                     next_part,
                     next_seq: self.waiting.first_seq,
@@ -227,9 +251,7 @@ impl Output<'_, '_> {
         };
         if restart {
             self.part = next_part;
-            self.waiting.start.clear();
-            let start = self.start(self.waiting.first_seq, time);
-            push_line(&mut self.waiting.start, &start)?;
+            self.waiting.start = self.head(self.waiting.first_seq, time)?;
         }
         let block = format!("{}{}", self.waiting.start, self.waiting.records);
         self.sink.write(&block)?;
@@ -252,7 +274,7 @@ fn drive(
     counters: &mut dyn Counters,
     clock: &mut dyn Clock,
     sink: Sink,
-    human: bool,
+    human: Option<View>,
 ) -> Result<Outcome, Failure> {
     let mut finished_intervals = 0;
     let mut waiting = Waiting::default();
@@ -282,6 +304,7 @@ struct Collected {
     identities: HashMap<u64, CallIdentity>,
     calls: u64,
     loss: Vec<Loss>,
+    missed: BTreeMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -301,25 +324,36 @@ impl Collected {
         reading: &CumulativeReading,
         change: &Change,
     ) -> Result<(), LiveError> {
-        let keys: Vec<_> = change.rows.iter().map(|row| row.key).collect();
-        let callers = counters.callers(&keys)?;
-        if callers.len() != keys.len() {
-            return Err(LiveError::Internal("callers do not match".to_owned()));
-        }
-        for (moved, caller) in change.rows.iter().zip(callers) {
+        for moved in &change.rows {
             if let Entry::Vacant(place) = self.identities.entry(moved.key.kh) {
                 let identity = reading.identities.get(&moved.key.kh).ok_or_else(|| {
                     LiveError::Internal(format!("row {:#x} has no algorithm", moved.key.kh))
                 })?;
                 place.insert(identity.clone());
             }
+        }
+        let named = |row: &ledger::Moved| (row.key, &self.identities[&row.key.kh]);
+        let callers = counters.callers(&change.rows.iter().map(named).collect::<Vec<_>>())?;
+        if callers.len() != change.rows.len() {
+            return Err(LiveError::Internal("callers do not match".to_owned()));
+        }
+        for (moved, caller) in change.rows.iter().zip(callers) {
             let row = self.rows.entry(moved.key).or_default();
             row.calls = row.calls.saturating_add(moved.calls);
             row.bytes = row.bytes.saturating_add(moved.bytes);
             row.last_ns = row.last_ns.max(moved.last_ns);
-            // The name is that of the last call, the origin that of the first.
-            row.caller.command = caller.command.or(row.caller.command.take());
-            row.caller.origin = row.caller.origin.or(caller.origin);
+            // The names are those of the last call, the origin that of the first.
+            let known = &mut row.caller;
+            known.command = caller.command.or(known.command.take());
+            known.process = caller.process.or(known.process.take());
+            known.program = known.program.take().or(caller.program);
+            known.cgroup_path = known.cgroup_path.take().or(caller.cgroup_path);
+            known.origin = known.origin.take().or(caller.origin);
+            known.tag_bytes = caller.tag_bytes;
+        }
+        for (function, runs) in &change.missed {
+            let sum = self.missed.entry(function.clone()).or_default();
+            *sum = sum.saturating_add(*runs);
         }
         self.calls = self.calls.saturating_add(change.calls);
         for loss in &change.loss {
@@ -351,7 +385,7 @@ fn capture(
     counters: &mut dyn Counters,
     clock: &mut dyn Clock,
     sink: Sink,
-    human: bool,
+    human: Option<View>,
     finished_intervals: &mut u64,
     waiting: &mut Waiting,
 ) -> Result<Outcome, LiveError> {
@@ -363,6 +397,7 @@ fn capture(
     let mut output = Output {
         sink,
         human,
+        drivers: BTreeMap::new(),
         setup,
         part: 1,
         monotonic_ns: begin_ns,
@@ -370,10 +405,13 @@ fn capture(
         waiting,
         noted_old_file: false,
     };
-    if !human {
+    if human.is_none() {
         output.begin(&time).map_err(LiveError::Internal)?;
     }
-    let interval_ns = setup.interval_seconds.saturating_mul(NANOS);
+    let interval_ns = match setup.interval_seconds {
+        Some(seconds) => seconds.saturating_mul(NANOS),
+        None => u64::MAX,
+    };
     let end_ns = setup
         .duration_seconds
         .map(|seconds| begin_ns.saturating_add(seconds.saturating_mul(NANOS)));
@@ -441,10 +479,18 @@ fn capture(
                 count: None,
             });
         }
-        let (interval_calls, loss) = (whole.calls, std::mem::take(&mut whole.loss));
-        let rows = rows(setup, seq, whole)?;
+        let loss = std::mem::take(&mut whole.loss);
+        let missed = std::mem::take(&mut whole.missed);
+        let whole_calls = whole.calls;
+        let mut rows = rows(setup, seq, whole, counters)?;
+        rows.retain(|row| setup.filter.matches(row));
+        let sum = |inner: bool| {
+            let rows = rows.iter().filter(|row| !inner || !row.is_outer());
+            rows.fold(0u64, |sum, row| sum.saturating_add(row.calls))
+        };
+        let (interval_calls, inner_calls) = (sum(false), sum(true));
         let interval = Interval {
-            schema: INTERVALS_V1.to_owned(),
+            schema: INTERVALS_V2.to_owned(),
             session: setup.session.clone(),
             seq,
             start_time: time,
@@ -456,18 +502,25 @@ fn capture(
             calls: interval_calls,
             complete: loss.is_empty(),
             loss,
+            missed: missed
+                .into_iter()
+                .map(|(function, count)| Missed { function, count })
+                .collect(),
+            inner_calls,
+            filtered_calls: whole_calls.saturating_sub(interval_calls),
         };
         calls = calls.saturating_add(interval.calls);
         incomplete += u64::from(!interval.complete);
         time = end_time;
         start_ns = interval.end_ns;
-        if output.human {
+        if let Some(view) = output.human {
             output
                 .sink
-                .write(&render_interval(&interval, &rows))
+                .write(&render_interval(&interval, &rows, view))
                 .map_err(LiveError::Internal)?;
         } else {
-            let mut records: Vec<_> = rows.into_iter().map(IntervalRecord::Calls).collect();
+            let mut records = output.new_drivers(&rows, seq, counters);
+            records.extend(rows.into_iter().map(IntervalRecord::Calls));
             records.push(IntervalRecord::Interval(interval));
             output
                 .write(&records, seq, &time)
@@ -482,9 +535,9 @@ fn capture(
                 incomplete,
                 unexplained_calls: ledger.unexplained_calls(&last),
             };
-            if !output.human {
+            if output.human.is_none() {
                 let end = IntervalRecord::End(End {
-                    schema: INTERVALS_V1.to_owned(),
+                    schema: INTERVALS_V2.to_owned(),
                     session: setup.session.clone(),
                     reason: reason.to_owned(),
                     time: time.clone(),
@@ -523,10 +576,18 @@ fn retire(
 }
 
 /// The `calls` records of one interval.
-fn rows(setup: &Setup, seq: u64, collected: Collected) -> Result<Vec<Calls>, LiveError> {
+fn rows(
+    setup: &Setup,
+    seq: u64,
+    collected: Collected,
+    counters: &mut dyn Counters,
+) -> Result<Vec<Calls>, LiveError> {
     let identities = collected.identities;
     let mut rows: Vec<(KCtxKey, Row)> = collected.rows.into_iter().collect();
-    rows.sort_by_key(|(key, _)| (key.tgid, key.start_ns, key.kh, key.cgroup, key.uid));
+    rows.sort_by_key(|(key, _)| {
+        let caller = (key.tgid, key.start_ns, key.kh, key.cgroup, key.uid);
+        (caller, key.key_bytes, key.errno)
+    });
     // A process that changed its user or cgroup has several rows, and only
     // the one with its last call has the name.
     // The same is true for the origin and its first call.
@@ -536,17 +597,29 @@ fn rows(setup: &Setup, seq: u64, collected: Collected) -> Result<Vec<Calls>, Liv
             .entry((key.kh, key.tgid, key.start_ns))
             .or_default();
         known.command = known.command.take().or_else(|| caller.command.clone());
-        known.origin = known.origin.or(caller.origin);
+        known.process = known.process.take().or_else(|| caller.process.clone());
+        known.origin = known.origin.take().or_else(|| caller.origin.clone());
     }
     rows.into_iter()
         .map(|(key, row)| {
             let caller = row.caller;
-            let process = same_process.get(&(key.kh, key.tgid, key.start_ns));
+            let same = same_process.get(&(key.kh, key.tgid, key.start_ns));
+            let or_same = |own: Option<String>, of: fn(&Caller) -> &Option<String>| {
+                own.or_else(|| same.and_then(|same| of(same).clone()))
+            };
             let identity = identities.get(&key.kh).ok_or_else(|| {
                 LiveError::Internal(format!("row {:#x} has no algorithm", key.kh))
             })?;
+            let origin = (caller.origin).or_else(|| same.and_then(|same| same.origin.clone()));
+            let driver = (identity.driver.as_deref()).and_then(|name| counters.driver(name));
+            let is_internal = |name: &str| name.starts_with("__");
+            let inner = is_internal(&identity.algorithm)
+                || driver.as_ref().is_some_and(|driver| driver.internal)
+                || origin.as_ref().is_some_and(|origin| origin.inner);
+            let is_cipher = matches!(identity.family, "skcipher" | "aead");
+            let cgroup = caller.cgroup_path;
             Ok(Calls {
-                schema: INTERVALS_V1.to_owned(),
+                schema: INTERVALS_V2.to_owned(),
                 session: setup.session.clone(),
                 seq,
                 family: identity.family.to_owned(),
@@ -556,22 +629,99 @@ fn rows(setup: &Setup, seq: u64, collected: Collected) -> Result<Vec<Calls>, Liv
                 result: identity.result.to_owned(),
                 context: identity.context.to_owned(),
                 calls: row.calls,
-                bytes: row.bytes,
+                bytes: shows_bytes(setup, identity).then_some(row.bytes),
                 tgid: key.tgid,
-                comm: caller
-                    .command
-                    .or_else(|| process.and_then(|process| process.command.clone())),
+                comm: or_same(caller.command, |same| &same.command),
                 uid: key.uid,
                 cgroup_id: (key.cgroup != 0).then_some(key.cgroup),
                 process_start_ns: (key.start_ns != 0).then_some(key.start_ns),
                 last_ns: row.last_ns,
-                origin: caller
-                    .origin
-                    .or_else(|| process.and_then(|process| process.origin))
-                    .map(|origin| origin.as_str().to_owned()),
+                // Without a name of a function, nothing is known.
+                inner: (inner || origin.is_some()).then_some(inner),
+                origin: (origin.as_ref()).map(|origin| origin.kind.as_str().to_owned()),
+                origin_function: origin.and_then(|origin| origin.function),
+                error: (key.errno != 0).then(|| kryprobe_privilege::errors::name(key.errno)),
+                key_bytes: key_size(&identity.algorithm, key.key_bytes)
+                    .or_else(|| driver.as_ref().filter(|_| is_cipher)?.key_bytes),
+                iv_bytes: driver
+                    .as_ref()
+                    .filter(|_| is_cipher)
+                    .and_then(|driver| driver.iv_bytes),
+                tag_bytes: caller.tag_bytes,
+                process: or_same(caller.process, |same| &same.process),
+                program: caller.program,
+                service: cgroup.as_deref().and_then(service_of).map(str::to_owned),
+                container: cgroup.as_deref().and_then(container_of).map(str::to_owned),
+                cgroup_path: cgroup,
             })
         })
         .collect()
+}
+
+/// Whether the number of bytes is known. The last step of a hash has none
+/// itself: they came with the steps before it, which this kernel may hide.
+fn shows_bytes(setup: &Setup, identity: &CallIdentity) -> bool {
+    let update = format!("crypto_{}_update", identity.family);
+    identity.operation != "final" || !setup.hooks_unavailable.contains(&update)
+}
+
+/// Size of the key itself, from the length that a driver was given.
+fn key_size(algorithm: &str, given: u32) -> Option<u32> {
+    // `seqiv(rfc4106(gcm(aes)))`: only the IV is made in another way.
+    let algorithm = ["seqiv(", "echainiv("]
+        .iter()
+        .find_map(|template| algorithm.strip_prefix(template))
+        .unwrap_or(algorithm);
+    // Several keys in one piece, with a header; the calls inside have them.
+    if algorithm.starts_with("authenc") {
+        return None;
+    }
+    // IPsec keeps a part of the nonce behind the key.
+    let nonces = [
+        ("rfc4106(", 4),
+        ("rfc4543(", 4),
+        ("rfc3686(", 4),
+        ("rfc7539esp(", 4),
+        ("rfc4309(", 3),
+    ];
+    let nonce = nonces.iter().find(|(name, _)| algorithm.starts_with(name));
+    let size = given.saturating_sub(nonce.map_or(0, |(_, bytes)| *bytes));
+    (size > 0).then_some(size)
+}
+
+impl Output<'_, '_> {
+    /// Records of the drivers in these rows that no file has yet.
+    fn new_drivers(
+        &mut self,
+        rows: &[Calls],
+        seq: u64,
+        counters: &mut dyn Counters,
+    ) -> Vec<IntervalRecord> {
+        let mut records = Vec::new();
+        for name in rows.iter().filter_map(|row| row.driver.as_ref()) {
+            if self.drivers.contains_key(name) {
+                continue;
+            }
+            let Some(facts) = counters.driver(name) else {
+                continue;
+            };
+            let driver = Driver {
+                schema: INTERVALS_V2.to_owned(),
+                session: self.setup.session.clone(),
+                seq,
+                driver: name.clone(),
+                algorithm: facts.name,
+                module: facts.module.filter(|module| module != "kernel"),
+                priority: facts.priority.map(i64::from),
+                selftest: facts.selftest,
+                fips: facts.fips,
+                internal: facts.internal,
+            };
+            self.drivers.insert(name.clone(), driver.clone());
+            records.push(IntervalRecord::Driver(driver));
+        }
+        records
+    }
 }
 
 #[cfg(test)]

@@ -179,6 +179,8 @@ impl LenJoin {
             tgid: row.context.tgid,
             uid: row.context.uid,
             start_ns: row.context.start_ns,
+            key_bytes: 0,
+            errno: 0,
         };
         let Some(tail) = self.tails.get(&key) else {
             return (
@@ -1688,6 +1690,8 @@ mod tests {
                 tgid,
                 uid: 1000,
                 start_ns: 555,
+                key_bytes: 0,
+                errno: 0,
             },
             val: VCtx {
                 calls,
@@ -2421,6 +2425,8 @@ mod tests {
                 tgid,
                 uid: 1000,
                 start_ns: 555,
+                key_bytes: 0,
+                errno: 0,
             },
             val: VCtx {
                 calls,
@@ -2889,6 +2895,8 @@ mod tests {
             tgid: cbc.context.tgid,
             uid: cbc.context.uid,
             start_ns: cbc.context.start_ns,
+            key_bytes: 0,
+            errno: 0,
         };
         let join = |keylen| LenJoin {
             tails: HashMap::from([(

@@ -1305,6 +1305,9 @@ pub(crate) fn report_attach(
     expected_points: usize,
     coverage: &HookCoverage,
 ) {
+    if kryprobe_privilege::host::is_brief() {
+        return;
+    }
     let audit = match points {
         Ok(points) => audit_attach_line_hooks(
             attached_points,
@@ -3750,7 +3753,7 @@ pub fn run_live_capture_with_registry(
 /// Loading and attaching takes seconds on some hosts, and nothing else is
 /// printed until it is done: silence reads as a program that hangs.
 pub(crate) fn note_attaching() {
-    kryprobe_privilege::note!("kryprobe: attaching to the kernel, this can take several seconds");
+    kryprobe_privilege::detail!("kryprobe: attaching to the kernel, this can take several seconds");
 }
 
 /// Makes Ctrl-C and, with `sigterm`, a plain `kill`, `timeout` or
@@ -7201,6 +7204,8 @@ mod tests {
                         tgid: 100,
                         uid: 1000,
                         start_ns: 555,
+                        key_bytes: 0,
+                        errno: 0,
                     },
                     val: VCtx {
                         calls: 5,

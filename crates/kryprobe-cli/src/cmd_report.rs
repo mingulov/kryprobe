@@ -304,7 +304,11 @@ fn run_report_file_intervals(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    let summary = match kryprobe_report::intervals::IntervalSummary::read(reader) {
+    let summary = match kryprobe_report::intervals::IntervalSummary::read(
+        reader,
+        kryprobe_report::intervals::View::default(),
+        kryprobe_report::intervals::Filter::default(),
+    ) {
         Ok(summary) => summary,
         Err(invalid) => {
             let _ = writeln!(stderr, "report: 1 finding(s) in {}:", file.display());

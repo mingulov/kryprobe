@@ -13,17 +13,18 @@ use kryprobe_core::ids::{PlanGeneration, SessionId};
 use kryprobe_core::plan::PlanBudget;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::AttachGaps;
-use kryprobe_privilege::call_origin::Origins;
 use kryprobe_privilege::host::{self, STALL_LIMIT};
 use kryprobe_privilege::kallsyms;
 use kryprobe_privilege::kcrypto_backend::{
-    Caller, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend, RetireCandidate,
-    register_kcrypto_profile,
+    CallIdentity, Caller, Callers, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend,
+    RetireCandidate, register_kcrypto_profile,
 };
+use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::{ProcCryptoEntry, snapshot_proc_crypto};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::probe_kind::{self, ProbeKind};
-use kryprobe_report::intervals::{Loss, LossReason};
+use kryprobe_report::intervals::{Filter, IntervalSummary, Loss, LossReason, View};
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -43,31 +44,71 @@ pub(super) fn hook_loss(not_attached: u64, gaps: AttachGaps) -> Option<Loss> {
 /// How often a stop signal is looked for.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
-/// The command line of an interval capture.
+/// What to capture, and how to show it.
 pub(crate) struct Request<'a> {
-    pub(crate) interval_seconds: u64,
+    /// Name of the command, for messages.
+    pub(crate) command: &'static str,
+    /// `None`: one report at the end.
+    pub(crate) interval_seconds: Option<u64>,
     pub(crate) duration_seconds: Option<u64>,
-    /// Text for people instead of JSON lines.
-    pub(crate) human: bool,
+    /// Nobody asked for this duration, so an earlier end is fine.
+    pub(crate) default_duration: bool,
+    /// Tables for people; `None`: JSON lines.
+    pub(crate) tables: Option<View>,
+    pub(crate) filter: &'a Filter,
     pub(crate) out: Option<&'a Path>,
 }
 
-/// Runs the command; returns its exit code.
+/// Runs the capture; returns the exit code.
 pub(crate) fn run(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let (Some(view), None) = (request.tables, request.interval_seconds) else {
+        return capture(request, stdout, stderr);
+    };
+    // The same text as for a saved file, made in the same way.
+    let records = Request {
+        tables: None,
+        ..*request
+    };
+    let mut lines = Vec::new();
+    let code = capture(&records, &mut lines, stderr);
+    if !matches!(code, 0 | 3) {
+        return code;
+    }
+    let text = match IntervalSummary::read(&lines[..], view, Filter::default()) {
+        Ok(summary) => summary.render(),
+        Err(err) => {
+            let _ = writeln!(stderr, "{}: own records: {err}", request.command);
+            return 1;
+        }
+    };
+    if let Err(err) = write_patiently(stdout, text.as_bytes(), STALL_LIMIT) {
+        // `| head` has seen enough.
+        if err.kind() != std::io::ErrorKind::BrokenPipe {
+            let _ = writeln!(stderr, "{}: cannot write: {err}", request.command);
+            return 1;
+        }
+    }
+    code
+}
+
+fn capture(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let command = request.command;
     // The file is opened first: a capture that cannot be saved must not start.
     let sink = match request.out.map(AppendFile::open).transpose() {
         Ok(Some(file)) => Sink::File(file),
         Ok(None) => Sink::Stdout(&mut *stdout),
         Err(detail) => {
-            let _ = writeln!(stderr, "report: {detail}");
+            let _ = writeln!(stderr, "{command}: {detail}");
             return 1;
         }
     };
     match start(request, sink) {
         Ok(outcome) => {
-            let early = request.duration_seconds.is_some() && outcome.reason != "duration";
+            let early = request.duration_seconds.is_some()
+                && !request.default_duration
+                && outcome.reason != "duration";
             for note in notes(&outcome, early) {
-                let _ = writeln!(stderr, "report: {note}");
+                let _ = writeln!(stderr, "{command}: {note}");
             }
             if early || outcome.incomplete > 0 || outcome.unexplained_calls != Some(0) {
                 3
@@ -81,18 +122,18 @@ pub(crate) fn run(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Wr
                 LiveError::Unusable(detail) => (detail.clone(), 4),
                 other => (other.to_string(), 4),
             };
-            let _ = writeln!(stderr, "report: {detail}");
+            let _ = writeln!(stderr, "{command}: {detail}");
             if !failure.unwritten.is_empty() && request.out.is_some() {
                 let _ = writeln!(
                     stderr,
-                    "report: the records that are missing in the file follow on standard output"
+                    "{command}: the records that are missing in the file follow on standard output"
                 );
                 let _ = write_patiently(stdout, failure.unwritten.as_bytes(), STALL_LIMIT);
             }
             if failure.finished_intervals > 0 {
                 let _ = writeln!(
                     stderr,
-                    "report: the capture ended early; intervals 1 to {} are finished",
+                    "{command}: the capture ended early; intervals 1 to {} are finished",
                     failure.finished_intervals
                 );
             }
@@ -163,7 +204,7 @@ fn configure(
         source: LIVE_SOURCE.to_owned(),
         duration_secs: request.duration_seconds,
         tick_ms: live::DEFAULT_TICK_MS,
-        json_audit: !request.human,
+        json_audit: request.tables.is_none(),
         profile: LifecycleProfile::ApiReturns,
         workload: false,
     };
@@ -210,7 +251,7 @@ fn observe(
     let (expected, coverage) = live::hook_coverage();
     let points = concrete.session_points(generation);
     live::report_attach(
-        !request.human,
+        request.tables.is_none(),
         points.as_deref(),
         attached,
         expected,
@@ -221,6 +262,7 @@ fn observe(
     }
     let signals = host::install_sigint_flag().and_then(|()| host::install_sigterm_flag());
     signals.map_err(|err| refused(LiveError::Internal(format!("signal handlers: {err}"))))?;
+    kryprobe_privilege::note!("{}", started(request));
 
     let not_attached = expected.saturating_sub(attached) as u64;
     let fact = |path: &str| {
@@ -232,6 +274,9 @@ fn observe(
         session: fact("/proc/sys/kernel/random/uuid")?,
         kernel: fact("/proc/sys/kernel/osrelease")?,
         boot_id: fact("/proc/sys/kernel/random/boot_id")?,
+        host: fact("/proc/sys/kernel/hostname").ok(),
+        fips: fips_mode(std::fs::read_to_string("/proc/sys/crypto/fips_enabled")),
+        filter: request.filter,
         interval_seconds: request.interval_seconds,
         duration_seconds: request.duration_seconds,
         hooks_expected: expected as u64,
@@ -242,6 +287,7 @@ fn observe(
             .ok()
             .map(|kind| kind.name().to_owned()),
         origins_known: !kallsyms::names_are_hidden(),
+        softirqs_known: concrete.session_softirqs_known(generation).unwrap_or(false),
         hook_loss: hook_loss(not_attached, coverage.gaps()),
         caller_rows_max: u64::from(capacity.ctx),
         read_every_ns: READ_EVERY_NS,
@@ -255,7 +301,8 @@ fn observe(
         sensor,
         generation,
         barrier: 0,
-        origins: Origins::default(),
+        callers: Callers::of_system(),
+        drivers: HashMap::new(),
         // Only this kind can miss calls when tasks are paused.
         pausing_noted: setup.probes.as_deref() != Some(ProbeKind::Trampoline.name())
             || probe_kind::tasks_can_pause() != Some(false),
@@ -265,7 +312,32 @@ fn observe(
     let mut clock = SystemClock {
         seen_off: &seen_off,
     };
-    drive(&setup, &mut counters, &mut clock, sink, request.human)
+    drive(&setup, &mut counters, &mut clock, sink, request.tables)
+}
+
+/// The one line that every capture begins with.
+fn started(request: &Request) -> String {
+    let command = request.command;
+    match request.duration_seconds {
+        Some(seconds) => {
+            format!("{command}: capturing for {seconds} s, Ctrl-C ends it earlier")
+        }
+        None => format!("{command}: capturing, Ctrl-C ends it"),
+    }
+}
+
+/// FIPS mode, from what the kernel says about it.
+fn fips_mode(enabled: std::io::Result<String>) -> Option<String> {
+    let mode = match enabled {
+        Ok(text) => match text.trim() {
+            "1" => "enabled",
+            "0" => "disabled",
+            _ => return None,
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "unsupported",
+        Err(_) => return None,
+    };
+    Some(mode.to_owned())
 }
 
 struct LiveCounters<'a, 'b> {
@@ -273,7 +345,9 @@ struct LiveCounters<'a, 'b> {
     sensor: &'a mut RealSensor<'b>,
     generation: PlanGeneration,
     barrier: u64,
-    origins: Origins,
+    callers: Callers,
+    /// Those that were asked for; `None`: the kernel does not list it.
+    drivers: HashMap<String, Option<ProcCryptoEntry>>,
     pausing_noted: bool,
     seen_off: &'a Cell<bool>,
     off_noted: bool,
@@ -287,10 +361,23 @@ impl Counters for LiveCounters<'_, '_> {
             .map_err(|err| live::backend_err("interval reading", err))
     }
 
-    fn callers(&mut self, keys: &[KCtxKey]) -> Result<Vec<Caller>, LiveError> {
+    fn callers(&mut self, rows: &[(KCtxKey, &CallIdentity)]) -> Result<Vec<Caller>, LiveError> {
         self.backend
-            .session_callers(self.generation, keys, &mut self.origins)
+            .session_callers(self.generation, rows, &mut self.callers)
             .map_err(|err| live::backend_err("interval callers", err))
+    }
+
+    fn driver(&mut self, name: &str) -> Option<ProcCryptoEntry> {
+        if !self.drivers.contains_key(name)
+            && let Ok(listed) = snapshot_proc_crypto(Path::new("/proc/crypto"))
+        {
+            for entry in listed.entries {
+                if let Some(driver) = entry.driver.clone() {
+                    self.drivers.insert(driver, Some(entry));
+                }
+            }
+        }
+        self.drivers.entry(name.to_owned()).or_default().clone()
     }
 
     fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError> {
