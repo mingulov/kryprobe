@@ -136,21 +136,17 @@ fn lint_bpf(root: &std::path::Path, channel: &str) -> i32 {
     let workdir = root.join(CRATE);
     let target_dir = workdir.join("target");
     let target_dir = target_dir.to_string_lossy();
-    for argv in [
-        &["run", channel, "cargo", "fmt", "--check"][..],
-        &[
-            "run",
-            channel,
-            "cargo",
-            "clippy",
-            "--locked",
-            "--target-dir",
-            &target_dir,
-            "--",
-            "-D",
-            "warnings",
-        ][..],
-    ] {
+    let clippy = [
+        "run",
+        channel,
+        "cargo",
+        "clippy",
+        "--locked",
+        "--target-dir",
+        &target_dir,
+    ];
+    let clippy = [&clippy[..], &crate::LINTS].concat();
+    for argv in [&["run", channel, "cargo", "fmt", "--check"][..], &clippy] {
         match run_child_in_timeout(&workdir, "rustup", argv, LINT_TIMEOUT_SECS) {
             Some(0) => {}
             Some(code) => return code,

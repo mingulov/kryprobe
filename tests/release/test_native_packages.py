@@ -130,6 +130,14 @@ class PortableNativeArtifacts(unittest.TestCase):
                     node = control.getmember(path)
                     self.assertEqual((node.mode, node.uid, node.gid), (expected, 0, 0), path)
 
+    def test_the_musl_notice_is_of_the_version_in_the_toolchain(self):
+        """An update of Rust can bring a newer musl; then the notice must follow."""
+        rust = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True, cwd=SOURCE).strip())
+        library = rust / "lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained/libc.a"
+        versions = set(re.findall(rb"\0(1\.\d+\.\d+)\0", library.read_bytes()))
+        notice, = (SOURCE / "packaging/release/license-texts").glob("musl-*.txt")
+        self.assertEqual(versions, {notice.stem.removeprefix("musl-").encode()})
+
     def test_notice_normalization_refuses_link_without_changing_its_target(self):
         spec = importlib.util.spec_from_file_location("native", SOURCE / "packaging/build-native.py")
         native = importlib.util.module_from_spec(spec)

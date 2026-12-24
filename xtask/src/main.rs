@@ -69,6 +69,21 @@ fn run(argv: &[String]) -> i32 {
     2
 }
 
+/// What clippy may refuse: compiler warnings, and its groups for mistakes. A new
+/// Rust version brings new rules of style and marks functions as old; an update
+/// must not fail for them.
+pub(crate) const LINTS: [&str; 9] = [
+    "--",
+    "-D",
+    "warnings",
+    "-A",
+    "deprecated",
+    "-A",
+    "clippy::style",
+    "-A",
+    "clippy::complexity",
+];
+
 fn check() -> i32 {
     if let Some(code) = toolchain_failure() {
         return code;
@@ -76,17 +91,14 @@ fn check() -> i32 {
     if seam::check_seam() != 0 {
         return 1;
     }
+    let clippy = [
+        &["clippy", "--locked", "--workspace", "--all-targets"][..],
+        &LINTS,
+    ]
+    .concat();
     let steps: &[&[&str]] = &[
         &["fmt", "--check"],
-        &[
-            "clippy",
-            "--locked",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
+        &clippy,
         &["doc", "--locked", "--workspace", "--no-deps"],
         &["test", "--locked", "--workspace"],
     ];
@@ -113,18 +125,8 @@ fn check_shared() -> i32 {
         return 1;
     };
     let dir = root.join("crates/kryprobe-bpf-shared");
-    for argv in [
-        &["fmt", "--check"][..],
-        &[
-            "clippy",
-            "--locked",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ][..],
-        &["test", "--locked"][..],
-    ] {
+    let clippy = [&["clippy", "--locked", "--all-targets"][..], &LINTS].concat();
+    for argv in [&["fmt", "--check"][..], &clippy, &["test", "--locked"][..]] {
         match run_child_in_timeout(&dir, "cargo", argv, 600) {
             Some(0) => {}
             Some(code) => return code,
