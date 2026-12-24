@@ -77,6 +77,7 @@ mod tests {
             start_ns,
             key_bytes: 0,
             errno: 0,
+            caller: 0,
         }
     }
 

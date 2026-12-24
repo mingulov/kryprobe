@@ -6,9 +6,11 @@ use crate::btf_resolve::ConfiguredKcrypto;
 use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
 use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_SLOTS, KQSKIP_SLOTS, KWhoKey, VParams, VWho, kattrloss_fold, kqskip_fold,
-    kwho_key_from_bytes, try_fold_vwho_bytes, vparams_from_bytes,
+    try_fold_vwho_bytes, vparams_from_bytes,
 };
+use kryprobe_abi::kcrypto_ctx::{KCTX_KEY_SIZE, kctx_key_from_bytes};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 // ---------------------------------------------------------------------------
 // K5 attribution snapshot (Task 3; who-row DECODE is Task 4).
@@ -19,11 +21,11 @@ use std::collections::HashMap;
 /// these into `row="who"` observations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WhoSnapshot {
-    /// The `KWHO` key (row hash + tgid).
+    /// The caller (row hash + tgid).
     pub key: KWhoKey,
-    /// The percpu-folded `KWHO` value (calls summed, stamps min/maxed,
-    /// insertion-frozen identity from the unique marked lane,
-    /// `tid`/`comm` from the latest-writer lane).
+    /// The `KWHO` values of this caller, added up over CPUs and rows (calls
+    /// summed, stamps min/maxed, identity from the first insertion, `tid` and
+    /// names from the last writer).
     pub val: VWho,
     /// Kernel stack IPs for `val.stack` (truncated at the first zero;
     /// empty when `stack` is negative or the `KSTACK` row is absent).
@@ -331,25 +333,27 @@ pub fn snapshot_who_cached(
     cache: &mut WhoCache,
 ) -> Result<(Vec<WhoSnapshot>, u64), SnapshotError> {
     let (_, value_len) = percpu_buffer_len(size_of::<VWho>())?;
-    let mut out = Vec::new();
-    let mut tick_err: HashMap<u64, (Option<i32>, Option<VParams>)> = HashMap::new();
+    // `KWHO` has a row for each key size, error and calling place. The reports
+    // made from this snapshot have one for each process and algorithm.
+    let mut callers: Vec<(KWhoKey, VWho)> = Vec::new();
+    let mut places = HashMap::new();
     let mut key: Option<Vec<u8>> = None;
     loop {
-        // SAFETY: KWHO key is KWhoKey, exactly 16B (bpf-kcrypto map def).
+        // SAFETY: KWHO key is KCtxKey, KCTX_KEY_SIZE bytes (bpf-kcrypto map def).
         let next = unsafe {
             map_get_next_key(
                 &maps.loaded.maps.who,
                 key.as_deref(),
-                16,
+                KCTX_KEY_SIZE,
                 "snapshot/who-iter",
             )
         }?;
         let Some(k) = next else { break };
-        let who_key = kwho_key_from_bytes(&k).ok_or_else(|| MapOpsError::LookupFailed {
+        let row_key = kctx_key_from_bytes(&k).ok_or_else(|| MapOpsError::LookupFailed {
             stage: "snapshot/who-key".to_owned(),
             errno: libc::EBADMSG,
         })?;
-        // SAFETY: KWHO is PerCpuHashMap<KWhoKey, VWho>; `value_len` is its
+        // SAFETY: KWHO is PerCpuHashMap<KCtxKey, VWho>; `value_len` is its
         // size for each possible CPU.
         let raw =
             unsafe { map_lookup_bytes(&maps.loaded.maps.who, &k, value_len, "snapshot/who-val") }?;
@@ -367,6 +371,29 @@ pub fn snapshot_who_cached(
             stage: "snapshot/who-provenance".to_owned(),
             errno: libc::EBADMSG,
         })?;
+        let who_key = KWhoKey {
+            kh: row_key.kh,
+            tgid: row_key.tgid,
+            _pad: 0,
+        };
+        match places.entry(who_key) {
+            Entry::Vacant(place) => {
+                place.insert(callers.len());
+                callers.push((who_key, val));
+            }
+            Entry::Occupied(place) => {
+                let sum = &mut callers[*place.get()].1;
+                *sum = sum.with(val).ok_or_else(|| MapOpsError::LookupFailed {
+                    stage: "snapshot/who-merge-overflow".to_owned(),
+                    errno: libc::EOVERFLOW,
+                })?;
+            }
+        }
+        key = Some(k);
+    }
+    let mut out = Vec::with_capacity(callers.len());
+    let mut tick_err: HashMap<u64, (Option<i32>, Option<VParams>)> = HashMap::new();
+    for (who_key, val) in callers {
         let joins = cache.joins_for(
             (who_key.kh, who_key.tgid),
             (val.last_ns, val.stack),
@@ -390,7 +417,6 @@ pub fn snapshot_who_cached(
             first_errno: joins.first_errno,
             params: joins.params,
         });
-        key = Some(k);
     }
     let drops = read_kwho_drops(maps)?;
     Ok((out, drops))

@@ -302,7 +302,6 @@ fn drive(
 struct Collected {
     rows: HashMap<KCtxKey, Row>,
     identities: HashMap<u64, CallIdentity>,
-    calls: u64,
     loss: Vec<Loss>,
     missed: BTreeMap<String, u64>,
 }
@@ -355,7 +354,6 @@ impl Collected {
             let sum = self.missed.entry(function.clone()).or_default();
             *sum = sum.saturating_add(*runs);
         }
-        self.calls = self.calls.saturating_add(change.calls);
         for loss in &change.loss {
             self.lose(loss);
         }
@@ -479,11 +477,16 @@ fn capture(
                 count: None,
             });
         }
-        let loss = std::mem::take(&mut whole.loss);
+        let mut loss = std::mem::take(&mut whole.loss);
         let missed = std::mem::take(&mut whole.missed);
-        let whole_calls = whole.calls;
         let mut rows = rows(setup, seq, whole, counters)?;
-        rows.retain(|row| setup.filter.matches(row));
+        let (filtered_calls, unknown) = setup.filter.apply(&mut rows);
+        if unknown > 0 {
+            loss.push(Loss {
+                reason: LossReason::NotKnownToFilter,
+                count: Some(unknown),
+            });
+        }
         let sum = |inner: bool| {
             let rows = rows.iter().filter(|row| !inner || !row.is_outer());
             rows.fold(0u64, |sum, row| sum.saturating_add(row.calls))
@@ -507,7 +510,7 @@ fn capture(
                 .map(|(function, count)| Missed { function, count })
                 .collect(),
             inner_calls,
-            filtered_calls: whole_calls.saturating_sub(interval_calls),
+            filtered_calls,
         };
         calls = calls.saturating_add(interval.calls);
         incomplete += u64::from(!interval.complete);
@@ -575,7 +578,11 @@ fn retire(
     Ok(())
 }
 
-/// The `calls` records of one interval.
+/// "Required key not available", `<asm-generic/errno.h>`.
+const ENOKEY: i32 = 126;
+
+/// The `calls` records of one interval. The kernel counts each calling place for
+/// itself; those that differ in nothing else share a record.
 fn rows(
     setup: &Setup,
     seq: u64,
@@ -586,76 +593,88 @@ fn rows(
     let mut rows: Vec<(KCtxKey, Row)> = collected.rows.into_iter().collect();
     rows.sort_by_key(|(key, _)| {
         let caller = (key.tgid, key.start_ns, key.kh, key.cgroup, key.uid);
-        (caller, key.key_bytes, key.errno)
+        (caller, key.key_bytes, key.errno, key.caller)
     });
-    // A process that changed its user or cgroup has several rows, and only
-    // the one with its last call has the name.
-    // The same is true for the origin and its first call.
-    let mut same_process: HashMap<_, Caller> = HashMap::new();
-    for (key, Row { caller, .. }) in rows.iter().filter(|(key, _)| key.start_ns != 0) {
-        let known = same_process
-            .entry((key.kh, key.tgid, key.start_ns))
-            .or_default();
-        known.command = known.command.take().or_else(|| caller.command.clone());
-        known.process = known.process.take().or_else(|| caller.process.clone());
-        known.origin = known.origin.take().or_else(|| caller.origin.clone());
+    let mut records: Vec<Calls> = Vec::with_capacity(rows.len());
+    let mut places = HashMap::new();
+    for (mut key, row) in rows {
+        // A transform without a key can still have the length of an earlier one.
+        if key.errno == ENOKEY {
+            key.key_bytes = 0;
+        }
+        let caller = row.caller;
+        let identity = identities
+            .get(&key.kh)
+            .ok_or_else(|| LiveError::Internal(format!("row {:#x} has no algorithm", key.kh)))?;
+        let origin = caller.origin;
+        let driver = (identity.driver.as_deref()).and_then(|name| counters.driver(name));
+        let is_internal = |name: &str| name.starts_with("__");
+        let inner = is_internal(&identity.algorithm)
+            || driver.as_ref().is_some_and(|driver| driver.internal)
+            || origin.as_ref().is_some_and(|origin| origin.inner);
+        let is_cipher = matches!(identity.family, "skcipher" | "aead");
+        let cgroup = caller.cgroup_path;
+        let record = Calls {
+            schema: INTERVALS_V2.to_owned(),
+            session: setup.session.clone(),
+            seq,
+            family: identity.family.to_owned(),
+            algorithm: identity.algorithm.clone(),
+            driver: identity.driver.clone(),
+            operation: identity.operation.to_owned(),
+            result: identity.result.to_owned(),
+            context: identity.context.to_owned(),
+            calls: row.calls,
+            bytes: shows_bytes(setup, identity).then_some(row.bytes),
+            tgid: key.tgid,
+            comm: caller.command,
+            uid: key.uid,
+            cgroup_id: (key.cgroup != 0).then_some(key.cgroup),
+            process_start_ns: (key.start_ns != 0).then_some(key.start_ns),
+            last_ns: row.last_ns,
+            // Without a name of a function, nothing is known.
+            inner: (inner || origin.is_some()).then_some(inner),
+            origin: (origin.as_ref()).map(|origin| origin.kind.as_str().to_owned()),
+            origin_function: origin.and_then(|origin| origin.function),
+            error: (key.errno != 0).then(|| kryprobe_privilege::errors::name(key.errno)),
+            key_bytes: key_size(&identity.algorithm, key.key_bytes)
+                .or_else(|| driver.as_ref().filter(|_| is_cipher)?.key_bytes),
+            iv_bytes: driver
+                .as_ref()
+                .filter(|_| is_cipher)
+                .and_then(|driver| driver.iv_bytes),
+            tag_bytes: caller.tag_bytes,
+            process: caller.process,
+            program: caller.program,
+            service: cgroup.as_deref().and_then(service_of).map(str::to_owned),
+            container: cgroup.as_deref().and_then(container_of).map(str::to_owned),
+            cgroup_path: cgroup,
+        };
+        let place = (
+            KCtxKey { caller: 0, ..key },
+            (record.origin.clone(), record.origin_function.clone()),
+            (record.inner, record.tag_bytes),
+        );
+        match places.entry(place) {
+            Entry::Vacant(place) => {
+                place.insert(records.len());
+                records.push(record);
+            }
+            Entry::Occupied(place) => add(&mut records[*place.get()], record),
+        }
     }
-    rows.into_iter()
-        .map(|(key, row)| {
-            let caller = row.caller;
-            let same = same_process.get(&(key.kh, key.tgid, key.start_ns));
-            let or_same = |own: Option<String>, of: fn(&Caller) -> &Option<String>| {
-                own.or_else(|| same.and_then(|same| of(same).clone()))
-            };
-            let identity = identities.get(&key.kh).ok_or_else(|| {
-                LiveError::Internal(format!("row {:#x} has no algorithm", key.kh))
-            })?;
-            let origin = (caller.origin).or_else(|| same.and_then(|same| same.origin.clone()));
-            let driver = (identity.driver.as_deref()).and_then(|name| counters.driver(name));
-            let is_internal = |name: &str| name.starts_with("__");
-            let inner = is_internal(&identity.algorithm)
-                || driver.as_ref().is_some_and(|driver| driver.internal)
-                || origin.as_ref().is_some_and(|origin| origin.inner);
-            let is_cipher = matches!(identity.family, "skcipher" | "aead");
-            let cgroup = caller.cgroup_path;
-            Ok(Calls {
-                schema: INTERVALS_V2.to_owned(),
-                session: setup.session.clone(),
-                seq,
-                family: identity.family.to_owned(),
-                algorithm: identity.algorithm.clone(),
-                driver: identity.driver.clone(),
-                operation: identity.operation.to_owned(),
-                result: identity.result.to_owned(),
-                context: identity.context.to_owned(),
-                calls: row.calls,
-                bytes: shows_bytes(setup, identity).then_some(row.bytes),
-                tgid: key.tgid,
-                comm: or_same(caller.command, |same| &same.command),
-                uid: key.uid,
-                cgroup_id: (key.cgroup != 0).then_some(key.cgroup),
-                process_start_ns: (key.start_ns != 0).then_some(key.start_ns),
-                last_ns: row.last_ns,
-                // Without a name of a function, nothing is known.
-                inner: (inner || origin.is_some()).then_some(inner),
-                origin: (origin.as_ref()).map(|origin| origin.kind.as_str().to_owned()),
-                origin_function: origin.and_then(|origin| origin.function),
-                error: (key.errno != 0).then(|| kryprobe_privilege::errors::name(key.errno)),
-                key_bytes: key_size(&identity.algorithm, key.key_bytes)
-                    .or_else(|| driver.as_ref().filter(|_| is_cipher)?.key_bytes),
-                iv_bytes: driver
-                    .as_ref()
-                    .filter(|_| is_cipher)
-                    .and_then(|driver| driver.iv_bytes),
-                tag_bytes: caller.tag_bytes,
-                process: or_same(caller.process, |same| &same.process),
-                program: caller.program,
-                service: cgroup.as_deref().and_then(service_of).map(str::to_owned),
-                container: cgroup.as_deref().and_then(container_of).map(str::to_owned),
-                cgroup_path: cgroup,
-            })
-        })
-        .collect()
+    Ok(records)
+}
+
+/// Adds the calls of another place in the same function.
+fn add(sum: &mut Calls, more: Calls) {
+    let calls = sum.calls.saturating_add(more.calls);
+    let bytes = (sum.bytes.zip(more.bytes)).map(|(sum, more)| sum.saturating_add(more));
+    if more.last_ns > sum.last_ns {
+        // The names of the last call.
+        *sum = more;
+    }
+    (sum.calls, sum.bytes) = (calls, bytes);
 }
 
 /// Whether the number of bytes is known. The last step of a hash has none
@@ -675,7 +694,8 @@ fn key_size(algorithm: &str, given: u32) -> Option<u32> {
     // Drivers that only other drivers can use.
     let algorithm = algorithm.strip_prefix("__").unwrap_or(algorithm);
     // Several keys in one piece, with a header; the calls inside have them.
-    if algorithm.starts_with("authenc") {
+    let several = ["authenc(", "authencesn(", "krb5enc("];
+    if several.iter().any(|template| algorithm.contains(template)) {
         return None;
     }
     // IPsec keeps a part of the nonce behind the key.

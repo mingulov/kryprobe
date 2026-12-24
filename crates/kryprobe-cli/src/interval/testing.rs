@@ -12,6 +12,8 @@ use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
 use std::collections::{BTreeMap, HashMap};
 
 pub(super) const NANOS: u64 = 1_000_000_000;
+/// Calls that return to this address are made by the crypto API itself.
+pub(super) const INSIDE_THE_API: u64 = 0xc0de;
 
 /// A caller row of process `tgid` with 16 bytes for each call.
 pub(super) fn caller(tgid: u32, calls: u64) -> CtxSnapshot {
@@ -24,6 +26,7 @@ pub(super) fn caller(tgid: u32, calls: u64) -> CtxSnapshot {
             start_ns: 100 + u64::from(tgid),
             key_bytes: 0,
             errno: 0,
+            caller: 0,
         },
         val: VCtx {
             calls,
@@ -123,7 +126,7 @@ impl Counters for Script<'_> {
                 origin: Some(Origin {
                     kind: CallOrigin::Random,
                     function: Some("_get_random_bytes".to_owned()),
-                    inner: false,
+                    inner: key.caller == INSIDE_THE_API,
                 }),
                 cgroup_path: Some(format!("/system.slice/job{}.service", key.tgid)),
                 ..Caller::default()

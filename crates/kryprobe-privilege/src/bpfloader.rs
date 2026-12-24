@@ -170,7 +170,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         "KWHO",
         MapDims {
             map_type: 5,
-            key_size: 16,
+            key_size: 48,
             value_size: 112,
             max_entries: 2048,
         },
@@ -287,7 +287,7 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
         "KCTX",
         MapDims {
             map_type: 5,
-            key_size: 40,
+            key_size: 48,
             value_size: 112,
             max_entries: 1024,
         },
@@ -393,7 +393,7 @@ impl ContextCapacity {
     #[must_use]
     pub fn bytes(self, cpus: u32) -> u64 {
         let entry = |key: u64, value: u64| key + value * u64::from(cpus);
-        u64::from(self.ctx) * entry(40, 112) + u64::from(self.who) * entry(16, 112)
+        (u64::from(self.ctx) + u64::from(self.who)) * entry(48, 112)
     }
 
     /// Entry count to create map `name` with.

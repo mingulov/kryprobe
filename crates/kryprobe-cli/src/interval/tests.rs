@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::sink::{AppendFile, Sink};
-use super::testing::{FakeClock, NANOS, Script, caller, reading};
+use super::testing::{FakeClock, INSIDE_THE_API, NANOS, Script, caller, reading};
 use super::*;
 use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_report::intervals::{IntervalSummary, InvalidStream};
@@ -266,12 +266,11 @@ fn ended_processes_make_room_only_after_their_last_calls_are_written() {
 }
 
 #[test]
-fn names_are_only_given_when_they_belong_to_the_process() {
+fn a_row_without_a_name_gets_none_from_another_row() {
     let now = Cell::new(0);
     let older = caller(1, 3);
     let mut newer = caller(1, 1);
     newer.key.start_ns += 50;
-    // The same process after it changed its user.
     let mut as_root = newer.clone();
     as_root.key.uid = 0;
     let mut unreadable = caller(404, 1);
@@ -297,9 +296,36 @@ fn names_are_only_given_when_they_belong_to_the_process() {
         .map(|row| (row.calls, row.comm.as_deref(), row.origin.as_deref()))
         .collect();
     let cmd1 = (1, Some("cmd1"), Some("random"));
-    assert_eq!(names, [(3, None, None), cmd1, cmd1, (1, None, None)]);
+    let nobody = (1, None, None);
+    assert_eq!(names, [(3, None, None), nobody, cmd1, nobody]);
     assert_eq!(rows[3].cgroup_id, None);
     assert_eq!(rows[3].process_start_ns, None);
+}
+
+/// One process uses `ctr(aes)` itself, and `ccm(aes)`, which uses `ctr(aes)`.
+#[test]
+fn each_place_that_calls_tells_whether_its_calls_are_inner_ones() {
+    let now = Cell::new(0);
+    let at = |place, calls| {
+        let mut row = caller(1, calls);
+        row.key.caller = place;
+        row
+    };
+    let rows = [at(1, 5), at(INSIDE_THE_API, 3), at(2, 2)];
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&rows)]);
+    let (outcome, text) = play(&setup(Some(10)), &mut script, None);
+    outcome.expect("finished");
+    let rows = calls_records(&text);
+    let facts: Vec<_> = (rows.iter())
+        .map(|row| (row.calls, row.bytes, row.last_ns, row.inner))
+        .collect();
+    let direct = (7, Some(7 * 16), 5, Some(false));
+    assert_eq!(facts, [direct, (3, Some(3 * 16), 3, Some(true))]);
+    let interval = &intervals(&text)[0];
+    assert_eq!(
+        (interval.rows, interval.calls, interval.inner_calls),
+        (2, 10, 3)
+    );
 }
 
 #[test]
@@ -700,7 +726,10 @@ fn rows_tell_keys_errors_and_places() {
     let mut failed = caller(1, 1);
     failed.key.key_bytes = 32;
     failed.key.errno = 74;
-    let rows = vec![reading(&[]), reading(&[small, failed])];
+    // `setkey` failed, or was never called.
+    let mut no_key = failed.clone();
+    no_key.key.errno = 126;
+    let rows = vec![reading(&[]), reading(&[small, failed, no_key])];
     let mut script = Script::new(&now, rows);
     script.drivers = vec![entry("cbc-aes-aesni", false)];
     let (outcome, text) = play(&setup(Some(10)), &mut script, None);
@@ -714,7 +743,8 @@ fn rows_tell_keys_errors_and_places() {
         facts,
         [
             (3, Some(16), None, Some(16)),
-            (1, Some(32), Some("EBADMSG"), Some(16))
+            (1, Some(32), Some("EBADMSG"), Some(16)),
+            (1, None, Some("ENOKEY"), Some(16))
         ]
     );
     let row = &rows[0];
@@ -762,6 +792,30 @@ fn calls_inside_other_calls_are_marked_and_not_operations() {
     assert_eq!(calls_records(&text)[0].inner, Some(true));
     let interval = &intervals(&text)[0];
     assert_eq!((interval.calls, interval.inner_calls), (5, 5));
+}
+
+#[test]
+fn calls_that_a_filter_cannot_sort_are_a_loss() {
+    let now = Cell::new(0);
+    let mut filter = Filter::default();
+    assert_eq!(filter.add("service", "job1.service"), Ok(true));
+    let rows = [caller(1, 5), caller(2, 3), caller(3, 1)];
+    let mut script = Script::new(&now, vec![reading(&[]), reading(&rows)]);
+    // It was gone before its service could be looked up.
+    script.nameless = vec![rows[1].key];
+    let filtered = Setup {
+        filter: &filter,
+        ..setup(Some(10))
+    };
+    let (outcome, text) = play(&filtered, &mut script, None);
+    assert_eq!(outcome.expect("finished").incomplete, 1);
+    let interval = &intervals(&text)[0];
+    assert_eq!((interval.calls, interval.filtered_calls), (5, 1));
+    let loss = Loss {
+        reason: LossReason::NotKnownToFilter,
+        count: Some(3),
+    };
+    assert_eq!((interval.complete, &interval.loss), (false, &vec![loss]));
 }
 
 #[test]
@@ -849,6 +903,8 @@ fn the_size_of_a_key_is_without_the_nonce_behind_it() {
         // A header, a key for the hash and one for the cipher.
         ("authenc(hmac(sha256),cbc(aes))", 72, None),
         ("echainiv(authenc(hmac(sha256),cbc(aes)))", 72, None),
+        ("essiv(authenc(hmac(sha256),cbc(aes)),sha256)", 56, None),
+        ("krb5enc(cmac(camellia),cts(cbc(camellia)))", 48, None),
         ("rfc4106(gcm(aes))", 3, None),
     ] {
         assert_eq!(key_size(algorithm, given), size, "{algorithm} {given}");

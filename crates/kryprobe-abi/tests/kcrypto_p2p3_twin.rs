@@ -149,7 +149,8 @@ fn hooks_with_data_buffers_read_only_the_object_and_the_length() {
         assert!(hook.contains("shape(Some(2), "), "{symbol}: {hook}");
     }
     // Nothing else in the sensor reads the arguments, except the programs at
-    // the start of a call: the first one.
+    // the start of a call: the first one. The end of a call reads the result and
+    // the address that it returns to.
     let reads = src.matches("context_word(ctx, ").count()
         - src.matches("$start(context_word(ctx, 0))").count()
         - src
@@ -157,7 +158,7 @@ fn hooks_with_data_buffers_read_only_the_object_and_the_length() {
             .count();
     let form = ["fn fexit_call(", "fn session_start(", "fn session_end("]
         .map(|name| fn_body(src, name).matches("context_word(ctx, ").count());
-    assert_eq!(form, [3, 2, 1]);
+    assert_eq!(form, [3, 2, 2]);
     assert_eq!(reads, form.iter().sum::<usize>());
 }
 

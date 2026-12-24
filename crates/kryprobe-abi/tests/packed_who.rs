@@ -50,7 +50,7 @@ fn reference(bytes: &[u8]) -> Option<VWho> {
         ppid: source.ppid,
         pcomm: source.pcomm,
         stack: source.stack,
-        leader_comm: source.leader_comm,
+        leader_comm: winner.leader_comm,
         caller: source.caller,
         identity_present: KWHO_IDENTITY_PRESENT,
         _rsv: 0,

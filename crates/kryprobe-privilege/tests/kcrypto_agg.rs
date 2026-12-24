@@ -1935,7 +1935,8 @@ fn hash_points_observed() {
         ((r.fam == KFAM_SHASH && r.op == KOP_FINUP) || (r.fam == KFAM_AHASH && r.op == KOP_FINAL))
             && r.alg == "sha256"
     }) {
-        use kryprobe_abi::kcrypto_agg::{kh_of, kwho_key_from_bytes, vwho_from_bytes};
+        use kryprobe_abi::kcrypto_agg::{kh_of, vwho_from_bytes};
+        use kryprobe_abi::kcrypto_ctx::{KCTX_KEY_SIZE, kctx_key_from_bytes};
         let hash = kh_of(
             row.fam,
             row.op,
@@ -1947,15 +1948,20 @@ fn hash_points_observed() {
         let mut key = None;
         let mut owned_calls = 0;
         loop {
-            // SAFETY: KWHO keys are 16 bytes, values KWHO_LIVE_STRIDE bytes per
+            // SAFETY: KWHO has the keys of KCTX, values KWHO_LIVE_STRIDE bytes per
             // possible CPU (pinned to the ABI VWho twin by
             // kwho_live_stride_matches_abi_twin).
             let next = unsafe {
-                map_get_next_key(&sensor.loaded.maps.who, key.as_deref(), 16, "hash/who-key")
+                map_get_next_key(
+                    &sensor.loaded.maps.who,
+                    key.as_deref(),
+                    KCTX_KEY_SIZE,
+                    "hash/who-key",
+                )
             }
             .expect("caller keys");
             let Some(k) = next else { break };
-            let identity = kwho_key_from_bytes(&k).expect("caller key layout");
+            let identity = kctx_key_from_bytes(&k).expect("caller key layout");
             if identity.kh == hash {
                 let raw = unsafe {
                     map_lookup_bytes(

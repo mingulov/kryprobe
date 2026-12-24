@@ -228,6 +228,7 @@ fn percpu_fold_preserves_context() {
         start_ns: 555,
         key_bytes: 0,
         errno: 0,
+        caller: 0,
     };
     let key_b = KCtxKey {
         kh,
@@ -237,6 +238,7 @@ fn percpu_fold_preserves_context() {
         start_ns: 555,
         key_bytes: 0,
         errno: 0,
+        caller: 0,
     };
     let lane = |calls: u64, first: u64, last: u64| VCtx {
         calls,
@@ -282,6 +284,7 @@ fn context_unknown_does_not_become_host() {
         start_ns: 555,
         key_bytes: 0,
         errno: 0,
+        caller: 0,
     };
     let unknown_lifetime = KCtxKey {
         kh,
@@ -291,6 +294,7 @@ fn context_unknown_does_not_become_host() {
         start_ns: 0,
         key_bytes: 0,
         errno: 0,
+        caller: 0,
     };
     let known = KCtxKey {
         kh,
@@ -300,6 +304,7 @@ fn context_unknown_does_not_become_host() {
         start_ns: 555,
         key_bytes: 0,
         errno: 0,
+        caller: 0,
     };
     let folded = VCtx {
         calls: 5,
@@ -402,6 +407,7 @@ fn ambiguous_kh_splits_by_full_context() {
             start_ns: 555,
             key_bytes: 0,
             errno: 0,
+            caller: 0,
         },
         KCtxKey {
             kh,
@@ -411,6 +417,7 @@ fn ambiguous_kh_splits_by_full_context() {
             start_ns: 777,
             key_bytes: 0,
             errno: 0,
+            caller: 0,
         },
         KCtxKey {
             kh,
@@ -420,6 +427,7 @@ fn ambiguous_kh_splits_by_full_context() {
             start_ns: 555,
             key_bytes: 0,
             errno: 0,
+            caller: 0,
         },
     ];
     let lane = |calls: u64| VCtx {
@@ -458,6 +466,7 @@ fn lifetime_reuse_splits_rows_without_rewrite() {
         start_ns: 555,
         key_bytes: 0,
         errno: 0,
+        caller: 0,
     };
     let new = KCtxKey {
         kh,
@@ -467,6 +476,7 @@ fn lifetime_reuse_splits_rows_without_rewrite() {
         start_ns: 999,
         key_bytes: 0,
         errno: 0,
+        caller: 0,
     };
     let lane = |calls: u64, first: u64, last: u64| VCtx {
         calls,

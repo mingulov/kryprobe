@@ -11,8 +11,8 @@ use kryprobe_abi::kcrypto_agg::{
     KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KConfig, KCtl,
     KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
     KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_RESET, KOP_SETKEY,
-    KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, KWhoKey,
-    N_KPROGS, VAgg, VKeyLen, VParams, VWho, fold_vkeylen, kattrloss_fold,
+    KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, N_KPROGS,
+    VAgg, VKeyLen, VParams, VWho, fold_vkeylen, kattrloss_fold,
 };
 
 #[test]
@@ -119,7 +119,6 @@ fn kctl_size_align_and_offsets_pinned() {
 
 #[test]
 fn k5_who_mirror_sizes() {
-    assert_eq!(std::mem::size_of::<KWhoKey>(), 16);
     assert_eq!(std::mem::size_of::<VWho>(), 112);
     assert_eq!(std::mem::offset_of!(VWho, cgroup), 24);
     assert_eq!(std::mem::offset_of!(VWho, stack), 52);
@@ -128,11 +127,7 @@ fn k5_who_mirror_sizes() {
     // ppid @32, pcomm[16] @36, stack @52, calls @56, first_ns @64,
     // last_ns @72, identity_present @80, _rsv @84. Append-only: every
     // pre-F01 offset above is unchanged.
-    assert_eq!(std::mem::align_of::<KWhoKey>(), 8);
     assert_eq!(std::mem::align_of::<VWho>(), 8);
-    assert_eq!(std::mem::offset_of!(KWhoKey, kh), 0);
-    assert_eq!(std::mem::offset_of!(KWhoKey, tgid), 8);
-    assert_eq!(std::mem::offset_of!(KWhoKey, _pad), 12);
     assert_eq!(std::mem::offset_of!(VWho, comm), 0);
     assert_eq!(std::mem::offset_of!(VWho, tid), 16);
     assert_eq!(std::mem::offset_of!(VWho, uid), 20);

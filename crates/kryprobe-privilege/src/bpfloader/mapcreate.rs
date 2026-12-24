@@ -30,7 +30,7 @@ pub(crate) fn map_create_raw(
 ) -> c_long {
     with_locked_memory(
         || map_create_once(map_type, key_size, value_size, max_entries),
-        raise_memlock_limit,
+        crate::host::raise_memlock_limit,
     )
 }
 
@@ -43,25 +43,6 @@ fn with_locked_memory(mut create: impl FnMut() -> c_long, raise: impl FnOnce() -
         create()
     } else {
         ret
-    }
-}
-
-/// Lifts the locked-memory limit of this process. `false` when there is
-/// none, or when that is not permitted (`EPERM` again).
-fn raise_memlock_limit() -> bool {
-    let mut now = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let none = libc::rlimit {
-        rlim_cur: libc::RLIM_INFINITY,
-        rlim_max: libc::RLIM_INFINITY,
-    };
-    // SAFETY: both point to live structs of the right type.
-    unsafe {
-        libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut now) == 0
-            && now.rlim_cur != libc::RLIM_INFINITY
-            && libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const none) == 0
     }
 }
 

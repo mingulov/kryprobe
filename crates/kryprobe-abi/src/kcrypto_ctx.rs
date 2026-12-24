@@ -22,7 +22,7 @@ pub const KCTX_MAX_ENTRIES: u32 = 1024;
 pub const VCTX_SIZE: usize = 112;
 
 /// `KCtxKey` size in bytes.
-pub const KCTX_KEY_SIZE: usize = 40;
+pub const KCTX_KEY_SIZE: usize = 48;
 
 /// Ring kind `KCtl.kind`: `KCTX` insert refused (map full), first per
 /// `kh`. The 48-byte ring layout is unchanged; only the kind value is
@@ -48,7 +48,8 @@ pub const KCTLCLOSED_CLOSED: u8 = 1;
 /// all lanes × slots at drain-wait.
 pub const KCTLCOUNT_SLOTS: u32 = super::kcrypto_agg::N_KPROGS;
 
-/// `KCTX` key: accounting identity (32B, `repr(C)`, align 8, no padding).
+/// Key of `KCTX` and `KWHO`: accounting identity (48B, `repr(C)`, align 8, no
+/// padding).
 ///
 /// `kh` is [`crate::kcrypto_agg::kh_of`] over the full `KAgg` row;
 /// `cgroup`/`start_ns` zero means unreadable (own bucket, never merged).
@@ -70,6 +71,10 @@ pub struct KCtxKey {
     pub key_bytes: u32,
     /// The error that the calls returned, negative; 0 = none.
     pub errno: i32,
+    /// Where the calls return to; 0 = unknown. One process can use an
+    /// algorithm at one place itself, and at another one as a part of a
+    /// different algorithm.
+    pub caller: u64,
 }
 
 impl KCtxKey {
@@ -83,6 +88,7 @@ impl KCtxKey {
         "start_ns",
         "key_bytes",
         "errno",
+        "caller",
     ];
 }
 
@@ -161,7 +167,7 @@ impl VCtx {
 }
 
 /// Per-entry bytes of a full `KCTX` row at `ncpus` possible CPUs:
-/// 40B shared key + 112B per lane (ADR-0008 §(b), lower bound before
+/// 48B shared key + 112B per lane (ADR-0008 §(b), lower bound before
 /// kernel htab overhead).
 #[must_use]
 pub const fn kctx_entry_bytes(ncpus: u64) -> u64 {
@@ -317,7 +323,7 @@ fn lane_u32(bytes: &[u8], at: usize) -> Option<u32> {
         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
 }
 
-/// Decode a `KCtxKey` map key from exactly 40 bytes (`None` otherwise).
+/// Decode a `KCtxKey` map key from exactly 48 bytes (`None` otherwise).
 #[must_use]
 pub fn kctx_key_from_bytes(bytes: &[u8]) -> Option<KCtxKey> {
     if bytes.len() != KCTX_KEY_SIZE {
@@ -331,6 +337,7 @@ pub fn kctx_key_from_bytes(bytes: &[u8]) -> Option<KCtxKey> {
         start_ns: lane_word(bytes, 24)?,
         key_bytes: lane_u32(bytes, 32)?,
         errno: lane_u32(bytes, 36)?.cast_signed(),
+        caller: lane_word(bytes, 40)?,
     })
 }
 
@@ -366,15 +373,15 @@ mod tests {
 
     #[test]
     fn arithmetic_endpoints_match_adr() {
-        // A key of 40 bytes and 112 bytes for each CPU.
-        assert_eq!(kctx_entry_bytes(1), 152);
-        assert_eq!(kctx_map_bytes(1), 155_648);
-        assert_eq!(kctx_entry_bytes(12), 1_384);
-        assert_eq!(kctx_map_bytes(12), 1_417_216);
-        assert_eq!(kctx_entry_bytes(1024), 114_728);
-        assert_eq!(kctx_map_bytes(1024), 117_481_472);
-        assert_eq!(kctx_entry_bytes(65_536), 7_340_072);
-        assert_eq!(kctx_map_bytes(65_536), 7_516_233_728);
+        // A key of 48 bytes and 112 bytes for each CPU.
+        assert_eq!(kctx_entry_bytes(1), 160);
+        assert_eq!(kctx_map_bytes(1), 163_840);
+        assert_eq!(kctx_entry_bytes(12), 1_392);
+        assert_eq!(kctx_map_bytes(12), 1_425_408);
+        assert_eq!(kctx_entry_bytes(1024), 114_736);
+        assert_eq!(kctx_map_bytes(1024), 117_489_664);
+        assert_eq!(kctx_entry_bytes(65_536), 7_340_080);
+        assert_eq!(kctx_map_bytes(65_536), 7_516_241_920);
     }
 
     #[test]
@@ -387,8 +394,9 @@ mod tests {
             start_ns: 555,
             key_bytes: 32,
             errno: -74,
+            caller: 0xffff_ffff_8123_4567,
         };
-        let mut bytes = [0u8; 40];
+        let mut bytes = [0u8; 48];
         bytes[0..8].copy_from_slice(&key.kh.to_le_bytes());
         bytes[8..16].copy_from_slice(&key.cgroup.to_le_bytes());
         bytes[16..20].copy_from_slice(&key.tgid.to_le_bytes());
@@ -396,8 +404,9 @@ mod tests {
         bytes[24..32].copy_from_slice(&key.start_ns.to_le_bytes());
         bytes[32..36].copy_from_slice(&key.key_bytes.to_le_bytes());
         bytes[36..40].copy_from_slice(&key.errno.to_le_bytes());
+        bytes[40..].copy_from_slice(&key.caller.to_le_bytes());
         assert_eq!(kctx_key_from_bytes(&bytes), Some(key));
-        assert_eq!(kctx_key_from_bytes(&bytes[..39]), None);
+        assert_eq!(kctx_key_from_bytes(&bytes[..47]), None);
         assert_eq!(vctx_from_bytes(&[0u8; 112]).unwrap().calls, 0);
         assert_eq!(vctx_from_bytes(&[0u8; 111]), None);
         // The pre-P3 56B shape no longer decodes (layout pin moved).

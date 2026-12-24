@@ -14,9 +14,9 @@ use kryprobe_abi::kcrypto_ctx::{
 #[test]
 fn kctx_key_size_align_and_offsets_pinned() {
     // u64 kh @0, u64 cgroup @8, u32 tgid @16, u32 uid @20,
-    // u64 start_ns @24, u32 key_bytes @32, i32 errno @36: 40B, align 8,
-    // zero padding.
-    assert_eq!(std::mem::size_of::<KCtxKey>(), 40);
+    // u64 start_ns @24, u32 key_bytes @32, i32 errno @36, u64 caller @40:
+    // 48B, align 8, zero padding.
+    assert_eq!(std::mem::size_of::<KCtxKey>(), 48);
     assert_eq!(std::mem::align_of::<KCtxKey>(), 8);
     assert_eq!(std::mem::offset_of!(KCtxKey, kh), 0);
     assert_eq!(std::mem::offset_of!(KCtxKey, cgroup), 8);
@@ -25,6 +25,7 @@ fn kctx_key_size_align_and_offsets_pinned() {
     assert_eq!(std::mem::offset_of!(KCtxKey, start_ns), 24);
     assert_eq!(std::mem::offset_of!(KCtxKey, key_bytes), 32);
     assert_eq!(std::mem::offset_of!(KCtxKey, errno), 36);
+    assert_eq!(std::mem::offset_of!(KCtxKey, caller), 40);
 }
 
 #[test]
@@ -68,12 +69,12 @@ fn capacity_fence_and_overflow_consts_pinned() {
 fn per_cpu_arithmetic_endpoints_pinned() {
     // ADR-0008 §(b) table, recomputed here from the const fns
     // (v0.5.0 P3: 112B lanes).
-    assert_eq!(kctx_entry_bytes(1), 152);
-    assert_eq!(kctx_map_bytes(1), 155_648);
-    assert_eq!(kctx_entry_bytes(12), 1_384);
-    assert_eq!(kctx_map_bytes(12), 1_417_216);
-    assert_eq!(kctx_entry_bytes(1024), 114_728);
-    assert_eq!(kctx_map_bytes(1024), 117_481_472);
-    assert_eq!(kctx_entry_bytes(65_536), 7_340_072);
-    assert_eq!(kctx_map_bytes(65_536), 7_516_233_728);
+    assert_eq!(kctx_entry_bytes(1), 160);
+    assert_eq!(kctx_map_bytes(1), 163_840);
+    assert_eq!(kctx_entry_bytes(12), 1_392);
+    assert_eq!(kctx_map_bytes(12), 1_425_408);
+    assert_eq!(kctx_entry_bytes(1024), 114_736);
+    assert_eq!(kctx_map_bytes(1024), 117_489_664);
+    assert_eq!(kctx_entry_bytes(65_536), 7_340_080);
+    assert_eq!(kctx_map_bytes(65_536), 7_516_241_920);
 }

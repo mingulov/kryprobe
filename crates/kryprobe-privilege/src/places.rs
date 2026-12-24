@@ -25,7 +25,7 @@ pub struct Places {
     /// `None`: process IDs of the kernel mean something else here.
     processes: Option<PathBuf>,
     paths: HashMap<u64, Option<String>>,
-    programs: HashMap<(u32, u64), Option<String>>,
+    programs: HashMap<(u32, u64, String), Option<String>>,
 }
 
 impl Places {
@@ -57,9 +57,10 @@ impl Places {
         self.paths.entry(id).or_default().clone()
     }
 
-    /// Path of the program of a process that started at this monotonic time.
-    /// `None` for kernel threads and when the process is gone.
-    pub fn program(&mut self, pid: u32, start_ns: u64) -> Option<String> {
+    /// Path of the program of a process that started at this monotonic time and
+    /// had this name. `None` for kernel threads and when the process is gone
+    /// or runs another program now.
+    pub fn program(&mut self, pid: u32, start_ns: u64, name: &str) -> Option<String> {
         let processes = self.processes.as_ref()?;
         if pid == 0 || start_ns == 0 {
             return None;
@@ -67,11 +68,16 @@ impl Places {
         let find = || {
             let folder = processes.join(pid.to_string());
             let program = fs::read_link(folder.join("exe")).ok()?;
-            // Checked last: the ID could be in use again.
+            // Checked last: the process could have started another program.
+            let current = fs::read(folder.join("comm")).ok()?;
+            if String::from_utf8_lossy(current.trim_ascii_end()) != name.trim_ascii_end() {
+                return None;
+            }
+            // The ID could be in use again.
             let stat = fs::read_to_string(folder.join("stat")).ok()?;
             started_at(&stat, start_ns, slept_ns()?).then(|| program.to_string_lossy().into_owned())
         };
-        let known = self.programs.entry((pid, start_ns));
+        let known = self.programs.entry((pid, start_ns, name.to_owned()));
         known.or_insert_with(find).clone()
     }
 }
@@ -207,14 +213,18 @@ mod tests {
         };
         let program = std::env::current_exe().unwrap();
         let now = crate::host::monotonic_ns().unwrap();
+        let name = fs::read_to_string("/proc/self/comm").unwrap();
+        let name = name.trim_end();
         assert_eq!(
-            places.program(pid, now).as_deref(),
+            places.program(pid, now, name).as_deref(),
             Some(program.to_str().unwrap())
         );
+        // It had another name when it made the call.
+        assert_eq!(places.program(pid, now, "bash"), None);
         // This process is younger than the one that made the call.
-        assert_eq!(places.program(pid, 1), None);
-        assert_eq!(places.program(pid, 0), None);
-        assert_eq!(places.program(0, now), None);
+        assert_eq!(places.program(pid, 1, name), None);
+        assert_eq!(places.program(pid, 0, name), None);
+        assert_eq!(places.program(0, now, name), None);
     }
 
     #[test]

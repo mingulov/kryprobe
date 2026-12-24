@@ -28,8 +28,9 @@ pub struct CtxSnapshot {
     pub val: VCtx,
 }
 
-/// [`snapshot_ctx_rows`], with one row per caller and algorithm: key lengths
-/// and errors make no rows of their own. For the reports that had none.
+/// [`snapshot_ctx_rows`], with one row per caller and algorithm: key lengths,
+/// errors and calling places make no rows of their own. For the reports that
+/// had none.
 pub fn snapshot_ctx(maps: &ConfiguredKcrypto) -> Result<(Vec<CtxSnapshot>, u64), SnapshotError> {
     let (rows, drops) = snapshot_ctx_rows(maps)?;
     Ok((merge(rows)?, drops))
@@ -39,7 +40,12 @@ fn merge(rows: Vec<CtxSnapshot>) -> Result<Vec<CtxSnapshot>, MapOpsError> {
     let mut merged: Vec<CtxSnapshot> = Vec::with_capacity(rows.len());
     let mut places = HashMap::new();
     for mut row in rows {
-        (row.key.key_bytes, row.key.errno) = (0, 0);
+        row.key = KCtxKey {
+            key_bytes: 0,
+            errno: 0,
+            caller: 0,
+            ..row.key
+        };
         match places.entry(row.key) {
             Entry::Vacant(place) => {
                 place.insert(merged.len());

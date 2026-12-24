@@ -87,6 +87,7 @@ const KCTXKEY_WANT: &[&str] = &[
     "start_ns",
     "key_bytes",
     "errno",
+    "caller",
 ];
 const VCTX_WANT: &[&str] = &[
     "calls",

@@ -156,11 +156,11 @@ joins by hash; the ring carries no names by construction.
 | `val2` | u64 | first-seen `ktime` ns | timestamps (kp2 §9) |
 | `val3` | u64 | zero | reserved, always 0 |
 
-## `KWHO` key: row hash + thread group (16B `KWhoKey`, K5)
+## `KWHO` rows in the older reports (`KWhoKey`, K5)
 
-Per-CPU hash, one row per (`kh`, `tgid`). The object declares 2048
-entries. The loader creates `KWHO` and `KCTX` with up to 16,384 each
-([ADR-0014](decisions/ADR-0014.md)).
+`KWHO` is a per-CPU hash with the key of [`KCTX`](#kctx-key-accounting-identity-48b-kctxkey-ctx-v1).
+The object declares 2048 entries. The loader creates `KWHO` and `KCTX` with up to
+16,384 each ([ADR-0014](decisions/ADR-0014.md)). The older reports add its rows up by:
 
 | Field | Bytes | Source | WHY (kp2 §9) |
 |---|---|---|---|
@@ -171,7 +171,7 @@ entries. The loader creates `KWHO` and `KCTX` with up to 16,384 each
 ## `KWHO` value: caller identity + tallies (104B `VWho`, K5)
 
 First-seen fields are written once at insert; the hit path updates
-only `calls`, `last_ns`, `tid`, `comm` (last-writer). The kernel
+only `calls`, `last_ns`, `tid`, `comm`, `leader_comm` (last-writer). The kernel
 initializes only the inserting CPU lane from the insert value and
 zeroes every other lane, so `identity_present` marks exactly the
 lane whose `BPF_NOEXIST` insert created the key (other lanes stay
@@ -194,7 +194,7 @@ as observed identity.
 | `last_ns` | u64 | last seen-edge `ktime` per lane | timestamps (kp2 §9) |
 | `identity_present` | u32 | `1` on the inserting lane only, else `0` | provenance tag (kp2 §9: qualifies which lane carries observed identity) |
 | `_rsv` | u32 | zero | reserved, always 0 |
-| `leader_comm` | 16B | `comm` of the first thread of the process (iff `parent_ok` + `gl_ok`, else zeros) | comm metadata (kp2 §9) |
+| `leader_comm` | 16B | `comm` of the first thread of the process (last-writer; iff `parent_ok` + `gl_ok`, else zeros) | comm metadata (kp2 §9) |
 | `caller` | 8B | return address of the hooked function: an address in the code of its caller, never in its data (fexit only, else 0) | kernel code address, as in the stacks |
 
 ## `KSTACK`: kernel stacks by id (K5)
@@ -304,10 +304,11 @@ the `KATTRLOSS` insert-failure flag (an omission attempts no
 insertion, so sharing that flag would misreport it). A missing
 or unreadable map refuses measurement (never healthy-zero).
 
-## `KCTX` key: accounting identity (40B `KCtxKey`, ctx-v1)
+## `KCTX` key: accounting identity (48B `KCtxKey`, ctx-v1)
 
 Per-context accounting key: the `kh` row hash plus the event-time
-caller context (cgroup id, tgid, uid, task start-time discriminator).
+caller context (cgroup id, tgid, uid, task start-time discriminator,
+the calling function of the kernel).
 Zeros mean unreadable (own explicit bucket, never merged).
 
 | Field | Bytes | Source | WHY (kp2 §9) |
@@ -319,6 +320,7 @@ Zeros mean unreadable (own explicit bucket, never merged).
 | `start_ns` | u64 | `task_struct.group_leader->start_time` via BTF offsets, iff `start_ok` + `gl_ok` (0 = unreadable) | process-lifetime discriminator (kp2 §9) |
 | `key_bytes` | u32 | length of the key in use, from `KTFMKEY` or `KKEYAT` (0 = none, or not known) | scalar byte count (kp2 §9; a length, never key bytes) |
 | `errno` | i32 | the return value of a call that failed, else 0 | return/error class (kp2 §9) |
+| `caller` | u64 | return address of the hooked function (0 = not readable) | kernel code address, as in the stacks: tells the users of the crypto API in one process apart |
 
 ## `KCTX` value: context counters (112B `VCtx`, ctx-v1)
 

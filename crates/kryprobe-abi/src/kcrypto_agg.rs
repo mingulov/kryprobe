@@ -681,14 +681,11 @@ impl KCtl {
 // K5 attribution (twinned in kcrypto.rs; sizes pinned by kcrypto_layout.rs)
 // ---------------------------------------------------------------------------
 
-/// `KWHO` key: row hash + thread-group id (16B).
+/// A caller in the older reports: one thread group and one algorithm row.
 ///
-/// `kh` is [`kh_of`] over the full `KAgg` key (fam/op/res/ctx +
-/// alg/drv words); `tgid` scopes the caller identity to one thread
-/// group (per-tgid rows, not per-tid — `tid` rides the value as a
-/// last-writer hint).
-///
-/// Twin: `KWhoKey` in `crates/bpf-kcrypto/src/bin/kcrypto.rs`.
+/// Not a map key: `KWHO` has the key of `KCTX`, and userspace adds up the rows
+/// of one caller. `kh` is [`kh_of`] over the full `KAgg` key; `tid` rides the
+/// value as a last-writer hint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(C)]
 pub struct KWhoKey {
@@ -708,9 +705,9 @@ impl KWhoKey {
 
 /// `KWHO` value: caller identity + call tallies (112B).
 ///
-/// First-seen fields (`comm` initial, `uid`, `cgroup`, `ppid`, `pcomm`,
-/// `stack`) are written once at insert; the hit path updates only
-/// `calls`, `last_ns`, and the last-writer `tid`/`comm`. Per-CPU lanes
+/// First-seen fields (`uid`, `cgroup`, `ppid`, `pcomm`, `stack`, `caller`)
+/// are written once at insert; the hit path updates only `calls`, `last_ns`,
+/// and the last-writer `tid`, `comm` and `leader_comm`. Per-CPU lanes
 /// (like [`VAgg`]): the kernel initializes ONLY the inserting CPU's
 /// lane from the insert value and zeroes every other lane (Linux 6.12
 /// `pcpu_init_value` — an insert is NOT a broadcast), so secondary
@@ -1171,7 +1168,7 @@ pub fn try_fold_vagg(lanes: &[VAgg]) -> Option<VAgg> {
 /// Insertion-frozen identity (`uid`, `cgroup`, `ppid`, `pcomm`,
 /// `stack`) comes from the UNIQUE lane carrying
 /// [`KWHO_IDENTITY_PRESENT`] (per-key insertion-time meaning);
-/// `tid`/`comm` fold separately from the latest-writer lane
+/// `tid` and both names fold separately from the latest-writer lane
 /// (greatest `last_ns`, first on ties); `calls` sums checked (the
 /// [`try_fold_vagg`] N5 contract: a saturated input word or an
 /// overflowing sum refuses); `first_ns` is the minimum over stamped
@@ -1217,6 +1214,33 @@ pub fn try_fold_vwho_bytes(bytes: &[u8]) -> Option<VWho> {
         vwho_from_bytes(lanes.get(plan.winner)?)?
     };
     Some(plan.finish(&source, &winner))
+}
+
+impl VWho {
+    /// The calls of two rows of one caller together: what was seen first comes
+    /// from the older row, the names from the newer one. `None` when the
+    /// number of calls does not fit.
+    #[must_use]
+    pub fn with(self, other: Self) -> Option<Self> {
+        let first = if other.first_ns < self.first_ns {
+            other
+        } else {
+            self
+        };
+        let last = if other.last_ns > self.last_ns {
+            other
+        } else {
+            self
+        };
+        Some(Self {
+            calls: self.calls.checked_add(other.calls)?,
+            last_ns: last.last_ns,
+            comm: last.comm,
+            leader_comm: last.leader_comm,
+            tid: last.tid,
+            ..first
+        })
+    }
 }
 
 struct WhoFold {
@@ -1270,9 +1294,10 @@ impl WhoFold {
             ppid: source.ppid,
             pcomm: source.pcomm,
             stack: source.stack,
-            leader_comm: source.leader_comm,
             caller: source.caller,
             comm: winner.comm,
+            // A process can start another program.
+            leader_comm: winner.leader_comm,
             tid: winner.tid,
             identity_present: KWHO_IDENTITY_PRESENT,
             _rsv: 0,
@@ -1375,19 +1400,6 @@ fn lane_i32(bytes: &[u8], at: usize) -> Option<i32> {
     bytes
         .get(at..at + 4)
         .map(|w| i32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-}
-
-/// Decode a `KWhoKey` map key from exactly 16 bytes (`None` otherwise).
-#[must_use]
-pub fn kwho_key_from_bytes(bytes: &[u8]) -> Option<KWhoKey> {
-    if bytes.len() != 16 {
-        return None;
-    }
-    Some(KWhoKey {
-        kh: lane_word(bytes, 0)?,
-        tgid: lane_u32(bytes, 8)?,
-        _pad: lane_u32(bytes, 12)?,
-    })
 }
 
 /// Decode a `VWho` map value from exactly 112 bytes (`None` otherwise).
@@ -1820,16 +1832,58 @@ mod tests {
     }
 
     #[test]
-    fn who_codecs_roundtrip_and_reject_short() {
-        let mut key_bytes = [0u8; 16];
-        key_bytes[0..8].copy_from_slice(&0x8e83_4f55_dbe2_59a5u64.to_le_bytes());
-        key_bytes[8..12].copy_from_slice(&4242u32.to_le_bytes());
-        let key = kwho_key_from_bytes(&key_bytes).expect("16B decodes");
-        assert_eq!(key.kh, 0x8e83_4f55_dbe2_59a5);
-        assert_eq!(key.tgid, 4242);
-        assert!(kwho_key_from_bytes(&key_bytes[..15]).is_none());
-        assert!(kwho_key_from_bytes(&[0u8; 17]).is_none());
+    fn names_are_those_of_the_last_call() {
+        let name = |text: &str| {
+            let mut name = [0u8; 16];
+            name[..text.len()].copy_from_slice(text.as_bytes());
+            name
+        };
+        let older = VWho {
+            comm: name("bash"),
+            leader_comm: name("bash"),
+            tid: 7,
+            uid: 1000,
+            stack: 3,
+            caller: 11,
+            calls: 1,
+            first_ns: 10,
+            last_ns: 10,
+            identity_present: KWHO_IDENTITY_PRESENT,
+            ..VWho::default()
+        };
+        // The process started another program, and ran on another CPU.
+        let newer = VWho {
+            comm: name("worker"),
+            leader_comm: name("python3"),
+            tid: 8,
+            calls: 40,
+            first_ns: 20,
+            last_ns: 60,
+            ..VWho::default()
+        };
+        let sum = try_fold_vwho(&[newer, older]).expect("one insertion");
+        assert_eq!((sum.calls, sum.first_ns, sum.last_ns), (41, 10, 60));
+        assert_eq!((sum.uid, sum.stack, sum.caller), (1000, 3, 11));
+        assert_eq!((sum.tid, sum.comm), (8, name("worker")));
+        assert_eq!(sum.leader_comm, name("python3"));
+        // Two rows of one caller, in either order.
+        let other = VWho {
+            uid: 33,
+            stack: 4,
+            identity_present: KWHO_IDENTITY_PRESENT,
+            ..newer
+        };
+        assert_eq!(older.with(other), Some(sum));
+        assert_eq!(other.with(older), Some(sum));
+        let full = VWho {
+            calls: u64::MAX,
+            ..older
+        };
+        assert_eq!(full.with(other), None);
+    }
 
+    #[test]
+    fn who_codecs_roundtrip_and_reject_short() {
         let mut who_bytes = [0u8; size_of::<VWho>()];
         who_bytes[0..7].copy_from_slice(b"python3");
         who_bytes[16..20].copy_from_slice(&4243u32.to_le_bytes());

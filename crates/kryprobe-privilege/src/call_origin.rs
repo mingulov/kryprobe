@@ -150,6 +150,22 @@ const FUNCTIONS: [(Function, &[&str]); 10] = [
             "adiantum_*",
             "hctr2_*",
             "pkcs1pad_*",
+            "krb5enc_*",
+            // chacha20poly1305 with a separate cipher and hash.
+            "poly_*",
+            "ghash_async_*",
+            // Drivers of devices, which call another driver for what the device
+            // cannot do.
+            "ccp_*",
+            "chcr_*",
+            "create_aead_ccm_wr",
+            "create_authenc_wr",
+            "create_gcm_wr",
+            "process_cipher",
+            "meson_*",
+            "padlock_sha*",
+            "qat_alg_*",
+            "safexcel_*",
         ],
     ),
     (
@@ -255,6 +271,12 @@ impl CallOrigin {
     }
 }
 
+/// Whether this function only passes a call on: another way to make it, for the
+/// convenience of the caller.
+fn is_other_name(function: &str) -> bool {
+    function.starts_with("crypto_alloc_") || function == "crypto_shash_tfm_digest"
+}
+
 impl Origin {
     /// The origin of a call of `hook`; `stack` holds the function names,
     /// innermost first.
@@ -264,11 +286,10 @@ impl Origin {
             // Without the suffix that a compiler adds to a copy.
             name.split('.').next().unwrap_or(name)
         });
-        // With some probes the called function itself is the first one. Those
-        // that allocate have several names.
+        // With some probes the called function itself is the first one.
         let mut callers = names
             .enumerate()
-            .filter(|(i, name)| (*i > 0 || *name != hook) && !name.starts_with("crypto_alloc_"))
+            .filter(|(i, name)| (*i > 0 || *name != hook) && !is_other_name(name))
             .map(|(_, name)| (Function::of_name(name), name))
             .peekable();
         let inner = matches!(callers.peek(), Some((Function::Crypto, _)));
@@ -442,6 +463,29 @@ mod tests {
             (
                 &["cryptd_skcipher_encrypt"],
                 "crypto_skcipher_encrypt",
+                true,
+            ),
+            // Modes and drivers whose functions have other names.
+            (
+                &["krb5enc_dispatch_encrypt", "krb5enc_encrypt"],
+                "crypto_skcipher_encrypt",
+                true,
+            ),
+            (&["poly_genkey"], "crypto_skcipher_decrypt", true),
+            (
+                &["qat_alg_skcipher_xts_encrypt"],
+                "crypto_skcipher_encrypt",
+                true,
+            ),
+            // It makes a digest with a descriptor of its own.
+            (
+                &["?", "crypto_shash_digest", "crypto_shash_tfm_digest"],
+                "crypto_shash_digest",
+                false,
+            ),
+            (
+                &["?", "crypto_shash_tfm_digest", "essiv_skcipher_setkey"],
+                "crypto_shash_digest",
                 true,
             ),
             // Functions that only allocate call each other.

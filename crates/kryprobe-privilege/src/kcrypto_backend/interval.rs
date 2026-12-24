@@ -17,7 +17,7 @@ use crate::kcrypto_fence::CloseOutcome;
 use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, read_running_tables, take_overflows};
 use crate::mapops::{MapOpsError, map_delete, map_lookup_bytes, percpu_buffer_len};
 use crate::places::Places;
-use kryprobe_abi::kcrypto_agg::{KWhoKey, NO_USER, VWho, kh_of, try_fold_vwho_bytes};
+use kryprobe_abi::kcrypto_agg::{NO_USER, VWho, kh_of, try_fold_vwho_bytes};
 use kryprobe_abi::kcrypto_ctx::{
     KCTX_KEY_SIZE, KCtxKey, VCTX_SIZE, VCtx, try_fold_vctx, vctx_from_bytes,
 };
@@ -320,10 +320,8 @@ impl KCryptoBackend {
         Ok(FinalReading { reading, quiescent })
     }
 
-    /// Names and origins of callers, in the order asked. The name is `None`
-    /// when `KWHO` has none for the caller, or that of another process: its
-    /// key has the process ID only, and the ID can be in use again. The same
-    /// is true for the origin.
+    /// Names and origins of callers, in the order asked. They are `None` when
+    /// `KWHO` had no place for the caller.
     ///
     /// # Errors
     ///
@@ -384,16 +382,8 @@ fn ctx_key_bytes(key: &KCtxKey) -> [u8; KCTX_KEY_SIZE] {
     bytes[20..24].copy_from_slice(&key.uid.to_le_bytes());
     bytes[24..32].copy_from_slice(&key.start_ns.to_le_bytes());
     bytes[32..36].copy_from_slice(&key.key_bytes.to_le_bytes());
-    bytes[36..].copy_from_slice(&key.errno.to_le_bytes());
-    bytes
-}
-
-/// `KWhoKey` in map byte order (16 bytes).
-fn who_key_bytes(kh: u64, tgid: u32) -> [u8; 16] {
-    let key = KWhoKey { kh, tgid, _pad: 0 };
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&key.kh.to_le_bytes());
-    bytes[8..12].copy_from_slice(&key.tgid.to_le_bytes());
+    bytes[36..40].copy_from_slice(&key.errno.to_le_bytes());
+    bytes[40..].copy_from_slice(&key.caller.to_le_bytes());
     bytes
 }
 
@@ -404,17 +394,16 @@ fn caller_of(
     known: &mut Callers,
 ) -> Result<Caller, MapOpsError> {
     let unnamed = Caller {
-        program: known.places.program(key.tgid, key.start_ns),
         cgroup_path: known.places.cgroup(key.cgroup),
         ..Caller::default()
     };
     let (_, value_len) = percpu_buffer_len(size_of::<VWho>())?;
-    // SAFETY: KWHO is PerCpuHashMap<KWhoKey, VWho> with a 16-byte key and
+    // SAFETY: KWHO is PerCpuHashMap<KCtxKey, VWho> with this key and
     // a VWho per possible CPU; `value_len` covers all of them.
     let raw = match unsafe {
         map_lookup_bytes(
             &sensor.loaded.maps.who,
-            &who_key_bytes(key.kh, key.tgid),
+            &ctx_key_bytes(key),
             value_len,
             "interval/caller",
         )
@@ -429,38 +418,28 @@ fn caller_of(
     let Some(who) = try_fold_vwho_bytes(&raw) else {
         return Ok(unnamed);
     };
-    // Read after the name: a call is counted before its name is stored.
-    let Some(row) = caller_row(sensor, key, "interval/caller-owner")? else {
-        return Ok(unnamed);
-    };
-    let is_of_caller = |at_ns| name_is_of(key, row.last_ns, at_ns);
-    let origin = if is_of_caller(who.first_ns) {
-        known
-            .origins
-            .of_id(who.stack, who.caller, &identity.hook(), || {
-                join_stack(sensor, who.stack)
-            })?
-    } else {
-        None
-    };
+    let origin = known
+        .origins
+        .of_id(who.stack, who.caller, &identity.hook(), || {
+            join_stack(sensor, who.stack)
+        })?;
     // The kernel does the work of a softirq for nobody.
-    let named = key.uid != NO_USER && is_of_caller(who.last_ns);
-    let process = command_text(&who.leader_comm);
-    let one_tag = row.authsize_mixed == 0 && row.authsize_unknown == 0 && row.authsize_known > 0;
+    let named = key.uid != NO_USER;
+    let process = Some(command_text(&who.leader_comm)).filter(|name| named && !name.is_empty());
+    let program =
+        (process.as_deref()).and_then(|name| known.places.program(key.tgid, key.start_ns, name));
+    let tag_bytes = caller_row(sensor, key, "interval/caller-tag")?
+        .filter(|row| row.authsize_mixed == 0 && row.authsize_unknown == 0)
+        .filter(|row| row.authsize_known > 0)
+        .map(|row| row.authsize_value);
     Ok(Caller {
         command: named.then(|| command_text(&who.comm)),
-        process: (named && !process.is_empty()).then_some(process),
+        process,
         origin,
-        tag_bytes: one_tag.then_some(row.authsize_value),
+        tag_bytes,
+        program,
         ..unnamed
     })
-}
-
-/// Whether the caller made the call that stored a name at `named_ns`. Both
-/// tables get the same time for one call. An earlier user of the process ID
-/// stored it before the caller started, a later one after its last call.
-fn name_is_of(key: &KCtxKey, last_call_ns: u64, named_ns: u64) -> bool {
-    (key.start_ns..=last_call_ns).contains(&named_ns)
 }
 
 /// One caller row, summed over CPUs.
@@ -512,18 +491,13 @@ fn retire_row(
     if !map_delete(&sensor.loaded.maps.ctx, &key, "interval/retire")? {
         return Ok(false);
     }
-    map_delete(
-        &sensor.loaded.maps.who,
-        &who_key_bytes(candidate.key.kh, candidate.key.tgid),
-        "interval/retire-name",
-    )?;
+    map_delete(&sensor.loaded.maps.who, &key, "interval/retire-name")?;
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kryprobe_abi::kcrypto_agg::kwho_key_from_bytes;
     use kryprobe_abi::kcrypto_ctx::kctx_key_from_bytes;
 
     #[test]
@@ -570,27 +544,9 @@ mod tests {
             start_ns: 0x4142_4344_4546_4748,
             key_bytes: 0x5152_5354,
             errno: -74,
+            caller: 0xffff_ffff_8123_4567,
         };
         assert_eq!(kctx_key_from_bytes(&ctx_key_bytes(&key)), Some(key));
-        let who = kwho_key_from_bytes(&who_key_bytes(key.kh, key.tgid)).expect("16 bytes");
-        assert_eq!((who.kh, who.tgid, who._pad), (key.kh, key.tgid, 0));
-    }
-
-    #[test]
-    fn a_name_belongs_to_the_process_that_made_the_call_it_came_with() {
-        let key = KCtxKey {
-            kh: 1,
-            cgroup: 1,
-            tgid: 324,
-            uid: 0,
-            start_ns: 100,
-            key_bytes: 0,
-            errno: 0,
-        };
-        assert!(!name_is_of(&key, 150, 99), "from before it started");
-        assert!(name_is_of(&key, 150, 100));
-        assert!(name_is_of(&key, 150, 150), "its last call");
-        assert!(!name_is_of(&key, 150, 151), "the next user of the ID");
     }
 
     #[test]
