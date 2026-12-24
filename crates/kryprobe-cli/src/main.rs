@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-/// Exit code when stdout fails (EPIPE/short write): truncated
+/// Exit code when stdout fails (full disk, short write): truncated
 /// evidence must never exit 0 (1A-L11).
 const STDOUT_FAILED: i32 = 1;
 
@@ -37,6 +37,12 @@ impl<W: Write> Write for StdoutGuard<W> {
             // Not a failure: the caller repeats the write, or says itself
             // that it gave up.
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(err),
+            // The reader has seen enough, like `| head`: no error, and the exit
+            // code stays that of the command.
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                kryprobe_cli::READER_IS_GONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(buf.len())
+            }
             Err(err) if self.failed.is_none() => {
                 self.failed = Some(err.to_string());
                 Err(err)
@@ -57,10 +63,8 @@ impl<W: Write> Write for StdoutGuard<W> {
 }
 
 /// Map the command exit code through the stdout outcome: a broken
-/// stdout turns 0 into [`STDOUT_FAILED`] with a stderr note (Rust
-/// ignores SIGPIPE, so `kryprobe report … | head -1` would otherwise
-/// exit 0 over truncated evidence). Nonzero commands keep their own
-/// code — still nonzero, still honest.
+/// stdout turns 0 into [`STDOUT_FAILED`] with a stderr note. Nonzero
+/// commands keep their own code — still nonzero, still honest.
 fn stdout_exit(base: i32, failed: Option<&str>, stderr: &mut dyn Write) -> i32 {
     if base != 0 {
         return base;
@@ -132,7 +136,7 @@ mod tests {
         impl Write for Failing {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 if buf == b"boom" {
-                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "boom"))
+                    Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "boom"))
                 } else {
                     Ok(buf.len())
                 }
@@ -149,6 +153,27 @@ mod tests {
         // A second failure does not overwrite the first.
         assert!(guard.write(b"boom").is_err());
         assert_eq!(guard.failed(), Some("boom"));
+    }
+
+    /// `| head` closes the pipe when it has enough.
+    #[test]
+    fn a_closed_pipe_is_no_failure() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut guard = StdoutGuard::new(Closed);
+        guard.write_all(b"much text").expect("taken");
+        assert!(kryprobe_cli::READER_IS_GONE.load(std::sync::atomic::Ordering::Relaxed));
+        let mut stderr = Vec::new();
+        assert_eq!(finish(0, &mut guard, &mut stderr), 0);
+        assert_eq!(finish(3, &mut guard, &mut stderr), 3);
+        assert!(stderr.is_empty());
     }
 
     /// A reader that is slow while a stop signal waits: the write is

@@ -10,10 +10,12 @@
 //! came with version 2 is `None` in version 1. Unknown fields, record types and
 //! words of a newer KryProbe are ignored, and counted where that matters.
 
+mod diff;
 mod filter;
 mod reader;
 mod table;
 
+pub use diff::{Comparison, Side};
 pub use filter::{Filter, InvalidPattern};
 pub use reader::{IntervalSummary, InvalidStream};
 pub use table::{View, render_interval};

@@ -3629,7 +3629,7 @@ fn copy_bundle_files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_watch::fixtures::{json_fixture, who_obs};
+    use crate::fixtures::{json_fixture, who_obs};
     use kryprobe_core::workload::{ExecutionKind, SnapshotConsistency};
     use kryprobe_report::api_session::SessionTerminalRow;
 

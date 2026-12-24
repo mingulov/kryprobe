@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The capabilities of the program file, for `token mint` and `token status`:
+//! The capabilities of the program file, for `caps grant` and `token status`:
 //! their bytes in the file, the receipt, and the time in it.
 
-/// Capability numbers granted by `token mint` (linux/capability.h).
+/// Capability numbers granted by `caps grant` (linux/capability.h).
 pub const CAP_PERFMON: u32 = 38;
-/// Capability numbers granted by `token mint` (linux/capability.h).
+/// Capability numbers granted by `caps grant` (linux/capability.h).
 pub const CAP_BPF: u32 = 39;
 
 /// `security.capability` magic for the minted value: revision byte

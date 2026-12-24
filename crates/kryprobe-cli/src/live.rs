@@ -1380,7 +1380,7 @@ fn may_load(has_caps: bool) -> Result<(), LiveError> {
         return Ok(());
     }
     Err(LiveError::Unusable(
-        "no BPF capability: run 'kryprobe token mint' once as root, or run this command as root"
+        "no BPF capability: run 'kryprobe caps grant' once as root, or run this command as root"
             .to_owned(),
     ))
 }
@@ -5004,7 +5004,7 @@ mod tests {
         // refactor — spans join verbatim, the total never reads
         // below the render span, absent spans read null with the
         // total equal to the render span.
-        use crate::cmd_watch::fixtures::{healthy_coverage, outcome_with};
+        use crate::fixtures::{healthy_coverage, outcome_with};
         let mut outcome = outcome_with(Vec::new(), healthy_coverage(0));
         outcome.stop = Some(SessionStop {
             finish_us: 3000,
@@ -5613,7 +5613,7 @@ mod tests {
         assert!(may_load(true).is_ok());
         let err = may_load(false).expect_err("needs capabilities");
         assert_eq!(err.exit_code(), 4);
-        assert!(err.to_string().contains("kryprobe token mint"), "{err}");
+        assert!(err.to_string().contains("kryprobe caps grant"), "{err}");
     }
 
     /// Minimal gate receipt for the signal-mapping table.

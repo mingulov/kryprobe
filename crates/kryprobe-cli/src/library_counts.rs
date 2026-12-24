@@ -50,7 +50,7 @@ pub(crate) fn run(
         let _ = writeln!(
             err,
             "library-counts: permission denied; run it as root, for example with sudo. The \
-             capabilities of `kryprobe token mint` are not enough: it needs CAP_SYS_ADMIN"
+             capabilities of `kryprobe caps grant` are not enough: it needs CAP_SYS_ADMIN"
         );
     }
     let document = if text {

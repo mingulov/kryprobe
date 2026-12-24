@@ -33,14 +33,14 @@ impl std::error::Error for InvalidStream {}
 /// What a stream holds, summed over all finished intervals.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntervalSummary {
-    captures: Vec<Capture>,
+    pub(super) captures: Vec<Capture>,
     /// Lines that are cut off or damaged.
     damaged_lines: u64,
     /// Records after a damaged `start` record.
     lines_without_start: u64,
     /// Record types of a newer KryProbe.
     unknown_records: u64,
-    totals: Totals,
+    pub(super) totals: Totals,
     filter: Filter,
     /// Calls that do not pass `filter`.
     filtered_calls: u64,
@@ -49,8 +49,8 @@ pub struct IntervalSummary {
 
 /// One `start` record and what follows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Capture {
-    start: Start,
+pub(super) struct Capture {
+    pub(super) start: Start,
     intervals: u64,
     incomplete: u64,
     /// Calls of all rows.
@@ -59,7 +59,7 @@ struct Capture {
     inner_calls: u64,
     /// Calls that the filters of the capture left out.
     filtered_calls: u64,
-    last_time: String,
+    pub(super) last_time: String,
     /// First and last interval between the part before this one and this one.
     skipped: Option<(u64, u64)>,
     /// Intervals of this part that damaged lines belong to.
@@ -94,13 +94,19 @@ impl IntervalSummary {
     /// # Errors
     ///
     /// The first line that contradicts the format or the lines before it.
-    pub fn read(
+    pub fn read(reader: impl BufRead, view: View, filter: Filter) -> Result<Self, InvalidStream> {
+        Self::read_into(Totals::new(view), reader, view, filter)
+    }
+
+    /// Like `read`, with another table.
+    pub(super) fn read_into(
+        totals: Totals,
         mut reader: impl BufRead,
         view: View,
         filter: Filter,
     ) -> Result<Self, InvalidStream> {
         let mut state = Reader::default();
-        state.summary.totals = Totals::new(view);
+        state.summary.totals = totals;
         state.summary.view = view;
         state.summary.filter = filter;
         let mut line_number = 0;

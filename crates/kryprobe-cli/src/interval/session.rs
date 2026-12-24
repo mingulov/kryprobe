@@ -3,8 +3,11 @@
 
 use super::sink::{AppendFile, Sink, write_patiently};
 use super::{Clock, Counters, Failure, INTERVAL_ROWS_MAX, Outcome, READ_EVERY_NS, Setup, drive};
+use crate::args::CaptureArgs;
+use crate::cmd_report::{preflight_out_writable, write_report};
 use crate::live::{self, LIVE_SOURCE, LiveConfig, LiveError, RealSensor, SessionSensor};
 use crate::obstacles;
+use crate::runtime_facts::{FipsState, kernel_fips_state};
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
 use kryprobe_core::backend::{BackendRegistry, ConfigureContext};
 use kryprobe_core::budget::BudgetManager;
@@ -22,7 +25,7 @@ use kryprobe_privilege::kcrypto_backend::{
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::{ProcCryptoEntry, snapshot_proc_crypto};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::probe_kind::{self, ProbeKind};
-use kryprobe_report::intervals::{Filter, IntervalSummary, Loss, LossReason, View};
+use kryprobe_report::intervals::{Filter, IntervalSummary, Loss, LossReason};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write;
@@ -43,58 +46,91 @@ pub(super) fn hook_loss(not_attached: u64, gaps: AttachGaps) -> Option<Loss> {
 
 /// How often a stop signal is looked for.
 const STOP_POLL: Duration = Duration::from_millis(100);
+/// How often the end of a command is looked for: somebody waits for it.
+const SUBJECT_POLL: Duration = Duration::from_millis(10);
 
-/// What to capture, and how to show it.
-pub(crate) struct Request<'a> {
-    /// Name of the command, for messages.
-    pub(crate) command: &'static str,
-    /// `None`: one report at the end.
-    pub(crate) interval_seconds: Option<u64>,
-    pub(crate) duration_seconds: Option<u64>,
-    /// Nobody asked for this duration, so an earlier end is fine.
-    pub(crate) default_duration: bool,
-    /// Tables for people; `None`: JSON lines.
-    pub(crate) tables: Option<View>,
-    pub(crate) filter: &'a Filter,
-    pub(crate) out: Option<&'a Path>,
+/// A capture that somebody else ends: the command of `run`.
+pub(crate) trait Subject {
+    /// Called often once the probes are attached. Why the capture ends now, or
+    /// `None` to go on.
+    fn ends(&mut self) -> Option<&'static str>;
 }
 
-/// Runs the capture; returns the exit code.
-pub(crate) fn run(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let (Some(view), None) = (request.tables, request.interval_seconds) else {
-        return capture(request, stdout, stderr);
-    };
-    // The same text as for a saved file, made in the same way.
-    let records = Request {
+/// Runs a capture; returns the exit code.
+pub(crate) fn run(args: &CaptureArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    run_with(args, None, stdout, stderr)
+}
+
+pub(crate) fn run_with(
+    args: &CaptureArgs,
+    subject: Option<&mut dyn Subject>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let command = args.command;
+    if args.interval.is_some() || (args.tables.is_none() && args.out.is_none()) {
+        return capture(args, subject, stdout, stderr);
+    }
+    // One report, shown or saved as a whole.
+    if let Some(detail) = args.out.as_deref().and_then(preflight_out_writable) {
+        let _ = writeln!(stderr, "{command}: {detail}");
+        return 1;
+    }
+    let records = CaptureArgs {
         tables: None,
-        ..*request
+        out: None,
+        ..args.clone()
     };
     let mut lines = Vec::new();
-    let code = capture(&records, &mut lines, stderr);
+    let code = capture(&records, subject, &mut lines, stderr);
     if !matches!(code, 0 | 3) {
         return code;
     }
-    let text = match IntervalSummary::read(&lines[..], view, Filter::default()) {
-        Ok(summary) => summary.render(),
+    let text = match args.tables {
+        // The same text as for a saved file, made in the same way.
+        Some(view) => IntervalSummary::read(&lines[..], view, Filter::default())
+            .map(|summary| summary.render())
+            .map_err(|err| err.to_string()),
+        None => String::from_utf8(lines).map_err(|err| err.to_string()),
+    };
+    let text = match text {
+        Ok(text) => text,
         Err(err) => {
-            let _ = writeln!(stderr, "{}: own records: {err}", request.command);
+            let _ = writeln!(stderr, "{command}: own records: {err}");
             return 1;
         }
     };
-    if let Err(err) = write_patiently(stdout, text.as_bytes(), STALL_LIMIT) {
-        // `| head` has seen enough.
-        if err.kind() != std::io::ErrorKind::BrokenPipe {
-            let _ = writeln!(stderr, "{}: cannot write: {err}", request.command);
-            return 1;
+    if let Some(out) = &args.out {
+        match write_report(out, &text) {
+            Ok(()) => {
+                let _ = writeln!(stderr, "{command}: wrote {}", out.display());
+                return code;
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    stderr,
+                    "{command}: cannot write {}: {err}; the report follows on standard output",
+                    out.display()
+                );
+            }
         }
     }
-    code
+    if let Err(err) = write_patiently(stdout, text.as_bytes(), STALL_LIMIT) {
+        let _ = writeln!(stderr, "{command}: cannot write standard output: {err}");
+        return 1;
+    }
+    if args.out.is_some() { 1 } else { code }
 }
 
-fn capture(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+fn capture(
+    request: &CaptureArgs,
+    subject: Option<&mut dyn Subject>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     let command = request.command;
     // The file is opened first: a capture that cannot be saved must not start.
-    let sink = match request.out.map(AppendFile::open).transpose() {
+    let sink = match request.out.as_deref().map(AppendFile::open).transpose() {
         Ok(Some(file)) => Sink::File(file),
         Ok(None) => Sink::Stdout(&mut *stdout),
         Err(detail) => {
@@ -102,11 +138,11 @@ fn capture(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Write) ->
             return 1;
         }
     };
-    match start(request, sink) {
+    match start(request, subject, sink) {
         Ok(outcome) => {
-            let early = request.duration_seconds.is_some()
+            let early = request.duration.is_some()
                 && !request.default_duration
-                && outcome.reason != "duration";
+                && !matches!(outcome.reason, "duration" | NOBODY_READS);
             for note in notes(&outcome, early) {
                 let _ = writeln!(stderr, "{command}: {note}");
             }
@@ -165,7 +201,11 @@ fn notes(outcome: &Outcome, early: bool) -> Vec<String> {
     notes
 }
 
-fn start(request: &Request, sink: Sink) -> Result<Outcome, Failure> {
+fn start(
+    request: &CaptureArgs,
+    subject: Option<&mut dyn Subject>,
+    sink: Sink,
+) -> Result<Outcome, Failure> {
     let refused = |error| Failure {
         error,
         finished_intervals: 0,
@@ -183,7 +223,7 @@ fn start(request: &Request, sink: Sink) -> Result<Outcome, Failure> {
     let generation = PlanGeneration::new(1);
     let capacity = configure(request, &registry, concrete, generation).map_err(refused)?;
     let mut sensor = RealSensor::new(concrete, generation);
-    let result = observe(request, concrete, &mut sensor, capacity, sink);
+    let result = observe(request, subject, concrete, &mut sensor, capacity, sink);
     result.map_err(|mut failure| {
         if let Err(cleanup) = sensor.cleanup() {
             failure.error =
@@ -195,16 +235,16 @@ fn start(request: &Request, sink: Sink) -> Result<Outcome, Failure> {
 
 /// Loads and attaches the probes.
 fn configure(
-    request: &Request,
+    request: &CaptureArgs,
     registry: &BackendRegistry,
     concrete: &KCryptoBackend,
     generation: PlanGeneration,
 ) -> Result<ContextCapacity, LiveError> {
     let cfg = LiveConfig {
         source: LIVE_SOURCE.to_owned(),
-        duration_secs: request.duration_seconds,
+        duration_secs: request.duration,
         tick_ms: live::DEFAULT_TICK_MS,
-        json_audit: request.tables.is_none(),
+        json_audit: !kryprobe_privilege::host::is_brief(),
         profile: LifecycleProfile::ApiReturns,
         workload: false,
     };
@@ -235,7 +275,8 @@ fn configure(
 }
 
 fn observe(
-    request: &Request,
+    request: &CaptureArgs,
+    subject: Option<&mut dyn Subject>,
     concrete: &KCryptoBackend,
     sensor: &mut RealSensor,
     capacity: ContextCapacity,
@@ -262,7 +303,9 @@ fn observe(
     }
     let signals = host::install_sigint_flag().and_then(|()| host::install_sigterm_flag());
     signals.map_err(|err| refused(LiveError::Internal(format!("signal handlers: {err}"))))?;
-    kryprobe_privilege::note!("{}", started(request));
+    if subject.is_none() {
+        kryprobe_privilege::note!("{}", started(request));
+    }
 
     let not_attached = expected.saturating_sub(attached) as u64;
     let fact = |path: &str| {
@@ -275,10 +318,13 @@ fn observe(
         kernel: fact("/proc/sys/kernel/osrelease")?,
         boot_id: fact("/proc/sys/kernel/random/boot_id")?,
         host: fact("/proc/sys/kernel/hostname").ok(),
-        fips: fips_mode(std::fs::read_to_string("/proc/sys/crypto/fips_enabled")),
-        filter: request.filter,
-        interval_seconds: request.interval_seconds,
-        duration_seconds: request.duration_seconds,
+        // `null` means "not known".
+        fips: Some(kernel_fips_state())
+            .filter(|state| *state != FipsState::Unreadable)
+            .map(|state| state.as_str().to_owned()),
+        filter: &request.filter,
+        interval_seconds: request.interval,
+        duration_seconds: request.duration,
         hooks_expected: expected as u64,
         hooks_attached: attached as u64,
         hooks_unavailable: live::unavailable_hooks(&coverage),
@@ -311,33 +357,24 @@ fn observe(
     };
     let mut clock = SystemClock {
         seen_off: &seen_off,
+        subject,
     };
     drive(&setup, &mut counters, &mut clock, sink, request.tables)
 }
 
 /// The one line that every capture begins with.
-fn started(request: &Request) -> String {
+fn started(request: &CaptureArgs) -> String {
     let command = request.command;
-    match request.duration_seconds {
-        Some(seconds) => {
+    match (request.duration, request.interval) {
+        (Some(seconds), Some(interval)) if seconds < interval => format!(
+            "{command}: capturing for {seconds} s, less than one interval: there is one report at \
+             the end"
+        ),
+        (Some(seconds), _) => {
             format!("{command}: capturing for {seconds} s, Ctrl-C ends it earlier")
         }
-        None => format!("{command}: capturing, Ctrl-C ends it"),
+        (None, _) => format!("{command}: capturing, Ctrl-C ends it"),
     }
-}
-
-/// FIPS mode, from what the kernel says about it.
-fn fips_mode(enabled: std::io::Result<String>) -> Option<String> {
-    let mode = match enabled {
-        Ok(text) => match text.trim() {
-            "1" => "enabled",
-            "0" => "disabled",
-            _ => return None,
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "unsupported",
-        Err(_) => return None,
-    };
-    Some(mode.to_owned())
 }
 
 struct LiveCounters<'a, 'b> {
@@ -409,17 +446,36 @@ impl Counters for LiveCounters<'_, '_> {
     }
 }
 
+/// The reason when standard output was closed, as `| head` does.
+const NOBODY_READS: &str = "closed";
+
 /// Between two readings, the clock looks whether somebody has switched the
 /// function tracing off.
-struct SystemClock<'a> {
+struct SystemClock<'a, 's> {
     seen_off: &'a Cell<bool>,
+    subject: Option<&'s mut dyn Subject>,
 }
 
-impl Clock for SystemClock<'_> {
+impl SystemClock<'_, '_> {
+    /// Why the capture ends now.
+    fn stop(&mut self) -> Option<&'static str> {
+        if let Some(subject) = &mut self.subject {
+            return subject.ends();
+        }
+        if host::SIGINT_SEEN.load(Ordering::Relaxed) {
+            return Some(host::stop_signal_reason());
+        }
+        crate::READER_IS_GONE
+            .load(Ordering::Relaxed)
+            .then_some(NOBODY_READS)
+    }
+}
+
+impl Clock for SystemClock<'_, '_> {
     fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError> {
         loop {
-            if host::SIGINT_SEEN.load(Ordering::Relaxed) {
-                return Ok(Some(host::stop_signal_reason()));
+            if let Some(reason) = self.stop() {
+                return Ok(Some(reason));
             }
             let Some(left) = deadline_ns
                 .checked_sub(self.now()?)
@@ -430,7 +486,12 @@ impl Clock for SystemClock<'_> {
             if obstacles::tracing_is_off() {
                 self.seen_off.set(true);
             }
-            std::thread::sleep(Duration::from_nanos(left).min(STOP_POLL));
+            let step = if self.subject.is_some() {
+                SUBJECT_POLL
+            } else {
+                STOP_POLL
+            };
+            std::thread::sleep(Duration::from_nanos(left).min(step));
         }
     }
 

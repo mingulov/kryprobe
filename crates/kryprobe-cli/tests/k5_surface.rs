@@ -459,7 +459,7 @@ fn k5_live_no_mechanism_names_mint() {
     match err {
         kryprobe_cli::live::LiveError::Unusable(reason) => {
             assert!(
-                reason.contains("kryprobe token mint"),
+                reason.contains("kryprobe caps grant"),
                 "names the remedy, got: {reason}"
             );
         }
@@ -473,7 +473,7 @@ fn k5_live_no_mechanism_names_mint() {
 
 #[test]
 fn k5_doctor_reports_token_delegated() {
-    let (code, stdout, _) = run_cli(&["kryprobe", "doctor"]);
+    let (code, stdout, _) = run_cli(&["kryprobe", "doctor", "-v"]);
     let ready = stdout.lines().any(|line| line == "verdict: ready");
     assert_eq!(code, if ready { 0 } else { 3 });
     let line = stdout

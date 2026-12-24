@@ -1,27 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! kryprobe CLI: the outermost ring (T10).
 //!
-//! Exit codes (kp2 family): 0 clean/success; 1 internal failure; 2
-//! usage or invalid input; 3 inconclusive/PARTIAL (ran, coverage
-//! gaps receipted); 4 environment-unusable (denied, missing
-//! artifacts, uninstalled backends); 10 confirmed policy violation
-//! (`check` only).
+//! Exit codes: see [`help::USAGE`].
 
 // A write error on stderr must not end a capture: use `note!`.
 #![cfg_attr(not(test), deny(clippy::print_stderr))]
 
 pub mod args;
+mod args_report;
 mod args_sub;
 pub mod boot;
 pub mod cmd_backends;
 pub mod cmd_boot;
+pub mod cmd_caps;
 pub mod cmd_check;
+mod cmd_diff;
 pub mod cmd_doctor;
 pub mod cmd_inspect;
 pub mod cmd_report;
+mod cmd_run;
 pub mod cmd_selftest;
-pub mod cmd_token;
-pub mod cmd_watch;
+#[cfg(test)]
+mod fixtures;
+pub mod help;
 mod interval;
 mod library_counts;
 pub mod live;
@@ -40,11 +41,16 @@ pub mod workload;
 
 use args::{ArgsError, Command, USAGE};
 use std::io::Write;
+use std::sync::atomic::AtomicBool;
+
+/// Set when nobody reads standard output any more, as after `| head`: a capture
+/// for it then ends.
+pub static READER_IS_GONE: AtomicBool = AtomicBool::new(false);
 
 /// Dispatches `argv` (including argv[0]); returns the process exit code.
 pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
-    let command = match args::parse(argv) {
-        Ok(args) => args.command,
+    let args::Args { command, verbose } = match args::parse(argv) {
+        Ok(args) => args,
         Err(ArgsError::Help) => {
             let _ = writeln!(stdout, "{USAGE}");
             return 0;
@@ -59,7 +65,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
                 return 0;
             }
             None => {
-                let _ = writeln!(stderr, "unknown subcommand '{command}'\n{USAGE}");
+                let _ = writeln!(stderr, "unknown command '{command}'\n{USAGE}");
                 return 2;
             }
         },
@@ -68,8 +74,16 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             return 2;
         }
     };
+    // Older reports and boot captures keep what they write to stderr.
+    if !verbose && matches!(command, Command::Capture(_) | Command::Run { .. }) {
+        kryprobe_privilege::host::be_brief();
+    }
     match command {
-        Command::Doctor { json, versions } => cmd_doctor::run(json, versions, stdout),
+        Command::Doctor {
+            json,
+            versions,
+            verbose,
+        } => cmd_doctor::run(json, versions, verbose, stdout),
         Command::LibraryCounts {
             duration,
             set,
@@ -81,32 +95,24 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         Command::SelftestBpf { calls, out } => {
             selftest_bpf::run(calls, out.as_deref(), stdout, stderr)
         }
-        Command::TokenMint {
+        Command::CapsGrant {
             bin,
             receipt,
             force,
-        } => cmd_token::run_mint(bin.as_deref(), receipt.as_deref(), force, stdout, stderr),
-        Command::TokenStatus { bin } => cmd_token::run_status(bin.as_deref(), stdout),
-        Command::Watch {
-            source,
-            duration,
-            profile,
+        } => cmd_caps::run_grant(bin.as_deref(), receipt.as_deref(), force, stdout, stderr),
+        Command::CapsStatus { bin } => cmd_caps::run_status(bin.as_deref(), stdout),
+        Command::CapsRevoke { bin } => cmd_caps::run_revoke(bin.as_deref(), stderr),
+        Command::Capture(args) => interval::run(&args, stdout, stderr),
+        Command::Run { capture, argv } => cmd_run::run(&capture, &argv, stderr),
+        Command::Report { file, view, filter } => {
+            cmd_report::run(&file, view, &filter, stdout, stderr)
+        }
+        Command::Diff {
+            old,
+            new,
+            view,
             filter,
-            group_by,
-            filter_cgroup_id,
-            workload_metadata,
-        } => cmd_watch::run_watch(
-            &source,
-            duration,
-            profile,
-            &filter,
-            group_by,
-            filter_cgroup_id,
-            workload_metadata.as_deref(),
-            stdout,
-            stderr,
-        ),
-        Command::Report { file } => cmd_report::run(&file, stdout, stderr),
+        } => cmd_diff::run(&old, &new, view, &filter, stdout, stderr),
         Command::RngReference { file } => rng_reference::run(&file, stdout, stderr),
         Command::ReportLive {
             source,
@@ -136,24 +142,6 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             group_by,
             filter_cgroup_id,
             workload_metadata.as_deref(),
-            stdout,
-            stderr,
-        ),
-        Command::ReportIntervals {
-            interval,
-            duration,
-            jsonl,
-            out,
-        } => interval::run(
-            &interval::Request {
-                command: "report",
-                interval_seconds: Some(interval),
-                duration_seconds: duration,
-                default_duration: false,
-                tables: (!jsonl).then(kryprobe_report::intervals::View::default),
-                filter: &kryprobe_report::intervals::Filter::default(),
-                out: out.as_deref(),
-            },
             stdout,
             stderr,
         ),

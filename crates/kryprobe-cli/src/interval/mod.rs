@@ -8,7 +8,7 @@ mod sink;
 #[cfg(test)]
 mod testing;
 
-pub(crate) use session::{Request, run};
+pub(crate) use session::{Subject, run, run_with};
 
 use crate::live::LiveError;
 use kryprobe_abi::kcrypto_ctx::KCtxKey;

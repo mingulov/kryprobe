@@ -105,12 +105,13 @@ the `USAGE` text verbatim, so README edits cannot drift from the CLI.
 
 | Code | Meaning              |
 |------|----------------------|
-| 0    | clean/ok             |
-| 1    | internal failure     |
-| 2    | usage/invalid input  |
-| 3    | inconclusive/PARTIAL |
-| 4    | environment-unusable |
-| 10   | policy violation     |
+| 0    | complete                                       |
+| 1    | internal error                                 |
+| 2    | wrong usage or input                           |
+| 3    | something is missing, and the output says what |
+| 4    | this computer or user cannot do it             |
+| 5    | this boot was already recorded (boot)          |
+| 10   | policy violation (check)                       |
 
 ## Building and testing
 

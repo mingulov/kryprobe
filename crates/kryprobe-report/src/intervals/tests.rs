@@ -139,6 +139,20 @@ fn text(records: &[IntervalRecord]) -> String {
         .collect()
 }
 
+/// A finished capture with these rows.
+pub(in crate::intervals) fn whole_with(rows: &[Calls]) -> String {
+    let calls = rows.iter().map(|row| row.calls).sum();
+    let inner = rows.iter().filter(|row| !row.is_outer());
+    let mut sealed = interval(1, rows.len() as u64, calls, vec![]);
+    if let IntervalRecord::Interval(sealed) = &mut sealed {
+        sealed.inner_calls = inner.map(|row| row.calls).sum();
+    }
+    let mut records = vec![start(1, 1)];
+    records.extend(rows.iter().cloned().map(IntervalRecord::Calls));
+    records.extend([sealed, end(1, 0, calls, Some(0))]);
+    text(&records)
+}
+
 fn read(records: &[IntervalRecord]) -> Result<IntervalSummary, InvalidStream> {
     read_bytes(text(records).as_bytes())
 }

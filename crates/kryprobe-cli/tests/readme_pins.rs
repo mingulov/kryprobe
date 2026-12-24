@@ -2,14 +2,15 @@
 //! README pins (3B-H2): the exit-code table is the `USAGE` family
 //! verbatim — README edits and CLI edits cannot drift apart.
 
-/// The kp2 exit family, mirrored from `args::USAGE`.
+/// The exit codes, mirrored from `args::USAGE`.
 const EXITS: &[(u8, &str)] = &[
-    (0, "clean/ok"),
-    (1, "internal failure"),
-    (2, "usage/invalid input"),
-    (3, "inconclusive/PARTIAL"),
-    (4, "environment-unusable"),
-    (10, "policy violation"),
+    (0, "complete"),
+    (1, "internal error"),
+    (2, "wrong usage or input"),
+    (3, "something is missing, and the output says what"),
+    (4, "this computer or user cannot do it"),
+    (5, "this boot was already recorded (boot)"),
+    (10, "policy violation (check)"),
 ];
 
 fn readme() -> String {
@@ -20,6 +21,7 @@ fn readme() -> String {
 #[test]
 fn readme_pins_usage_exits() {
     let usage = kryprobe_cli::args::USAGE;
+    let usage = usage.split_whitespace().collect::<Vec<_>>().join(" ");
     let readme = readme();
     // The pin table itself tracks USAGE (CLI side cannot drift).
     for (code, meaning) in EXITS {

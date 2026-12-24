@@ -123,19 +123,31 @@ pub enum FipsState {
     Enabled,
     /// `fips_enabled` reads `0`: FIPS mode is off.
     Disabled,
-    /// The file is missing, unreadable, or unparseable: no mode
-    /// claim, never a guess.
+    /// There is no such file: the kernel was built without a FIPS mode.
+    Unsupported,
+    /// The file is unreadable or unparseable: no mode claim, never a
+    /// guess.
     Unreadable,
 }
 
 impl FipsState {
-    /// Wire spelling: `enabled` / `disabled` / `unreadable`.
+    /// The word in a report.
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            FipsState::Unsupported => "unsupported",
             FipsState::Enabled => "enabled",
             FipsState::Disabled => "disabled",
             FipsState::Unreadable => "unreadable",
+        }
+    }
+
+    /// Reports of 0.9 and before do not know `unsupported`.
+    #[must_use]
+    pub fn word_of_older_reports(self) -> &'static str {
+        match self {
+            FipsState::Unsupported => FipsState::Unreadable.as_str(),
+            known => known.as_str(),
         }
     }
 }
@@ -154,9 +166,15 @@ fn parse_fips_value(text: &str) -> FipsState {
 /// Yama scope context read).
 #[must_use]
 pub fn kernel_fips_state() -> FipsState {
-    std::fs::read_to_string("/proc/sys/crypto/fips_enabled")
-        .map(|text| parse_fips_value(&text))
-        .unwrap_or(FipsState::Unreadable)
+    fips_state_of(std::fs::read_to_string("/proc/sys/crypto/fips_enabled"))
+}
+
+fn fips_state_of(file: std::io::Result<String>) -> FipsState {
+    match file {
+        Ok(text) => parse_fips_value(&text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => FipsState::Unsupported,
+        Err(_) => FipsState::Unreadable,
+    }
 }
 
 /// Effective capability names from CapEff (fail-closed: unreadable or
@@ -177,7 +195,7 @@ pub fn effective_cap_names() -> Vec<String> {
 
 /// Ruling-literal delegation predicate: effective `CAP_BPF` (the
 /// doctor `token_delegated` pass condition — file caps granted by
-/// `token mint` always include it).
+/// `caps grant` always include it).
 #[must_use]
 pub fn caps_have_bpf(caps: &[String]) -> bool {
     caps.iter().any(|cap| cap == "CAP_BPF")
@@ -265,6 +283,12 @@ mod tests {
         assert_eq!(FipsState::Enabled.as_str(), "enabled");
         assert_eq!(FipsState::Disabled.as_str(), "disabled");
         assert_eq!(FipsState::Unreadable.as_str(), "unreadable");
+        use std::io::{Error, ErrorKind};
+        let no_file = fips_state_of(Err(Error::from(ErrorKind::NotFound)));
+        assert_eq!(no_file.as_str(), "unsupported");
+        assert_eq!(no_file.word_of_older_reports(), "unreadable");
+        let refused = fips_state_of(Err(Error::from(ErrorKind::PermissionDenied)));
+        assert_eq!(refused, FipsState::Unreadable);
     }
 
     #[test]

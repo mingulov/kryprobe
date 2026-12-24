@@ -32,10 +32,8 @@ impl Places {
     /// Those of the running system.
     #[must_use]
     pub fn of_system() -> Self {
-        let cgroups = ["/sys/fs/cgroup", "/sys/fs/cgroup/unified"].map(PathBuf::from);
-        let is_version_2 = |root: &PathBuf| root.join("cgroup.controllers").exists();
         Self {
-            cgroups: cgroups.into_iter().find(is_version_2),
+            cgroups: cgroup_root(),
             processes: crate::host::in_initial_pid_namespace().then(|| PathBuf::from("/proc")),
             ..Self::default()
         }
@@ -76,6 +74,14 @@ impl Places {
         let known = self.programs.entry((pid, start_ns));
         known.or_insert_with(find).clone()
     }
+}
+
+/// Where the hierarchy of cgroups of version 2 is mounted.
+pub(crate) fn cgroup_root() -> Option<PathBuf> {
+    ["/sys/fs/cgroup", "/sys/fs/cgroup/unified"]
+        .map(PathBuf::from)
+        .into_iter()
+        .find(|root| root.join("cgroup.controllers").exists())
 }
 
 /// Adds the folders below `folder`, whose path is `path`.

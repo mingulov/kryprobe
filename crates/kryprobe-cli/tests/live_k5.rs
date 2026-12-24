@@ -3090,7 +3090,7 @@ fn capture_without_capabilities_names_the_remedy() {
     );
     assert_eq!(output.status.code(), Some(4), "no capability exits 4");
     assert!(
-        stderr.contains("kryprobe token mint"),
+        stderr.contains("kryprobe caps grant"),
         "stderr names the remedy"
     );
 

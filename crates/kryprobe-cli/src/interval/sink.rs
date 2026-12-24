@@ -135,6 +135,7 @@ impl AppendFile {
         let failed = |err: std::io::Error| format!("cannot write {}: {err}", path.display());
         let created = std::fs::symlink_metadata(path)
             .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
+        let owner = kryprobe_privilege::command::owner_of_output(path).filter(|_| created);
         let file = nofollow::open_append_nofollow(path).map_err(|err| {
             if nofollow::is_symlink_refusal(&err) {
                 return format!("cannot write {}: it is a symbolic link", path.display());
@@ -147,7 +148,15 @@ impl AppendFile {
             }
             std::fs::TryLockError::Error(err) => failed(err),
         })?;
-        let len = file.metadata().map_err(failed)?.len();
+        let file_now = file.metadata().map_err(failed)?;
+        let len = file_now.len();
+        // Only the file that was made here, not one that took its place.
+        if let Some((user, group)) = owner
+            && len == 0
+            && file_now.nlink() == 1
+        {
+            std::os::unix::fs::fchown(&file, Some(user), Some(group)).map_err(failed)?;
+        }
         if len > 0 && !holds_intervals(&file).map_err(failed)? {
             return Err(format!(
                 "cannot write {}: it holds something else than interval records",

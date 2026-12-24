@@ -156,25 +156,17 @@ fn usage_text(words: &[&str]) -> String {
 }
 
 /// Every single-value flag of the live commands, with a valid value.
-const LIVE_VALUE_FLAGS: [(&str, &str, &str); 22] = [
+const LIVE_VALUE_FLAGS: [(&str, &str, &str); 14] = [
     ("watch", "--source", "kernel-crypto"),
     ("watch", "--duration", "1"),
     ("watch", "--kcrypto-profile", "api-returns"),
-    ("watch", "--filter-pid", "1"),
-    ("watch", "--filter-uid", "1"),
-    ("watch", "--filter-comm", "dd"),
     ("watch", "--group-by", "none"),
-    ("watch", "--filter-cgroup-id", "1"),
     ("watch", "--workload-metadata", "m"),
     ("report", "--source", "kernel-crypto"),
     ("report", "--duration", "1"),
     ("report", "--format", "human"),
     ("report", "--kcrypto-profile", "api-returns"),
-    ("report", "--filter-pid", "1"),
-    ("report", "--filter-uid", "1"),
-    ("report", "--filter-comm", "dd"),
     ("report", "--group-by", "none"),
-    ("report", "--filter-cgroup-id", "1"),
     ("report", "--workload-metadata", "m"),
     ("check", "--source", "kernel-crypto"),
     ("check", "--duration", "1"),
@@ -269,7 +261,7 @@ fn report_never_overwrites_its_metadata_input() {
 
 fn lists_exit(command: &str, code: u8) -> bool {
     let help = args::subcommand_help(command).expect("documented command");
-    let section = help.split_once("exits:").expect("exit code list").1;
+    let section = help.split_once("exit codes:").expect("exit code list").1;
     section.split_whitespace().any(|token| {
         token
             .trim_matches(|c: char| !c.is_ascii_digit())
@@ -306,7 +298,18 @@ fn command_reference_lists_every_option() {
     let reference = include_str!("../../../docs/commands.md");
     let mut missing = Vec::new();
     for command in [
-        "doctor", "inspect", "selftest", "token", "watch", "report", "check", "boot",
+        "report",
+        "watch",
+        "run",
+        "diff",
+        "library-counts",
+        "doctor",
+        "caps",
+        "check",
+        "boot",
+        "inspect",
+        "backends",
+        "selftest",
     ] {
         let documented: String = reference
             .lines()

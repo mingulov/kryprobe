@@ -5060,20 +5060,10 @@ fn report_live_unwritable_out_reaches_live_handler() {
                 Some(missing.clone()),
                 "argv --out reaches the command: {out:?}"
             );
-            let parsed = ["kryprobe", "report", "--system"]
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            let default = match kryprobe_cli::args::parse(&parsed)
-                .expect("default argv parses")
-                .command
-            {
-                kryprobe_cli::args::Command::ReportLive { profile, .. } => profile,
-                other => panic!("expected ReportLive, got {other:?}"),
-            };
-            assert_ne!(
-                *profile, default,
-                "request-lifecycle argv must not parse to the default profile"
+            assert_eq!(
+                *profile,
+                kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile::RequestLifecycle,
+                "argv profile reaches the command"
             );
         }
         other => panic!("expected ReportLive, got {other:?}"),

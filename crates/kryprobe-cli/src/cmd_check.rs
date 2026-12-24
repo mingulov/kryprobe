@@ -361,7 +361,7 @@ fn render_scoped_verdict(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_watch::fixtures::*;
+    use crate::fixtures::*;
 
     // Preflight-only fixture (tier-1 MINOR): `stage: executed` is
     // refused by `run()` before capture — finish_check tests must

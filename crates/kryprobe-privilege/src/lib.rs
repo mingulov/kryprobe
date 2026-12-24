@@ -19,6 +19,7 @@ pub mod btf_resolve;
 pub mod call_origin;
 pub mod canary;
 pub mod capture_gate;
+pub mod command;
 pub mod decoy;
 pub mod drain;
 pub mod elevate;

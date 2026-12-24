@@ -155,3 +155,70 @@ overridable via `KRYPROBE_LANE_LOCK`). It exits 4 with
 self-hosted privileged runner exists, schedule the script by
 hand (nightly at minimum) and file the receipts as lane
 evidence; threshold alerts follow `docs/bench-thresholds.md`.
+
+## Environment variables for builds and tests
+
+| Variable | Used by | Meaning |
+|----------|---------|---------|
+| `KRYPROBE_ALLOW_UNPINNED` | debug-assertion builds | `1` explicitly permits elevated or delegated kcrypto-profile dev loads without baked object pins. Release builds ignore this opt-out. |
+| `KRYPROBE_UPDATE_GOLDENS` | testkit golden tests | When `=1`, a golden mismatch rewrites the file instead of failing (tests only, never product). |
+| `KRYPROBE_PIN_OBJECTS` | `kryprobe-privilege` build | Comma-separated `object-name=sha256` pins, one for each kcrypto profile object (build-time; release packaging sets this). |
+| `KRYPROBE_PIN_DIGESTS` | `kryprobe-privilege` build | Older form of the pin set: comma-separated sha256 values not bound to a profile. Setting both forms fails the build. |
+| `KRYPROBE_REQUIRE_PINS` | `kryprobe-privilege` build | When `=1`, an empty pin set fails the build instead of baking a silently unpinned binary (release packaging sets this). |
+
+Object-locator try order (D2): `KRYPROBE_BPF_DIR` (or file as-is) →
+exe-relative `kryprobe-bpf/kcrypto.bpf.o` (the bundled/install tier)
+→ CWD-relative `target/kryprobe-bpf/kcrypto.bpf.o` (dev tier).
+Security note: env and CWD tiers exist for unprivileged dev/test
+only. An elevated process (euid 0 or effective `CAP_BPF`/
+`CAP_SYS_ADMIN`, i.e. any file-cap deployment) loads only the
+exe-bundled tier — so a hand-rolled deploy fails closed (exit 4,
+`kcrypto_object_unreadable`) instead of loading a stray object — and
+pinned builds (a non-empty pin set baked at compile
+time) additionally refuse any object whose sha256 is not in the pin
+set. Elevated or delegated kcrypto-profile loads with empty pins refuse unless a debug
+build explicitly sets `KRYPROBE_ALLOW_UNPINNED=1`; unprivileged dev
+loads can proceed with a warning. `doctor --versions` reports
+`pins_enforced: false` when the build has no pins;
+release packaging must set `KRYPROBE_REQUIRE_PINS=1` so a missing
+pin set fails the build instead of shipping unpinned. `doctor`
+prints the resolved object path (`kcrypto_object` row) so the
+effective configuration is inspectable. The normative trusted path
+is `docs/deployment.md`.
+
+## Building and testing: `cargo xtask` lanes
+
+`cargo xtask` is the only supported entry point for builds and tests.
+
+| Lane | Command | Notes |
+|------|---------|-------|
+| Gate | `cargo xtask check` | Pinned toolchain + fmt + clippy + host tests; exit 0 is `BUILD_DONE`/`CHECK_EXIT=0`. |
+| Build | `cargo xtask build` | `cargo build --locked --workspace` (host only). |
+| BPF build | `cargo xtask build --bpf` | Nightly build of `spine.bpf.o`, dead-strip, copy to `target/kryprobe-bpf/`. |
+| BPF lane | `cargo xtask test bpf` | Builds bins + object, runs privileged suites incl. `--include-ignored`; honest `Denied` without caps. |
+| Host tests | `cargo xtask test host` | `cargo test --locked --workspace`. |
+| Verify | `cargo xtask verify generated` | Regeneration goldens byte-identical. |
+| Bench | `cargo xtask bench` | attach/drain/elf/e2e receipts (or typed denials); needs privilege for attach/drain rows. |
+
+## Privileged runs
+
+One command (4B-H2): `scripts/sudo-lane.sh` runs the full
+privileged lane under the BPF lane lock — builds, `cargo xtask
+test bpf` (unprivileged honest-denial asserts), the sudo
+selftests, and every `#[ignore]`d suite binary under sudo. It
+needs root or passwordless sudo, else it exits 4 (`NOT_RUN`).
+
+```sh
+scripts/sudo-lane.sh
+```
+
+The equivalent manual steps (what the script runs):
+
+```sh
+sudo ./target/debug/kryprobe selftest bpf --calls 20000  # expect exit 0, reconcile: clean — or exit 3, reconcile: partial with pressure-only receipted loss, both kinds observed, and session agreement (lane PASS)
+```
+
+plus each workspace test binary's `--ignored` set under sudo
+(see the thin-spine evidence receipts). Until the self-hosted
+privileged runner exists, schedule the script by hand and record
+unavailable lanes `NOT_RUN` per `AGENTS.md`.

@@ -26,10 +26,68 @@ pub struct View {
     pub verbose: bool,
 }
 
+/// A column of a table, without process ID, calls and bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Column {
+    Command,
+    /// Name of the thread, the only name in files of 0.7 to 0.9.
+    Thread,
+    Uid,
+    Place,
+    Family,
+    Algorithm,
+    Driver,
+    Key,
+    Operation,
+    /// With the name of the error.
+    Result,
+    /// Only whether there was an error.
+    Outcome,
+    /// With the name of the function.
+    Origin,
+    /// Only the kind.
+    OriginKind,
+    /// Whether the calls were made inside other calls.
+    Layer,
+}
+
+impl Column {
+    fn head(self) -> &'static str {
+        match self {
+            Self::Command | Self::Thread => "COMMAND",
+            Self::Uid => "UID",
+            Self::Place => "SERVICE",
+            Self::Family => "FAMILY",
+            Self::Algorithm => "ALGORITHM",
+            Self::Driver => "DRIVER",
+            Self::Key => "KEY",
+            Self::Operation => "OPERATION",
+            Self::Result | Self::Outcome => "RESULT",
+            Self::Origin | Self::OriginKind => "ORIGIN",
+            Self::Layer => "LAYER",
+        }
+    }
+}
+
+/// Columns of a table for people.
+fn columns(view: View) -> &'static [Column] {
+    use Column::{Algorithm, Command, Driver, Family, Key, Operation, Origin, Place, Result, Uid};
+    if view.wide {
+        &[
+            Command, Uid, Place, Family, Algorithm, Driver, Key, Operation, Result, Origin,
+        ]
+    } else {
+        &[Command, Algorithm, Key, Operation, Result, Origin]
+    }
+}
+
 /// Rows added up for a table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Totals {
     view: View,
+    columns: &'static [Column],
+    /// Also rows of calls inside other calls.
+    with_inner: bool,
     rows: BTreeMap<Key, Sum>,
     /// Calls and bytes of all rows that are not inside others.
     pub(super) calls: u64,
@@ -59,8 +117,24 @@ impl Totals {
     pub(super) fn new(view: View) -> Self {
         Self {
             view,
+            columns: columns(view),
+            with_inner: view.all,
             ..Self::default()
         }
+    }
+
+    /// All rows, with these columns.
+    pub(super) fn with_columns(columns: &'static [Column]) -> Self {
+        Self {
+            columns,
+            with_inner: true,
+            ..Self::default()
+        }
+    }
+
+    /// Cells and calls of each row.
+    pub(super) fn cells_and_calls(&self) -> impl Iterator<Item = (&[String], u64)> {
+        (self.rows.iter()).map(|(key, sum)| (&key.cells[..], sum.calls))
     }
 
     pub(super) fn add(&mut self, rows: &[Calls]) {
@@ -70,13 +144,13 @@ impl Totals {
                 self.bytes = self.bytes.saturating_add(row.bytes.unwrap_or(0));
             } else {
                 self.inner_calls = self.inner_calls.saturating_add(row.calls);
-                if !self.view.all {
+                if !self.with_inner {
                     continue;
                 }
             }
             let process = (row.tgid, row.process_start_ns);
             let key = Key {
-                cells: cells(row, self.view),
+                cells: cells(row, self.columns, self.view),
                 process: self.view.all.then_some(process),
             };
             let sum = self.rows.entry(key).or_default();
@@ -99,9 +173,10 @@ impl Totals {
         if rows.is_empty() {
             out.push_str("  no calls\n");
         } else {
-            let mut table = vec![head(self.view)];
+            let mut table = vec![head(self.columns, &["CALLS", "BYTES"])];
+            table[0].insert(1, "PID".to_owned());
             table.extend(rows.iter().map(|(key, sum)| line(key, sum)));
-            out.push_str(&aligned(&table));
+            out.push_str(&aligned(&table, 2));
         }
         if !hidden.is_empty() {
             let calls = (hidden.iter()).fold(0u64, |all, (_, sum)| all.saturating_add(sum.calls));
@@ -122,74 +197,49 @@ impl Totals {
     }
 }
 
-fn head(view: View) -> Vec<String> {
-    let columns: &[&str] = if view.wide {
-        &[
-            "COMMAND",
-            "PID",
-            "UID",
-            "SERVICE",
-            "FAMILY",
-            "ALGORITHM",
-            "DRIVER",
-            "KEY",
-            "OPERATION",
-            "RESULT",
-            "ORIGIN",
-            "CALLS",
-            "BYTES",
-        ]
-    } else {
-        &[
-            "COMMAND",
-            "PID",
-            "ALGORITHM",
-            "KEY",
-            "OPERATION",
-            "RESULT",
-            "ORIGIN",
-            "CALLS",
-            "BYTES",
-        ]
-    };
-    columns.iter().map(|&column| column.to_owned()).collect()
+/// The names of `columns` and then those of the numbers.
+pub(super) fn head(columns: &[Column], numbers: &[&str]) -> Vec<String> {
+    let names = columns.iter().map(|column| column.head());
+    names
+        .chain(numbers.iter().copied())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Cells of a row, without process ID, calls and bytes.
-fn cells(row: &Calls, view: View) -> Vec<String> {
+fn cells(row: &Calls, columns: &[Column], view: View) -> Vec<String> {
     let softirq = row.context == "softirq";
-    let command = match &row.program {
-        Some(program) if view.wide && !softirq => program.clone(),
-        _ if view.all && !softirq => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
-        _ => command(row),
+    let cell = |column: &Column| match column {
+        Column::Command => match &row.program {
+            Some(program) if view.wide && !softirq => program.clone(),
+            _ if view.all && !softirq => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
+            _ => command(row),
+        },
+        Column::Thread if softirq => SOFTIRQ_CALLER.to_owned(),
+        Column::Thread => row.comm.clone().unwrap_or_else(|| "?".to_owned()),
+        Column::Uid if softirq => "-".to_owned(),
+        Column::Uid => row.uid.to_string(),
+        Column::Place => place(row),
+        Column::Family => row.family.clone(),
+        Column::Algorithm => row.algorithm.clone(),
+        Column::Driver => row.driver.clone().unwrap_or_else(|| "-".to_owned()),
+        Column::Key => key_bits(row),
+        Column::Operation => row.operation.clone(),
+        Column::Result => row.error.as_ref().unwrap_or(&row.result).clone(),
+        Column::Outcome => row.result.clone(),
+        Column::Layer => if row.is_outer() { "outer" } else { "inner" }.to_owned(),
+        Column::OriginKind => row.origin.clone().unwrap_or_else(|| "unknown".to_owned()),
+        Column::Origin => {
+            let origin = match (row.origin.as_deref(), &row.origin_function) {
+                (Some("other"), Some(function)) => format!("{function}()"),
+                (Some(origin), _) => origin.to_owned(),
+                (None, _) => "unknown".to_owned(),
+            };
+            origin + if row.is_outer() { "" } else { ", inner" }
+        }
     };
-    let algorithm = row.algorithm.clone();
-    let mut origin = match (row.origin.as_deref(), &row.origin_function) {
-        (Some("other"), Some(function)) => format!("{function}()"),
-        (Some(origin), _) => origin.to_owned(),
-        (None, _) => "unknown".to_owned(),
-    };
-    if !row.is_outer() {
-        origin.push_str(", inner");
-    }
-    let result = row.error.as_ref().unwrap_or(&row.result).clone();
-    let narrow = [key_bits(row), row.operation.clone(), result, origin];
-    let mut cells = vec![command];
-    if view.wide {
-        cells.push(if softirq {
-            "-".to_owned()
-        } else {
-            row.uid.to_string()
-        });
-        cells.push(place(row));
-        cells.push(row.family.clone());
-        cells.push(algorithm);
-        cells.push(row.driver.clone().unwrap_or_else(|| "-".to_owned()));
-    } else {
-        cells.push(algorithm);
-    }
-    cells.extend(narrow);
-    cells.iter().map(|cell| sanitize_cell(cell)).collect()
+    let cells = columns.iter().map(cell);
+    cells.map(|cell| sanitize_cell(&cell)).collect()
 }
 
 fn line(key: &Key, sum: &Sum) -> Vec<String> {
@@ -258,8 +308,8 @@ fn key_bits(row: &Calls) -> String {
     if keyed { "?" } else { "-" }.to_owned()
 }
 
-/// Lines with columns; the last two are numbers, whose ends line up.
-fn aligned(table: &[Vec<String>]) -> String {
+/// Lines with columns; the last `numbers` are numbers, whose ends line up.
+pub(super) fn aligned(table: &[Vec<String>], numbers: usize) -> String {
     let columns = table.iter().map(Vec::len).max().unwrap_or(0);
     let mut widths = vec![0usize; columns];
     for row in table {
@@ -271,7 +321,7 @@ fn aligned(table: &[Vec<String>]) -> String {
     for row in table {
         let mut line = String::from("  ");
         for (column, (cell, width)) in row.iter().zip(&widths).enumerate() {
-            if column + 2 >= columns {
+            if column + numbers >= columns {
                 let _ = write!(line, "{cell:>width$}  ");
             } else {
                 let _ = write!(line, "{cell:<width$}  ");

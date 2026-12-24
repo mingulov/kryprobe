@@ -73,11 +73,11 @@ fn workload_usage_refusals_exit_before_capture() {
         ),
         (
             vec!["kryprobe", "watch", "--system", "--filter-cgroup-id", "0"],
-            "refuses 0",
+            "is not a cgroup ID",
         ),
         (
             vec!["kryprobe", "report", "--system", "--filter-pod", "web"],
-            "until M2",
+            "there is --filter- with",
         ),
         (
             vec![

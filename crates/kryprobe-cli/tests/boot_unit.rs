@@ -243,11 +243,8 @@ fn boot_help_names_all_legs() {
         assert!(text.contains(word), "{text}");
     }
     let out = kryprobe().arg("--help").output().expect("spawn");
-    assert!(
-        String::from_utf8(out.stdout)
-            .expect("utf8")
-            .contains("boot capture|finalize|persist|units")
-    );
+    let text = String::from_utf8(out.stdout).expect("utf8");
+    assert!(text.contains("\n  boot  "), "{text}");
 }
 
 #[test]

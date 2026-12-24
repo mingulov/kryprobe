@@ -65,12 +65,12 @@ fn usage_error_shows_only_the_command_in_question() {
     assert_eq!(output.status.code(), Some(2));
     let text = stderr_of(&output);
     assert!(text.starts_with("report: --out needs a value\n"), "{text}");
-    assert!(text.contains("usage: kryprobe report FILE"), "{text}");
+    assert!(text.contains("\n       kryprobe report FILE"), "{text}");
     assert!(text.contains("kryprobe report --help"), "{text}");
-    assert!(!text.contains("commands:"), "{text}");
+    assert!(!text.contains("library-counts"), "{text}");
     // Without a known command, the list of commands is the answer.
     for args in [&[][..], &["frobnicate"][..]] {
-        assert!(stderr_of(&run(args)).contains("commands:"), "{args:?}");
+        assert!(stderr_of(&run(args)).contains("library-counts"), "{args:?}");
     }
 }
 
@@ -105,8 +105,8 @@ fn replay_names_a_format_it_does_not_know() {
     let file = scratch.path().join("newer.json");
     for (schema, document) in [
         (
-            "kryprobe.intervals/v2",
-            "{\"record\":\"start\",\"schema\":\"kryprobe.intervals/v2\"}\n{\"record\":\"end\"}\n",
+            "kryprobe.intervals/v3",
+            "{\"record\":\"start\",\"schema\":\"kryprobe.intervals/v3\"}\n{\"record\":\"end\"}\n",
         ),
         (
             "kryprobe.workload-report.v9",
@@ -126,13 +126,21 @@ fn replay_names_a_format_it_does_not_know() {
 /// `degraded: caps` alone does not say what to do.
 #[test]
 fn degraded_doctor_names_the_next_step() {
-    let output = run(&["doctor"]);
-    let stdout = stdout_of(&output);
-    let last = stdout.lines().last().expect("doctor prints");
-    if output.status.code() == Some(0) {
-        assert_eq!(last, "verdict: ready");
-    } else {
-        assert!(last.starts_with("next: "), "{stdout}");
+    for (args, verdict) in [
+        (&["doctor"][..], "ready: "),
+        (&["doctor", "-v"], "verdict: ready"),
+    ] {
+        let output = run(args);
+        let stdout = stdout_of(&output);
+        let wanted = if output.status.code() == Some(0) {
+            verdict
+        } else {
+            "next: "
+        };
+        assert!(
+            stdout.lines().any(|line| line.starts_with(wanted)),
+            "{stdout}"
+        );
     }
 }
 
@@ -246,7 +254,7 @@ fn btf_gate_predicate_case() {
 
 #[test]
 fn doctor_human_markers_case() {
-    let output = run(&["doctor"]);
+    let output = run(&["doctor", "--verbose"]);
     let stdout = stdout_of(&output);
     for name in PROBE_NAMES {
         assert!(
@@ -486,8 +494,6 @@ fn report_invalid_case() {
     assert!(!stderr_of(&output).is_empty());
     let output = run(&["report", dir.join("missing.jsonl").to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(2));
-    let output = run(&["report"]);
-    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
@@ -571,7 +577,8 @@ fn parser_globals_case() {
         args.command,
         CliCommand::Doctor {
             json: true,
-            versions: false
+            versions: false,
+            verbose: false
         }
     ));
     let args = parsed(&["kryprobe", "doctor", "--json"]).expect("command json");
@@ -579,7 +586,8 @@ fn parser_globals_case() {
         args.command,
         CliCommand::Doctor {
             json: true,
-            versions: false
+            versions: false,
+            verbose: false
         }
     ));
     let args = parsed(&["kryprobe", "doctor"]).expect("plain doctor");
@@ -587,7 +595,8 @@ fn parser_globals_case() {
         args.command,
         CliCommand::Doctor {
             json: false,
-            versions: false
+            versions: false,
+            verbose: false
         }
     ));
 }
@@ -1646,7 +1655,6 @@ fn check_bad_args_exit2_case() {
     let cases: Vec<Vec<&str>> = vec![
         vec!["check"],
         vec!["check", "--system"],
-        vec!["check", "--policy", &policy_arg],
         vec![
             "check",
             "--system",
@@ -1897,7 +1905,8 @@ fn check_live_clean_exit3_inconclusive_case() {
 fn parser_report_case() {
     let args = parsed(&["kryprobe", "report", "f.jsonl"]).expect("report");
     assert!(matches!(args.command, CliCommand::Report { .. }));
-    assert!(parsed(&["kryprobe", "report"]).is_err());
+    let args = parsed(&["kryprobe", "report"]).expect("a capture");
+    assert!(matches!(args.command, CliCommand::Capture(_)));
     assert!(parsed(&["kryprobe", "report", "a", "b"]).is_err());
     assert!(parsed(&["kryprobe"]).is_err());
     assert!(parsed(&["kryprobe", "--bogus"]).is_err());
