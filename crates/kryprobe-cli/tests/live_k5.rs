@@ -1417,7 +1417,11 @@ fn setcap_roundtrip_unpriv() {
         .collect();
     let end = records.last().expect("records");
     assert_eq!(end["record"], "end");
-    let expected = if end["complete"] == true { 0 } else { 3 };
+    let expected = if end["incomplete_intervals"] == 0 {
+        0
+    } else {
+        3
+    };
     assert_eq!(output.status.code(), Some(expected), "exit code follows");
     let hashes: u64 = (records.iter())
         .filter(|record| {

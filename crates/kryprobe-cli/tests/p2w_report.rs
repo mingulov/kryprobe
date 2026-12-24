@@ -3442,7 +3442,7 @@ fn p2w_ungated_control() {
                 "--format",
                 "jsonl",
             ],
-            "--require-ready needs --format human",
+            "--require-ready cannot be combined with --format jsonl",
         ),
     ] {
         let binary = BinaryChild::spawn(&argv);

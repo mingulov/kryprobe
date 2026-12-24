@@ -3,7 +3,7 @@
 
 use kryprobe_testkit::assert_golden;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 #[path = "support/api_return.rs"]
 mod api_return;
@@ -1292,33 +1292,49 @@ fn lane_ready(name: &str) -> bool {
     true
 }
 
-/// Positive-control traffic, gated on the session sensor fully
-/// attached (9 links, single sensor — one session
-/// per K4 graded gates) — deterministic, no sleep-guessing.
-fn spawn_traffic() -> std::thread::JoinHandle<()> {
-    std::thread::spawn(|| {
-        let start = std::time::Instant::now();
-        loop {
-            if kryprobe_testkit::links::Hooked::now().is_some_and(|hooked| hooked.count() >= 9) {
-                break;
-            }
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(60),
-                "sensors attach within 60s (links: {:?})",
-                kryprobe_testkit::links::Hooked::now()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let sk =
-            kryprobe_testkit::alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
-        assert_eq!((sk.enc, sk.dec), (20, 20), "skcipher positive control");
-        let single = kryprobe_testkit::alg_fixture::hash_digest("sha512", 8).expect("hash");
-        assert_eq!((single.digests, single.digest_len), (8, 64), "hash control");
-        let aead = kryprobe_testkit::alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead");
-        assert_eq!((aead.enc, aead.dec), (10, 10), "aead control");
-        kryprobe_testkit::alg_fixture::aead_decrypt_bad_tag("gcm(aes)")
-            .expect("bad-tag decrypt must EBADMSG");
-    })
+/// Runs a capture and makes `traffic` while it counts. The program itself
+/// says when that begins.
+fn capture_with(args: &[&str], traffic: impl FnOnce()) -> Output {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = Command::new(kryprobe())
+        .args(args)
+        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kryprobe");
+    let mut stdout = child.stdout.take().expect("piped");
+    let stdout = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).expect("read stdout");
+        bytes
+    });
+    let mut messages = BufReader::new(child.stderr.take().expect("piped"));
+    let mut stderr = String::new();
+    let counts = |line: &str| line.contains(": capturing") || line.contains(": attached;");
+    while !stderr.lines().last().is_some_and(counts) {
+        let read = messages.read_line(&mut stderr).expect("read stderr");
+        assert!(read > 0, "the capture began: {stderr}");
+    }
+    traffic();
+    messages.read_to_string(&mut stderr).expect("read stderr");
+    Output {
+        status: child.wait().expect("wait for kryprobe"),
+        stdout: stdout.join().expect("stdout reader"),
+        stderr: stderr.into_bytes(),
+    }
+}
+
+/// Traffic of a known size.
+fn traffic() {
+    use kryprobe_testkit::alg_fixture;
+    let sk = alg_fixture::skcipher_roundtrip("cbc(aes)", 20).expect("skcipher");
+    assert_eq!((sk.enc, sk.dec), (20, 20), "skcipher positive control");
+    let single = alg_fixture::hash_digest("sha512", 8).expect("hash");
+    assert_eq!((single.digests, single.digest_len), (8, 64), "hash control");
+    let aead = alg_fixture::aead_roundtrip("gcm(aes)", 10).expect("aead");
+    assert_eq!((aead.enc, aead.dec), (10, 10), "aead control");
+    alg_fixture::aead_decrypt_bad_tag("gcm(aes)").expect("bad-tag decrypt must EBADMSG");
 }
 
 #[test]
@@ -1334,22 +1350,16 @@ fn watch_live_proves_traffic_case() {
         );
         return;
     }
-    let traffic = spawn_traffic();
-    let output = Command::new(kryprobe())
-        .args(["watch", "--system", "--duration", "2"])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe watch");
-    traffic.join().expect("traffic joins");
+    let output = capture_with(&["watch", "--system", "--duration", "2"], traffic);
     let stdout = stdout_of(&output);
     for marker in ["cbc(aes)", "gcm(aes)", "sha512", "COMMAND"] {
         assert!(stdout.contains(marker), "missing {marker}: {stdout}");
     }
     // The exit code says the same as the text.
-    let whole = stdout.contains("calls, nothing is missing");
+    let incomplete = stdout.contains("  missing: ");
     assert_eq!(
         output.status.code(),
-        Some(if whole { 0 } else { 3 }),
+        Some(if incomplete { 3 } else { 0 }),
         "stdout: {stdout}, stderr: {}",
         stderr_of(&output)
     );
@@ -1368,13 +1378,10 @@ fn report_live_proves_json_case() {
         );
         return;
     }
-    let traffic = spawn_traffic();
-    let output = Command::new(kryprobe())
-        .args(["report", "--system", "--duration", "2", "--format", "json"])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe report");
-    traffic.join().expect("traffic joins");
+    let output = capture_with(
+        &["report", "--system", "--duration", "2", "--format", "json"],
+        traffic,
+    );
     assert_eq!(
         output.status.code(),
         Some(3),
@@ -1417,9 +1424,8 @@ fn report_live_proves_json_case() {
     let scratch = scratch("report-out");
     let dir = scratch.path();
     let file = dir.join("report.json");
-    let traffic = spawn_traffic();
-    let output = Command::new(kryprobe())
-        .args([
+    let output = capture_with(
+        &[
             "report",
             "--system",
             "--duration",
@@ -1428,11 +1434,9 @@ fn report_live_proves_json_case() {
             "json",
             "--out",
             file.to_str().expect("utf-8 tmp"),
-        ])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe report --out");
-    traffic.join().expect("traffic joins");
+        ],
+        traffic,
+    );
     assert_eq!(
         output.status.code(),
         Some(3),
@@ -1721,39 +1725,6 @@ fn select_violation_trigger(md5_binds: bool, sha256_binds: bool) -> ViolationTri
     }
 }
 
-/// Hash positive-control traffic, gated on the session sensor fully
-/// attached (the `spawn_traffic` 9-true-link idiom). The algorithm is
-/// the [`select_violation_trigger`] pick; failure messages name it
-/// (md5 renders byte-identical to the historical messages).
-fn spawn_hash_traffic(
-    algorithm: &'static str,
-    ops: u64,
-    digest_len: usize,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        loop {
-            if kryprobe_testkit::links::Hooked::now().is_some_and(|hooked| hooked.count() >= 9) {
-                break;
-            }
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(60),
-                "sensors attach within 60s (links: {:?})",
-                kryprobe_testkit::links::Hooked::now()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let control = format!("{algorithm} control");
-        let got =
-            kryprobe_testkit::alg_fixture::hash_digest(algorithm, ops).expect(control.as_str());
-        assert_eq!(
-            (got.digests, got.digest_len),
-            (ops, digest_len),
-            "{control}"
-        );
-    })
-}
-
 #[test]
 #[ignore = "BPF lane: run under sudo with the lane lock + lease"]
 fn check_live_violation_exit10_case() {
@@ -1788,20 +1759,23 @@ fn check_live_violation_exit10_case() {
             alg = trigger.alg,
         ),
     );
-    let traffic = spawn_hash_traffic(trigger.alg, trigger.ops, trigger.digest_len);
-    let output = Command::new(kryprobe())
-        .args([
+    let traffic = || {
+        let got = kryprobe_testkit::alg_fixture::hash_digest(trigger.alg, trigger.ops);
+        let got = got.unwrap_or_else(|err| panic!("{} control: {err}", trigger.alg));
+        let wanted = (trigger.ops, trigger.digest_len);
+        assert_eq!((got.digests, got.digest_len), wanted, "{}", trigger.alg);
+    };
+    let output = capture_with(
+        &[
             "check",
             "--system",
             "--duration",
             "2",
             "--policy",
             policy.to_str().expect("utf-8 tmp"),
-        ])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe check");
-    traffic.join().expect("traffic joins");
+        ],
+        traffic,
+    );
     assert_eq!(
         output.status.code(),
         Some(10),
@@ -1869,20 +1843,17 @@ fn check_live_clean_exit3_inconclusive_case() {
     let scratch = check_scratch("live-0");
     let dir = scratch.path();
     let policy = write_policy(dir, clean_policy_text());
-    let traffic = spawn_traffic();
-    let output = Command::new(kryprobe())
-        .args([
+    let output = capture_with(
+        &[
             "check",
             "--system",
             "--duration",
             "2",
             "--policy",
             policy.to_str().expect("utf-8 tmp"),
-        ])
-        .env("KRYPROBE_BPF_DIR", kcrypto_object_path())
-        .output()
-        .expect("spawn kryprobe check");
-    traffic.join().expect("traffic joins");
+        ],
+        traffic,
+    );
     assert_eq!(
         output.status.code(),
         Some(3),
