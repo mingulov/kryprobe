@@ -271,7 +271,7 @@ jobs:
         # Pinned: actions/checkout v4.2.2 (release pipelines pin actions).
         # The verifier below runs from this trusted checkout at the resolved
         # full tooling SHA, never from the tag tree or the dispatch default.
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ steps.tooling.outputs.tooling_sha }}
           path: tools
@@ -280,7 +280,7 @@ jobs:
       - name: checkout tag ci.yml
         # The required lane set comes from the tag tree's own ci.yml: each
         # tag is gated on the lanes its own tree ran. Sparse: one file.
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ steps.resolve.outputs.peel }}
           path: tagci
@@ -376,7 +376,7 @@ jobs:
         # Pinned: actions/checkout v4.2.2 (release pipelines pin actions).
         # Full history: the pins-descendant gate diffs the pins commit
         # against the tag peel.
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.TAG }}
           path: src
@@ -395,7 +395,7 @@ jobs:
         # into main history before the verifier ran, and the steps below
         # assert HEAD equals that same SHA, so no second ancestry fetch
         # runs here.
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.TOOLING_SHA }}
           path: tools
