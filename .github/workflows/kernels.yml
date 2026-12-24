@@ -8,6 +8,10 @@ name: kernels
 on:
   pull_request:
     paths:
+      # A release changes the version in it.
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "crates/bpf-kcrypto/**"
       - "crates/kryprobe-abi/**"
       - "crates/kryprobe-bpf-shared/**"

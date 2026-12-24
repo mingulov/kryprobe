@@ -137,7 +137,7 @@ jobs:
   # A real boot of a computer that records it from the initramfs on. Only for
   # releases: it loads an image of 500 MB that is not ours.
   boot:
-    if: startsWith(github.head_ref, 'release/')
+    if: startsWith(github.head_ref, 'release/') || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch')
     needs: qualify
     runs-on: ubuntu-latest
     timeout-minutes: 30

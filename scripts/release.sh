@@ -9,7 +9,6 @@ set -eu
 version=${1:?usage: release.sh VERSION}
 tag=v$version
 cd "$(dirname "$0")/.."
-work=$PWD/target/release-$version
 
 fail() { echo "release.sh: $*" >&2; exit 1; }
 
@@ -20,6 +19,8 @@ commit=$(git rev-parse FETCH_HEAD)
 grep -Fxq "version = \"$version\"" Cargo.toml || fail "Cargo.toml has another version"
 [ "$(gh run list -w ci.yml -c "$commit" -s success --json databaseId --jq length)" -gt 0 ] ||
     fail "the checks (ci) of $commit are not green"
+# Files of an older commit are of no use.
+work=$PWD/target/release-$version-$commit
 mkdir -p "$work"
 python3 -B scripts/release-notes.py "$version" >"$work/notes.md"
 
@@ -41,6 +42,11 @@ finished() {
     gh run watch "$run" --exit-status --interval 30 >/dev/null || fail "run $run failed"
 }
 
+# The pull request can have tested fewer kernels.
+if [ ! -e "$work/tested" ]; then
+    finished kernels.yml main -f kernels=listed
+    touch "$work/tested"
+fi
 if [ ! -e "$work/built" ]; then
     finished portable.yml main
     gh run download "$run" -n kryprobe-x86_64-candidate -D "$work/files"

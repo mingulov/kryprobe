@@ -84,8 +84,8 @@ number `ABI_VERSION` between them, and it must be equal.
    `CHANGELOG.md`.
 2. Open a pull request from a branch `release/vX.Y.Z`: that tests all kernels, not only three. Merge it when
    everything is green, also the checks that are not required, and wait for the run of `ci` on `main`.
-3. `scripts/release.sh X.Y.Z` makes the tag and a draft with all files. GitHub builds them twice, and both
-   must be the same.
+3. `scripts/release.sh X.Y.Z` tests all kernels and a boot, and makes the tag and a draft with all files.
+   GitHub builds them twice, and both must be the same.
 4. Read the draft and publish it. Never move a published tag.
 
 **When only dependencies or tools changed,** that is all. A new Rust version is such a change; new style rules
