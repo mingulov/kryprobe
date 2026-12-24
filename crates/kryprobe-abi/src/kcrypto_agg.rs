@@ -88,12 +88,12 @@ pub const KRES_UNOBSERVED: u8 = 3;
 pub const KCTX_PROC: u8 = 0;
 /// Context: kernel thread (`task_struct.flags & PF_KTHREAD`).
 pub const KCTX_KTHREAD: u8 = 1;
-/// Context: softirq. NEVER written by the BPF (no stable in-BPF softirq
-/// detector: task flags only distinguish kthreads; preempt-count reads
-/// are kernel-version-fragile) — the privileged suite pins the bucket at
-/// zero. Softirq-context executions misattribute to `PROC`/`KTHREAD`
-/// (known limitation, same root as the K0 P4 unproven-async gap).
+/// Context: softirq, for example the work for received packets. The task that
+/// seems to run has only been interrupted, so the row names no process
+/// (tgid 0), no user ([`NO_USER`]) and no cgroup (0).
 pub const KCTX_SOFTIRQ: u8 = 2;
+/// User of a call that belongs to no process: the kernel's own "no user".
+pub const NO_USER: u32 = u32::MAX;
 /// Context: unknown — `bpf_get_current_task` failed (essentially never;
 /// the read has no realistic failure mode, so the privileged suite does
 /// not zero-pin this bucket, it just folds it into the totals).
@@ -166,8 +166,10 @@ pub const KPROG_AEADDEC_LEN: u32 = 20;
 /// attach-if-present, gated on the proven `crypto_rng.base`
 /// first-member link).
 pub const KPROG_RNGRESET: u32 = 21;
+/// `crypto_shash_tfm_digest` exit (route hook).
+pub const KPROG_TFMDIGEST: u32 = 22;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 22;
+pub const N_KPROGS: u32 = 23;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).

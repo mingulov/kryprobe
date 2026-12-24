@@ -4,26 +4,21 @@
 
 Run after `cargo vendor --locked --sync` for both BPF manifests. The
 four Aya packages omit their MIT license file from the crate tarballs;
-the matching text is stored in license-texts/aya-mit.txt with its
-source commit and hash checked below. Review the resulting README and
+the text of their project is stored in license-texts/aya-mit.txt. Review the resulting README and
 files before pinning the source-stage archive.
 """
 
 import argparse
 import hashlib
-import json
 import re
 import shutil
 import sys
 import tomllib
 from pathlib import Path
 
-AYA_COMMITS = {
-    ("aya-build", "0.2.0"): "302985c72850cd9a8f1d791a11d247a4fbe1c5b1",
-    ("aya-ebpf", "0.2.1"): "773ca715385b97eb0c26a581b53246c0c4306959",
-    ("aya-ebpf-bindings", "0.2.0"): "302985c72850cd9a8f1d791a11d247a4fbe1c5b1",
-    ("aya-ebpf-macros", "0.2.0"): "302985c72850cd9a8f1d791a11d247a4fbe1c5b1",
-}
+# These packages have no license file. They declare the license of their project.
+AYA_CRATES = {"aya-build", "aya-ebpf", "aya-ebpf-bindings", "aya-ebpf-macros"}
+AYA_PACKAGE = {"license": "MIT OR Apache-2.0", "repository": "https://github.com/aya-rs/aya"}
 AYA_TEXT = Path(__file__).with_name("license-texts") / "aya-mit.txt"
 AYA_SHA256 = "71f5b27660dcd9b566402a9fb724b04453d6da50a46c5e165c32147b2405a5cb"
 NOTICE_NAME = re.compile(r"(?:LICENSE|COPYING|COPYRIGHT|NOTICE)(?:[-.].*)?\Z", re.I)
@@ -44,8 +39,8 @@ def generate(vendor, out):
         raise ValueError("bundled Aya MIT notice differs from reviewed bytes")
     table = ["# Dependency notices", "", "Generated from the exact vendored crate packages.",
              "Each package's original notice files are copied below. The four Aya",
-             "packages lacking a shipped license file use the matching MIT text",
-             "from their recorded VCS commits; r-efi carries its MIT text in AUTHORS.",
+             "packages lacking a shipped license file use the MIT text of their",
+             "project; r-efi carries its MIT text in AUTHORS.",
              "", "| Crate | Version | Declared license |", "|---|---|---|"]
     for crate in crates:
         package = tomllib.loads((crate / "Cargo.toml").read_text())["package"]
@@ -64,10 +59,9 @@ def generate(vendor, out):
                     raise ValueError("crate notice is not a regular file")
                 shutil.copyfile(item, dest / item.name)
                 found += 1
-        if not found and (name, version) in AYA_COMMITS:
-            vcs = json.loads((crate / ".cargo_vcs_info.json").read_text())
-            if vcs.get("git", {}).get("sha1") != AYA_COMMITS[(name, version)]:
-                raise ValueError("Aya crate VCS commit differs from recovered license")
+        if not found and name in AYA_CRATES:
+            if any(package.get(key) != value for key, value in AYA_PACKAGE.items()):
+                raise ValueError(f"{name} does not declare the license of the Aya project")
             shutil.copyfile(AYA_TEXT, dest / "LICENSE-MIT")
             found += 1
         if not found and name == "r-efi":

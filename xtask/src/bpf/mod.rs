@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! xtask BPF lanes: `build --bpf` and `test bpf` (T7 split).
 
+pub(crate) mod stack;
 pub(crate) mod strip;
 
 use crate::channel_from_file;
@@ -184,8 +185,35 @@ fn build_bpf_inner(rows: &[(&str, &str, &str, Strip)]) -> i32 {
         if code != 0 {
             return code;
         }
+        let object = root.join("target/kryprobe-bpf").join(out);
+        if let Err(reason) = check_stack(&object) {
+            eprintln!("xtask build --bpf: {}: {reason}", object.display());
+            return 1;
+        }
     }
     0
+}
+
+/// No program of `object` may come near the limit of the kernel.
+fn check_stack(object: &std::path::Path) -> Result<(), String> {
+    let bytes = fs::read(object).map_err(|e| e.to_string())?;
+    let functions = stack::stack_use(&bytes)?;
+    if let Some((name, used)) = functions.first() {
+        println!("  stack: at most {used} of 512 bytes ({name})");
+    }
+    let too_much: Vec<&str> = functions
+        .iter()
+        .filter(|(_, used)| *used > stack::ALLOWED)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if too_much.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "more than {} bytes of stack in {}",
+        stack::ALLOWED,
+        too_much.join(", ")
+    ))
 }
 
 /// Lint budget (BP-M1): fmt is instant; clippy cold-compiles under

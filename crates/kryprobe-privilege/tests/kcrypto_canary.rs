@@ -1020,11 +1020,11 @@ fn configured_entry_writes_kcfg_from_resolver() {
     // tables): configured points ride the staged per-program
     // statuses, and the twins share their mains' BTF ids with
     // no symbol-table row (`KCRYPTO_TWIN_SECTIONS`), so
-    // 22 = 9 + 11 + 2 — the symbol tables alone sum to 20.
+    // 23 = 9 + 12 + 2 — the symbol tables alone sum to 21.
     assert_eq!(
         points.len(),
-        22,
-        "the matrix is 9 core + 11 route + 2 AEAD twins = 22 programs"
+        23,
+        "the matrix is 9 core + 12 route + 2 AEAD twins = 23 programs"
     );
     // R2-m3: exact identity sets BEFORE outcome checks — duplicates
     // rejected first (a duplicate must never substitute for an
@@ -1039,9 +1039,12 @@ fn configured_entry_writes_kcfg_from_resolver() {
         "no duplicate point may substitute for an omitted one"
     );
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
+    // The `kprobe.session` form of each hook, and the programs for the start of
+    // a call, belong to one of these.
     let object_programs: HashSet<&str> = parsed
         .programs
         .iter()
+        .filter(|prog| prog.section.starts_with("fexit/"))
         .map(|prog| prog.name.as_str())
         .collect();
     let route_names: HashSet<&str> = unique

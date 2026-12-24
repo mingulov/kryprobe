@@ -27,9 +27,11 @@
 //! statistics itself). Misses need no enabling (verified on 7.0.14:
 //! I-NC64 leg0, M > 0 with stats off).
 
+use crate::attach::OwnedLink;
+use crate::bpfloader::parse::{FEXIT_PREFIX, SESSION_PREFIX};
 use crate::bpfloader::parse_kcrypto_object;
 use crate::fd::OwnedFd;
-use crate::probe::bpf_sys::{BPF_PROG_TYPE_TRACING, obj_get_info};
+use crate::probe::bpf_sys::{BPF_PROG_TYPE_KPROBE, BPF_PROG_TYPE_TRACING, obj_get_info};
 use std::collections::{HashMap, HashSet};
 
 // Pinned 7.0 `bpf_prog_info` UAPI layout (independently verified by
@@ -262,16 +264,27 @@ fn read_stats_enabled() -> Option<bool> {
 /// a short report refuses, never reads past it). Sections resolve
 /// through the configure-time table; an unresolvable name refuses
 /// (never a guessed label).
+///
+/// A `kprobe.session` program has two such counters: one of its own, and one
+/// of its link for calls that the kernel had no room to follow.
+///
+/// `starts` has the programs for the start of a call, by the name of their hook:
+/// when one is skipped, the same digest can count twice.
 pub fn snapshot_agg_misses(
     progs: &[(String, OwnedFd)],
+    starts: &[(String, OwnedFd)],
+    links: &[(String, OwnedLink)],
     sections: &HashMap<String, String>,
 ) -> Result<Vec<AggProgMissAbs>, MissError> {
     let stats_enabled = read_stats_enabled();
-    let mut out = Vec::with_capacity(progs.len());
-    for (name, fd) in progs {
+    let mut out = Vec::with_capacity(progs.len() + starts.len());
+    let progs = progs.iter().map(|prog| (prog, FEXIT_PREFIX));
+    let starts = starts.iter().map(|prog| (prog, "fentry/"));
+    for ((name, fd), kind) in progs.chain(starts) {
         let section = sections
             .get(name)
-            .ok_or_else(|| MissError::Unlabeled { name: name.clone() })?;
+            .ok_or_else(|| MissError::Unlabeled { name: name.clone() })?
+            .replacen(FEXIT_PREFIX, kind, 1);
         let stage = format!("prog {section}");
         let mut buf = [0u8; INFO_BUF];
         let got = obj_get_info(fd.as_raw_fd(), &mut buf).map_err(|errno| MissError::GetInfo {
@@ -285,21 +298,47 @@ pub fn snapshot_agg_misses(
                 want: PROG_MISS_PREFIX,
             });
         }
-        if u32le(&buf, 0) != BPF_PROG_TYPE_TRACING {
-            return Err(MissError::WrongType {
-                stage,
-                got: u32le(&buf, 0),
-            });
-        }
+        let (section, link_misses) = match u32le(&buf, 0) {
+            BPF_PROG_TYPE_TRACING => (section, 0),
+            BPF_PROG_TYPE_KPROBE => (
+                section.replacen(FEXIT_PREFIX, SESSION_PREFIX, 1),
+                match links.iter().find(|(linked, _)| linked == name) {
+                    Some((_, link)) => link_misses(link, &stage)?,
+                    None => 0,
+                },
+            ),
+            got => return Err(MissError::WrongType { stage, got }),
+        };
         out.push(AggProgMissAbs {
-            section: section.clone(),
+            section,
             program_id: u32le(&buf, PROG_ID_OFF),
-            misses: u64le(&buf, RECURSION_MISSES_OFF),
+            misses: u64le(&buf, RECURSION_MISSES_OFF).saturating_add(link_misses),
             run_cnt: u64le(&buf, RUN_CNT_OFF),
             stats_enabled,
         });
     }
     Ok(out)
+}
+
+/// `kprobe_multi.missed` of `struct bpf_link_info`, behind the 16 bytes that
+/// all links have, an address and two numbers.
+const LINK_MISSED_OFF: usize = 32;
+
+fn link_misses(link: &OwnedLink, stage: &str) -> Result<u64, MissError> {
+    let mut buf = [0u8; INFO_BUF];
+    let got = obj_get_info(link.as_raw_fd(), &mut buf).map_err(|errno| MissError::GetInfo {
+        stage: format!("link of {stage}"),
+        errno,
+    })?;
+    let want = (LINK_MISSED_OFF + 8) as u32;
+    if got < want {
+        return Err(MissError::InfoShort {
+            stage: format!("link of {stage}"),
+            got,
+            want,
+        });
+    }
+    Ok(u64le(&buf, LINK_MISSED_OFF))
 }
 
 /// Join baseline and current miss absolutes by (`section`,
@@ -598,9 +637,14 @@ mod tests {
             "kcrypto_skenc".to_owned(),
             "fexit/crypto_skcipher_encrypt".to_owned(),
         );
-        let err = snapshot_agg_misses(&[("kcrypto_skenc".to_owned(), fd)], &table)
-            .expect_err("bad fd refuses");
-        assert!(matches!(err, MissError::GetInfo { .. }), "{err:?}");
+        let progs = [("kcrypto_skenc".to_owned(), fd)];
+        for (progs, starts, kind) in [(&progs[..], &[][..], "fexit"), (&[], &progs, "fentry")] {
+            let err = snapshot_agg_misses(progs, starts, &[], &table).expect_err("bad fd refuses");
+            let MissError::GetInfo { stage, .. } = &err else {
+                panic!("{err:?}");
+            };
+            assert_eq!(*stage, format!("prog {kind}/crypto_skcipher_encrypt"));
+        }
     }
 
     #[test]
@@ -612,7 +656,7 @@ mod tests {
         // SAFETY: ownership transfers from File exactly once.
         let fd = unsafe { crate::fd::OwnedFd::from_raw_fd(file.into_raw_fd()) };
         let table = HashMap::new();
-        let err = snapshot_agg_misses(&[("mystery".to_owned(), fd)], &table)
+        let err = snapshot_agg_misses(&[("mystery".to_owned(), fd)], &[], &[], &table)
             .expect_err("unlabeled refuses");
         assert!(matches!(err, MissError::Unlabeled { .. }), "{err:?}");
     }

@@ -20,7 +20,7 @@
 //!
 //! ```sh
 //! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E ./target/debug/deps/canary_gate-<hash> canary_gate_idle --exact --nocapture'"
+//!   'sudo -E <path of canary_gate, printed by cargo test --no-run> canary_gate_idle --exact --nocapture'"
 //! ```
 
 use std::io::Write;

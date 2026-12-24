@@ -24,11 +24,11 @@
 //! missing. The C3 re-verification needs only BTF and runs everywhere.
 
 use kryprobe_abi::kcrypto_agg::{
-    KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT, KCTL_OVERFLOW, KCTX_PROC, KCTX_SOFTIRQ,
-    KConfig, KCtl, KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
-    KOP_ALLOC, KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_UPDATE, KQSKIP_SLOTS,
-    KRES_ERR, KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes,
-    kcrypto_ident_hash, kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
+    KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT, KCTL_OVERFLOW, KCTX_PROC, KConfig, KCtl,
+    KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_SHASH, KFAM_SK, KIDN_DROPS, KOP_ALLOC,
+    KOP_DEC, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_UPDATE, KQSKIP_SLOTS, KRES_ERR,
+    KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash,
+    kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
 };
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::authority::AttachAuthority;
@@ -313,8 +313,8 @@ impl Sensor {
         // `fexit/crypto_aead_{encrypt,decrypt}_len` sections).
         // The twins share their mains' BTF ids and have no
         // symbol-table row (`KCRYPTO_TWIN_SECTIONS`):
-        // 22 = 9 + 11 + 2.
-        assert_eq!(statuses.len(), 22);
+        // 23 = 9 + 12 + 2.
+        assert_eq!(statuses.len(), 23);
         // Refused points degrade like production (tier-1 MAJOR): an
         // entry is never silently Missing (entries were supplied),
         // and refused programs record loudly for the per-test load
@@ -773,7 +773,7 @@ fn core_buckets_partition_live_btf() {
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 22,
+        KTOT_SLOTS, 23,
         "KTOT per-program slot count drifted; update dump_ktot"
     );
 }
@@ -1424,18 +1424,12 @@ fn assert_conservation(rows: &[AggRow], what: &str) {
     }
 }
 
-/// C4/C6/C7 honest zeros: `lat` all zero, no softirq rows, only
-/// IDENT/OVERFLOW kinds on the ring.
+/// C4/C6 honest zeros: `lat` all zero, only IDENT/OVERFLOW kinds on the ring.
 fn assert_honest_zeros(rows: &[AggRow], ring: &[KCtl], what: &str) {
     for row in rows {
         assert_eq!(
             row.val.lat, [0; 8],
             "{what}: lat nonzero on fam={} op={} alg={:?}",
-            row.fam, row.op, row.alg
-        );
-        assert_ne!(
-            row.ctx, KCTX_SOFTIRQ,
-            "{what}: softirq row exists (fam={} op={} alg={:?})",
             row.fam, row.op, row.alg
         );
     }

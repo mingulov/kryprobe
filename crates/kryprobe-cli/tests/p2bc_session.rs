@@ -22,7 +22,7 @@
 //! ```sh
 //! WS=/home/user/src/m/kryprobe-ws/.worktrees/kcrypto-v050-p2bc
 //! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E $WS/target/debug/deps/p2bc_session-* p2bc_happy_v1_v4 --exact --nocapture --ignored'"
+//!   'sudo -E <path of p2bc_session, printed by cargo test --no-run> p2bc_happy_v1_v4 --exact --nocapture --ignored'"
 //! ```
 //!
 //! Env: `P2BC_SECS` (happy-leg window, default 8), `P2BC_OUT`

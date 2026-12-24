@@ -1,3 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+# The only place that names the version of the compiler. `rustup toolchain install`
+# installs all of this.
 [toolchain]
-channel = "1.98.0"
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-unknown-linux-musl"]

@@ -14,7 +14,7 @@
 //!
 //! K1 adds a second, independent load path for fexit/kcrypto objects
 //! ([`parse_kcrypto_object`], [`load_kcrypto`]): `fexit/*` sections,
-//! 1..=22 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
+//! 1..=47 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
 //! `TRACING`/`FEXIT` loads with per-prog `attach_btf_id` (R1), and a
 //! dot-free pin gate (R3). The spine path above is byte-identical.
 
@@ -25,7 +25,7 @@ pub mod parse;
 pub(crate) mod progload;
 
 pub use instantiate::{
-    CallbackLoad, check_pin_name, load_kcrypto, load_kcrypto_sized, load_lifecycle, pin_fd,
+    CallbackLoad, check_pin_name, load_kcrypto, load_kcrypto_as, load_lifecycle, pin_fd,
 };
 pub use parse::{
     BpfInsn, MapReloc, ParsedKcrypto, ParsedSpine, insns_to_bytes, parse_kcrypto_object,
@@ -33,6 +33,7 @@ pub use parse::{
 };
 
 use crate::fd::OwnedFd;
+use crate::probe_kind::ProbeKind;
 use kryprobe_abi::kcrypto_agg::{
     KAGG_MAX_ENTRIES, KATTRLOSS_SLOTS, KDROPS_SLOTS, KQSKIP_SLOTS, KTOT_SLOTS,
 };
@@ -208,6 +209,42 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             key_size: 8,
             value_size: 32,
             max_entries: KAGG_MAX_ENTRIES,
+        },
+    ),
+    (
+        "KCALL",
+        MapDims {
+            map_type: 1,
+            key_size: 8,
+            value_size: 16,
+            max_entries: 16_384,
+        },
+    ),
+    (
+        "KOUTER",
+        MapDims {
+            map_type: 1,
+            key_size: 8,
+            value_size: 8,
+            max_entries: 4096,
+        },
+    ),
+    (
+        "KFAILED",
+        MapDims {
+            map_type: 2,
+            key_size: 4,
+            value_size: 8,
+            max_entries: 1,
+        },
+    ),
+    (
+        "KZERO",
+        MapDims {
+            map_type: 2,
+            key_size: 4,
+            value_size: 120,
+            max_entries: 1,
         },
     ),
     (
@@ -564,6 +601,13 @@ pub struct LoadedKcrypto {
     pub maps: KcryptoMaps,
     /// Loaded programs as (name, handle) pairs.
     pub progs: Vec<(String, OwnedFd)>,
+    /// The kernel function of each program in `progs`, in the same order.
+    pub symbols: Vec<String>,
+    /// Programs that run when a call starts, with the name of their hook's
+    /// program. Only in the trampoline form: a session program does both.
+    pub starts: Vec<(String, OwnedFd)>,
+    /// The form in which all programs were loaded.
+    pub kind: ProbeKind,
 }
 
 /// Loaded lifecycle maps, by T06 profile name.

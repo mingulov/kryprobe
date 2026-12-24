@@ -4,9 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Observed execution kind. `Softirq` mirrors `KCTX_SOFTIRQ`: reserved,
-/// never written by BPF (no stable in-BPF detector); softirq executions
-/// misattribute to proc/kthread (known K5 limitation, carried forward).
+/// Observed execution kind. A softirq execution names no process: the task
+/// that seems to run has only been interrupted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionKind {

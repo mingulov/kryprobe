@@ -22,6 +22,7 @@ use kryprobe_privilege::btf_resolve::{
     load_kcrypto_configured, resolve_hook_coverage, route_symbol_for_program,
 };
 use kryprobe_privilege::probe::{ProbeOutcome, ProbeRow};
+use kryprobe_privilege::probe_kind::{ProbeKind, choose, pausing_is_optional, read_facts};
 use kryprobe_privilege::run_probe_matrix;
 use std::io::Write;
 
@@ -88,10 +89,14 @@ fn symbols_outcome(core: usize, route: usize) -> ProbeOutcome {
 
 /// What to do about the first missing part. The parts are listed in the
 /// order in which they have to be solved.
-fn next_step(missing: &str) -> Option<&'static str> {
-    Some(match missing {
+fn next_step(missing: &str) -> Option<String> {
+    if let Some(obstacle) = crate::obstacles::find() {
+        return Some(obstacle);
+    }
+    let step = match missing {
         "symbols" => {
-            "this kernel lacks functions that KryProbe observes; see 'probe kcrypto_core' above"
+            "KryProbe cannot observe all of its main functions on this kernel, because they or \
+             their type data are missing or unclear; see 'probe kcrypto_core' above"
         }
         "caps" => {
             "a live capture needs privileges: run it as root, or run \
@@ -101,7 +106,8 @@ fn next_step(missing: &str) -> Option<&'static str> {
         "attach" => "the kernel refused the probes; see 'probe kcrypto_attach' above",
         "object" => "a sensor file is missing or damaged: install KryProbe again",
         _ => return None,
-    })
+    };
+    Some(step.to_owned())
 }
 
 /// Attach privilege: tracing links need CAP_BPF (or CAP_SYS_ADMIN).
@@ -583,7 +589,7 @@ fn attach_pass_detail(points: &[ConfiguredPoint], coverage: Option<&HookCoverage
         }
     }
     if !no_btf.is_empty() {
-        gaps.push(format!("no BTF for: {}", no_btf.join(", ")));
+        gaps.push(format!("not in this kernel: {}", no_btf.join(", ")));
     }
     gaps.extend(unattached);
     detail.push_str(&format!("; {}", gaps.join("; ")));
@@ -618,6 +624,8 @@ struct AttachProbe {
     row: ProbeRow,
     object_ok: bool,
     proven: bool,
+    /// The kind of probe that was attached.
+    kind: Option<ProbeKind>,
 }
 
 /// Real load + attach + RAII drop when privileged; skips otherwise.
@@ -638,6 +646,7 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
             },
             object_ok: false,
             proven: false,
+            kind: None,
         };
     }
     let bytes = match kcrypto_object_bytes() {
@@ -650,11 +659,14 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
                 },
                 object_ok: false,
                 proven: false,
+                kind: None,
             };
         }
     };
+    let mut kind = None;
     let outcome = match load_kcrypto_configured(&bytes, None) {
         Ok(sensor) => {
+            kind = Some(sensor.loaded.kind);
             // D4.2: pass iff every point attached or was never
             // attempted (`Missing` load — unvalidated here, named
             // in the detail); a load refusal or attach failure is
@@ -679,6 +691,13 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
         }
         Err(err) => attach_denied(&err),
     };
+    // Attached probes that never run prove nothing.
+    let outcome = match crate::obstacles::of_kernel() {
+        Some(obstacle) if matches!(outcome, ProbeOutcome::Pass { .. }) => {
+            ProbeOutcome::failed(obstacle.to_owned())
+        }
+        _ => outcome,
+    };
     let proven = matches!(outcome, ProbeOutcome::Pass { .. });
     AttachProbe {
         row: ProbeRow {
@@ -687,11 +706,39 @@ fn kcrypto_attach_probe(caps: &[String]) -> AttachProbe {
         },
         object_ok: true,
         proven,
+        kind,
+    }
+}
+
+/// Which kind of probe captures use here, and why. Informational only.
+fn probe_kind_row(attached: Option<ProbeKind>) -> ProbeRow {
+    let outcome = match (read_facts(), attached) {
+        (Ok(facts), attached) => {
+            let (wanted, reason) = choose(&facts);
+            match attached {
+                Some(kind) if kind != wanted => ProbeOutcome::pass(format!(
+                    "{}: {reason}. Calls that are missed because of it are counted{}",
+                    kind.name(),
+                    if pausing_is_optional() {
+                        "; the boot option preempt=voluntary avoids them"
+                    } else {
+                        ""
+                    },
+                )),
+                _ => ProbeOutcome::pass(format!("{}: {reason}", wanted.name())),
+            }
+        }
+        (Err(err), Some(kind)) => ProbeOutcome::pass(format!("{} ({err})", kind.name())),
+        (Err(err), None) => ProbeOutcome::skipped(format!("facts unreadable: {err}")),
+    };
+    ProbeRow {
+        name: "probe_kind",
+        outcome,
     }
 }
 
 /// First bracketed mode in the lockdown file (`[none] integrity ...`).
-fn parse_lockdown_mode(text: &str) -> Option<&str> {
+pub(crate) fn parse_lockdown_mode(text: &str) -> Option<&str> {
     let start = text.find('[')? + 1;
     let end = text[start..].find(']')?;
     Some(text[start..start + end].trim())
@@ -787,6 +834,7 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
     matrix.rows.push(kcrypto_route_row());
     matrix.rows.push(kcrypto_object_row());
     matrix.rows.push(attach.row);
+    matrix.rows.push(probe_kind_row(attach.kind));
     matrix.rows.push(lockdown);
     matrix.rows.push(fips_row());
     let (pin_path, pin_state) = probe_selected_pin();
@@ -1000,7 +1048,7 @@ mod tests {
         };
         assert_eq!(
             attach_pass_detail(&points, Some(&coverage)),
-            "9/9 attached (+route 4/4); no BTF for: crypto_ahash_init, crypto_ahash_update, \
+            "9/9 attached (+route 4/4); not in this kernel: crypto_ahash_init, crypto_ahash_update, \
              crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt"
         );
         // An incompatible hook never renders as "no BTF".
@@ -1016,7 +1064,7 @@ mod tests {
         assert_eq!(
             attach_pass_detail(&points, Some(&drifted)),
             "9/9 attached (+route 4/4); incompatible: crypto_ahash_init \
-             (prototype takes 3 arguments, want exactly 1); no BTF for: crypto_ahash_update, \
+             (prototype takes 3 arguments, want exactly 1); not in this kernel: crypto_ahash_update, \
              crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt"
         );
         // An unreadable re-read still names the skipped hooks honestly.
@@ -1046,7 +1094,7 @@ mod tests {
             .insert("crypto_ahash_init".to_owned(), 4);
         assert_eq!(
             attach_pass_detail(&refused, Some(&refused_coverage)),
-            "9/9 attached (+route 4/5); no BTF for: crypto_ahash_update, \
+            "9/9 attached (+route 4/5); not in this kernel: crypto_ahash_update, \
              crypto_akcipher_sync_encrypt, crypto_akcipher_sync_decrypt; \
              kcrypto_ahashinit=unsupported:verifier refuse"
         );
@@ -1067,7 +1115,7 @@ mod tests {
         assert_eq!(
             attach_pass_detail(&core_drift, Some(&core_coverage)),
             "8/8 attached (+route 4/4); incompatible: crypto_aead_decrypt \
-             (shadows the aead decrypt shape); no BTF for: crypto_ahash_init, \
+             (shadows the aead decrypt shape); not in this kernel: crypto_ahash_init, \
              crypto_ahash_update, crypto_akcipher_sync_encrypt, \
              crypto_akcipher_sync_decrypt"
         );

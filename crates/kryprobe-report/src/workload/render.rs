@@ -226,6 +226,21 @@ impl WorkloadReport {
         }
     }
 
+    /// The report without the rows that the selector excludes. Rows that
+    /// cannot be decided stay.
+    fn selected(&self) -> Self {
+        let mut decisions = self.scope_decisions().into_iter();
+        let mut selected = self.clone();
+        selected
+            .rows
+            .retain(|_| decisions.next() != Some(ScopeDecision::NonMatch));
+        selected.ledger.per_context_sum = selected
+            .rows
+            .iter()
+            .fold(0, |sum: u64, row| sum.saturating_add(row.calls));
+        selected
+    }
+
     /// Index of the first row in accounting-key order whose decision is
     /// `Match` — the single reserved row slot. `None` for unscoped
     /// reports and when no row matches; `Unknown`-decision rows can
@@ -282,17 +297,18 @@ impl WorkloadReport {
     /// covered by the rows trailer, not counted here.
     #[must_use]
     pub fn count_shown_names(&self, names: &DisplayNames) -> usize {
-        let decisions = self.scope_decisions();
-        let first_match = self.first_match_row(&decisions);
+        let selected = self.selected();
+        let decisions = selected.scope_decisions();
+        let first_match = selected.first_match_row(&decisions);
         let chosen = choose_bounded(
-            self.rows.len(),
+            selected.rows.len(),
             WORKLOAD_RENDER_MAX_ROWS,
             &first_match.into_iter().collect::<Vec<_>>(),
         );
         let mut shown = BTreeSet::new();
         for index in chosen {
-            if row_name(&self.rows[index], names).is_some() {
-                shown.insert(self.rows[index].context.cgroup);
+            if row_name(&selected.rows[index], names).is_some() {
+                shown.insert(selected.rows[index].context.cgroup);
             }
         }
         shown.len()
@@ -391,9 +407,10 @@ impl WorkloadReport {
         // Reservation inputs: one scope decision per row (shared
         // classifier, codec-identical inputs) plus the first matched
         // row's index. Unscoped reports reserve nothing.
-        let decisions = self.scope_decisions();
-        let first_match = self.first_match_row(&decisions);
-        text.push_str(&format!("rows ({}):\n", self.rows.len()));
+        let selected = self.selected();
+        let decisions = selected.scope_decisions();
+        let first_match = selected.first_match_row(&decisions);
+        text.push_str(&format!("rows ({}):\n", selected.rows.len()));
         if self.version.carries_evidence() {
             text.push_str(
                 "KH CGROUP TGID UID START_NS KIND CALLS FAMILY OP RESULT CONTEXT ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY AEAD_LENGTHS ALG_KEY_LENGTH\n",
@@ -404,14 +421,14 @@ impl WorkloadReport {
             );
         }
         let chosen_rows = choose_bounded(
-            self.rows.len(),
+            selected.rows.len(),
             WORKLOAD_RENDER_MAX_ROWS,
             &first_match.into_iter().collect::<Vec<_>>(),
         );
         let chosen_rows: BTreeSet<usize> = chosen_rows.into_iter().collect();
         let (mut omitted_rows, mut omitted_calls) = (0usize, 0u64);
         let (mut omitted_matched, mut omitted_nonmatched, mut omitted_unknown) = (0u64, 0u64, 0u64);
-        for (index, row) in self.rows.iter().enumerate() {
+        for (index, row) in selected.rows.iter().enumerate() {
             if !chosen_rows.contains(&index) {
                 omitted_rows += 1;
                 omitted_calls = omitted_calls
@@ -478,7 +495,7 @@ impl WorkloadReport {
                 "+{omitted_rows} more rows omitted ({omitted_calls} calls; matched={omitted_matched} nonmatched={omitted_nonmatched} unknown_match={omitted_unknown})\n",
             ));
         }
-        let groups = self.grouped_totals();
+        let groups = selected.grouped_totals();
         text.push_str(&format!(
             "groups (group_by={group_by}, {}):\n",
             groups.len()
@@ -486,7 +503,7 @@ impl WorkloadReport {
         let chosen_groups = choose_bounded(
             groups.len(),
             WORKLOAD_RENDER_MAX_GROUPS,
-            &self.reserved_group_indices(&groups, &decisions),
+            &selected.reserved_group_indices(&groups, &decisions),
         );
         let chosen_groups: BTreeSet<usize> = chosen_groups.into_iter().collect();
         let (mut omitted_groups, mut omitted_group_calls) = (0usize, 0u64);
@@ -506,10 +523,18 @@ impl WorkloadReport {
             ));
         }
         text.push_str(&format!(
-            "total: {} calls across {} rows\n",
-            self.ledger.per_context_sum,
-            self.rows.len(),
+            "total: {} calls across {} rows",
+            selected.ledger.per_context_sum,
+            selected.rows.len(),
         ));
+        if self.selector != WorkloadSelector::None {
+            text.push_str(&format!(
+                " (whole system: {} calls across {} rows)",
+                self.ledger.per_context_sum,
+                self.rows.len(),
+            ));
+        }
+        text.push('\n');
         // P2C v4 WINDOW line (v4-only — v2 carries no window and the
         // v3 state-only suffix stays cmd_report-owned): state,
         // requested/actual durations, and stop reason, exact ns

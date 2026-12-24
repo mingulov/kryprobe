@@ -70,7 +70,7 @@
 //! ```sh
 //! WS=/home/user/src/m/kryprobe-ws/.worktrees/kcrypto-v050-p2w
 //! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E $WS/target/debug/deps/p2w_report-* p2w_gated_full_batch --exact --nocapture --ignored'"
+//!   'sudo -E <path of p2w_report, printed by cargo test --no-run> p2w_gated_full_batch --exact --nocapture --ignored'"
 //! ```
 //!
 //! Env: `P2W_OUT` (report dir, default

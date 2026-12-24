@@ -8,7 +8,7 @@ The published first release is `0.1.0` at Git tag `v0.1.0`.
 unreleased `0.2.0` candidate, which was never published or tagged.
 `0.4.0` is tagged `v0.4.0` without published assets. `0.5.0` and `0.5.1`
 are published at tags `v0.5.0` and `v0.5.1`, `0.6.0` at `v0.6.0`, `0.7.0`
-at `v0.7.0`, and `0.8.0` at `v0.8.0`. Release
+at `v0.7.0`, `0.8.0` at `v0.8.0`, and `0.9.0` at `v0.9.0`. Release
 notes in the source tree do not mean that a version is published; the
 [releases page](https://github.com/mingulov/kryprobe/releases) shows that.
 Published tags identify immutable commits and are never moved to replace

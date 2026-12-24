@@ -1,6 +1,18 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # BPF dependency pins (T7b)
 
+Each version has one place, and the workflows read it there:
+
+| Tool | Place |
+|---|---|
+| Rust for the program | `rust-toolchain.toml` |
+| Rust for the sensors | `crates/bpf-kcrypto/rust-toolchain.toml`, the same in `crates/bpf-spine` |
+| `bpf-linker` | `PINNED_BPF_LINKER` in `xtask/src/bpf/mod.rs` |
+
+Dependabot proposes new versions of Rust, the crates and the actions once a month.
+The tools for the sensors are changed by hand, because they change the programs that
+run in the kernel. After that, start the workflow `kernels` by hand.
+
 Exact triple verified by building `spine.bpf.o` on 2026-09-17;
 the kcrypto row verified against `kcrypto.bpf.o` in-tree.
 
@@ -8,7 +20,7 @@ the kcrypto row verified against `kcrypto.bpf.o` in-tree.
 
 - Nightly: `nightly-2026-09-16` →
   `rustc 1.100.0-nightly (215a8af4b 2026-09-15)`.
-  Newer than 1.98.0 ✓. Pinned in
+  Pinned in
   `crates/bpf-spine/rust-toolchain.toml` and
   `crates/bpf-kcrypto/rust-toolchain.toml` (dated channel, not
   floating `nightly`: the floating channel already rolled to a

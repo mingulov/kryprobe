@@ -138,9 +138,8 @@ toolchain and prints the install command.
 
 ## Toolchain prerequisites
 
-- Rust 1.98.0 stable, managed by rustup. `rust-toolchain.toml` pins
-  the exact version; running any `cargo` command installs it
-  automatically when missing. Crates use edition 2024.
+- Rust, managed by rustup. `rust-toolchain.toml` names the version;
+  `rustup toolchain install` installs it. Crates use edition 2024.
 - Linux on x86-64 with BTF, `bpf()`, fentry/fexit tracing and
   ringbuf. Capability probes are authoritative; kernel release
   alone never decides support.

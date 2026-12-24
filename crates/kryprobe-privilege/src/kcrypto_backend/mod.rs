@@ -82,8 +82,8 @@ use crate::bpfloader::KCRYPTO_MAPS;
 use crate::bpfloader::PointStatus;
 use crate::btf_resolve::{
     AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, HookCoverage,
-    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, attach_kcrypto_staged, drift_reason_for_program,
-    load_kcrypto_staged_sized, resolve_hook_coverage, start_counting,
+    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, attach_kcrypto, drift_reason_for_program,
+    resolve_hook_coverage, start_counting,
 };
 use crate::kcrypto_lifecycle::profile::{LifecycleProfile, SessionGuard, acquire_kcrypto_session};
 #[cfg(test)]
@@ -639,19 +639,14 @@ impl Backend for KCryptoBackend {
         // a probe skipped while hooks attach is not reported as loss.
         // Fail-soft — an unreadable counter yields unavailable
         // telemetry, never a failed configure.
-        // (`loader`, not `staged`: the `StagedBringup` inputs above
-        // hold the borrowed token file open across the load — a
-        // shadow here would close it mid-bring-up.)
-        let loader = load_kcrypto_staged_sized(
-            &bytes,
-            token_fd,
-            staged.capacity.unwrap_or(ContextCapacity::OBJECT),
-        )
-        .map_err(configured_error_to_backend)?;
+        let capacity = staged.capacity.unwrap_or(ContextCapacity::OBJECT);
         let (sensor, miss_baseline) = run_bringup_with_baseline(
-            loader,
-            attach_kcrypto_staged,
-            |held: &ConfiguredKcrypto| snapshot_agg_misses(&held.loaded.progs, &miss_sections).ok(),
+            capacity,
+            |capacity| attach_kcrypto(&bytes, token_fd, capacity),
+            |held: &ConfiguredKcrypto| {
+                let loaded = &held.loaded;
+                snapshot_agg_misses(&loaded.progs, &loaded.starts, &held.links, &miss_sections).ok()
+            },
             start_counting,
         )
         .map_err(configured_error_to_backend)?;
@@ -1557,8 +1552,12 @@ mod tests {
                     qskip: fd(),
                 },
                 progs: Vec::new(),
+                symbols: Vec::new(),
+                starts: Vec::new(),
+                kind: crate::probe_kind::ProbeKind::Trampoline,
             },
             links: Vec::new(),
+            start_links: Vec::new(),
             points: Vec::new(),
             counting_since_ns: 0,
         }

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# The oldest, four long-term and the newest supported kernel. ci.yml has only
+# The oldest, all long-term and the newest supported kernel. ci.yml has only
 # the kernel of the runner, and an older one can refuse programs that it takes.
 # Not a required check: the kernels are downloaded from kernel.ubuntu.com and,
 # for the first kernels of RHEL 9, from AlmaLinux.
@@ -18,6 +18,10 @@ on:
       - "tests/intervals/**"
       - ".github/workflows/kernels.yml"
   workflow_dispatch:
+    inputs:
+      kernels:
+        description: "`listed`, or `newest` for only the newest one, also a release candidate"
+        default: listed
 
 permissions: {}
 
@@ -36,16 +40,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: "1.98.0"
-      - name: BPF nightly
-        run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          key: bpf-linker-0.10.4
-      - name: pinned linker
-        run: cargo install bpf-linker --version 0.10.4 --locked
+      - uses: ./.github/actions/build-tools
       - name: build
         run: |
           cargo xtask build --bpf
@@ -61,17 +56,36 @@ jobs:
           sudo chmod 666 /dev/kvm
       - name: exact counts, intervals and SIGTERM on each kernel
         # The check prints its summary, with the kernel, only if all passed.
+        # Of long-term kernels, the server keeps only each fifth version for ever.
+        env:
+          KERNELS: ${{ inputs.kernels || 'listed' }}
         run: |
-          for kernel in v5.10.276 v5.15.223 v6.1.196 v6.6.160 v6.12.114 v7.4; do
+          case "$KERNELS" in
+            listed) kernels="v5.10.275 v5.15.225 v6.1.195 v6.6.165 v6.12.120 v6.18.70 v7.3.10 v7.4" ;;
+            newest) kernels=$(scripts/newest-kernel.sh) ;;
+            *) echo "unknown list of kernels: $KERNELS" >&2; exit 1 ;;
+          esac
+          for kernel in $kernels; do
             echo "::group::$kernel"
             log="$RUNNER_TEMP/$kernel.log"
             timeout 300 script -qec "vng --verbose --force-9p -r $kernel --user root --cpus 2 --memory 2048 -- \
               sh -c 'modprobe -a algif_skcipher algif_hash; python3 -B tests/intervals/live.py target/debug/kryprobe'" \
               "$log" | grep -v 'downloading kernel' || true
             echo "::endgroup::"
-            grep -F "\"kernel\": \"${kernel#v}" "$log"
+            # v7.5-rc1 calls itself 7.5.0-070500rc1-generic.
+            release=${kernel#v}
+            grep -F "\"kernel\": \"${release%-rc*}" "$log"
           done
+      - name: crypto functions that nobody has looked at yet
+        if: inputs.kernels == 'newest'
+        run: |
+          kernel=$(scripts/newest-kernel.sh)
+          log="$RUNNER_TEMP/surface.log"
+          timeout 300 script -qec "vng --verbose --force-9p -r $kernel --user root --cpus 2 --memory 2048 -- \
+            env KRYPROBE_ALLOW_UNPINNED=1 python3 -B tests/intervals/surface.py target/debug/kryprobe" "$log" || true
+          grep -E 'functions, 0 new, 0 hooks lost' "$log"
       - name: the same on the kernels of RHEL 9.0 and 9.2
+        if: inputs.kernels != 'newest'
         # They have no 9p, and virtme-ng cannot load compressed modules.
         run: |
           cat > "$RUNNER_TEMP/rpms" <<'END'

@@ -5,6 +5,89 @@ All notable user-facing changes. The `kryprobe.event/v0` session schema is
 frozen and never appears here; any schema change requires an ADR plus a
 version bump.
 
+## 0.9.0 - 2026-12-24
+
+Counts and names are right in cases where they were not, and a long capture
+survives what happens in hours and days.
+
+### Can affect your scripts
+
+- **Exit code 4 instead of an empty report** when no hook can work, for example on
+  a kernel in lockdown mode `confidentiality` or on Linux 6.0. The message
+  names the reason.
+- **`--filter-cgroup-id` filters.** The table and its total had the calls of all
+  cgroups. The last line now has both totals. A saved `workload-json` file still
+  keeps all rows.
+- **Work in a softirq has no process.** It was charged to the process that
+  happened to run at that moment, so a report could name the wrong program,
+  mostly for received IPsec packets. Such rows have the command `(softirq)`, and
+  in JSON `context` `softirq`, `tgid` 0 and `comm` `null`.
+- **`--out` refuses a symbolic link and the file of a running `--interval` capture.**
+  It replaced both. When the file cannot be written at the end of a capture, the
+  report goes to standard output and the exit code is 1.
+- `report FILE` goes on after a damaged line, says which intervals are missing and
+  exits with 3. It refused the whole file with 2.
+- `token mint` refuses in a container that does not have the capabilities, and a
+  capability that a file cannot give is named. The program could not be started
+  any more after such a `mint`.
+
+### New
+
+- **No missed calls on busy CPUs with Linux 6.14 and newer.** Kernels with the
+  preemption mode `full` or `lazy` skipped probe runs when several busy tasks shared
+  a CPU: 44 % of the calls in one test. KryProbe now chooses another kind of
+  probe on these kernels, and `doctor` says which one. Older kernels with `full`
+  still need the boot option `preempt=voluntary`. See
+  [Missed calls on busy CPUs](docs/kcrypto-support.md#missed-calls-on-busy-cpus).
+- Skipped probe runs are shown for each kernel function, in tables and as the
+  counters `kernel_misses:<function>` in JSON.
+- One more hook, `crypto_shash_tfm_digest`. fscrypt, fs-verity, NVMe authentication
+  and ESSIV use it, and on newer kernels (6.12 to 7.4) their digests were not seen.
+- `start` records of `--interval` have `probes`, the kind of probe, and
+  `origins_known`. It is `false` when all origins are unknown because only root can
+  read the names of kernel functions; a message says that too. Files of 0.7 and 0.8
+  can still be read, and 0.7 and 0.8 can read the new files.
+
+### Fixed: long captures
+
+- A closed terminal ended a capture without a report. Now `SIGHUP` ends it like
+  Ctrl-C, and `nohup` works.
+- `--interval` ended for good when its file could not be written once, or when
+  its folder got a new name. It now keeps the records in memory, up to 64 MiB, tries
+  again after each interval, and prints them when nothing helps.
+- Many short processes filled the table of callers in long intervals. The tables
+  are now read at least every 5 seconds.
+- `report FILE` took minutes for a large file or one with many restarts.
+- A capture during which somebody switched the function tracing of the kernel off
+  was called complete. An interval now has the loss `hooks_not_attached`, and an
+  ordinary report is partial. KryProbe looks 10 times and once a second.
+- After a full disk, records could be in the file twice, and `report FILE` refused it.
+- Any user could fill the table of algorithms with 1,500 invented names, and
+  later algorithms had no rows. After 128 such names, new ones share one row. When
+  the table is full for another reason, a report says so.
+- A standard error or standard output that nobody reads could stop the program for
+  ever.
+- The example service waits 30 seconds before it starts again, so a full disk does
+  not make it start all the time.
+
+### Fixed: other
+
+- Messages no longer print control characters from damaged files.
+- A capture that failed at its start left an empty file.
+- `library-counts` missed calls on busy CPUs, too. With Linux 5.18 and newer it uses
+  another kind of probe.
+- `library-counts` said nothing when its result could not be written, and a file
+  size limit killed the program without a message.
+- The released program no longer contains the path of the folder it was built in
+  for its schema.
+
+### For developers
+
+- Rust 1.100.1. Rust 1.98.0 can compile some code wrongly; no effect on KryProbe is
+  known.
+- A weekly workflow tests with the newest kernel and lists crypto functions
+  without a hook. Dependabot proposes updates once a month.
+
 ## 0.8.0 - 2026-12-24
 
 ### New

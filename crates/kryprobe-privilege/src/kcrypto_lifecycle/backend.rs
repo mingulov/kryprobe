@@ -1199,7 +1199,7 @@ impl Backend for LifecycleBackend {
 
     fn note_output_omissions(&self, omitted: u64) {
         self.output_omissions
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_add(omitted))
             })
             .ok();

@@ -2,6 +2,7 @@
 //! Where interval records go: standard output or a file that is only ever
 //! appended to.
 
+use kryprobe_privilege::host::STALL_LIMIT;
 use kryprobe_privilege::nofollow;
 use kryprobe_report::intervals::starts_stream;
 use std::fs::File;
@@ -12,9 +13,6 @@ use std::time::{Duration, Instant};
 
 /// The longest `start` record that is accepted when checking an old file.
 const MAX_FIRST_LINE: u64 = 64 * 1024;
-
-/// How long a stopped capture waits for somebody to read standard output.
-const STALL_LIMIT: Duration = Duration::from_secs(5);
 
 /// A destination for blocks of whole lines.
 pub(super) enum Sink<'a> {
@@ -54,20 +52,35 @@ impl Sink<'_> {
     /// Continues in the file that the name points to now. The old file gets
     /// `last_line` when that file is open: it must not name a successor
     /// that does not exist.
-    pub(super) fn move_on(&mut self, last_line: &str) -> Result<(), String> {
+    ///
+    /// Without a new file the old one goes on, as long as it has a name: then
+    /// this returns why.
+    pub(super) fn move_on(&mut self, last_line: &str) -> Result<Option<String>, String> {
         if let Sink::File(file) = self {
-            let next = AppendFile::open(&file.path)?;
+            let next = match AppendFile::open(&file.path) {
+                Ok(next) => next,
+                Err(detail) => {
+                    let named = file.file.metadata().is_ok_and(|open| open.nlink() > 0);
+                    return if named { Ok(Some(detail)) } else { Err(detail) };
+                }
+            };
             file.write(last_line)?;
             *file = next;
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Whether a failed write can succeed later. Nobody reads a closed pipe
+    /// again.
+    pub(super) fn can_recover(&self) -> bool {
+        matches!(self, Sink::File(_))
     }
 }
 
 /// Like `write_all`, but ends when nothing was read for `patience` and the
 /// capture was told to stop. `InterruptibleWriter` reports that state as
 /// `Interrupted`, which `write_all` would retry for ever.
-fn write_patiently(
+pub(super) fn write_patiently(
     out: &mut dyn Write,
     mut block: &[u8],
     patience: Duration,
@@ -100,6 +113,19 @@ pub(super) struct AppendFile {
     file: File,
     /// Length after the last write. Only somebody else makes it shorter.
     len: u64,
+    /// A failed write left a part of its text behind.
+    cut: bool,
+    /// The file did not exist before.
+    created: bool,
+}
+
+/// A capture that could not start leaves no empty file behind.
+impl Drop for AppendFile {
+    fn drop(&mut self) {
+        if self.created && self.len == 0 && matches!(self.destination(), Ok(Destination::Same)) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl AppendFile {
@@ -107,6 +133,8 @@ impl AppendFile {
     /// records. A last line that was cut off gets its line break.
     pub(super) fn open(path: &Path) -> Result<Self, String> {
         let failed = |err: std::io::Error| format!("cannot write {}: {err}", path.display());
+        let created = std::fs::symlink_metadata(path)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound);
         let file = nofollow::open_append_nofollow(path).map_err(|err| {
             if nofollow::is_symlink_refusal(&err) {
                 return format!("cannot write {}: it is a symbolic link", path.display());
@@ -130,6 +158,8 @@ impl AppendFile {
             path: path.to_owned(),
             file,
             len,
+            cut: false,
+            created,
         };
         opened.end_last_line().map_err(failed)?;
         Ok(opened)
@@ -149,11 +179,27 @@ impl AppendFile {
         Ok(())
     }
 
+    /// Writes all of `block`, or nothing: a failed write can be repeated.
     fn write(&mut self, block: &str) -> Result<(), String> {
-        self.file
-            .write_all(block.as_bytes())
-            .and_then(|()| self.file.sync_data())
-            .map_err(|err| format!("cannot write {}: {err}", self.path.display()))?;
+        let written = self.write_whole(block);
+        if written.is_err() && self.file.set_len(self.len).is_err() {
+            let len = self.file.metadata().map_or(self.len, |open| open.len());
+            self.cut |= len > self.len;
+            self.len = len;
+        }
+        written.map_err(|err| format!("cannot write {}: {err}", self.path.display()))
+    }
+
+    fn write_whole(&mut self, block: &str) -> std::io::Result<()> {
+        if self.cut {
+            // Whole or not, the last line must look damaged: the reader then
+            // expects that text comes again.
+            self.file.write_all(b"!\n")?;
+            self.len += 2;
+            self.cut = false;
+        }
+        self.file.write_all(block.as_bytes())?;
+        self.file.sync_data()?;
         self.len += block.len() as u64;
         Ok(())
     }
@@ -313,6 +359,42 @@ mod tests {
     }
 
     #[test]
+    fn a_new_file_that_got_nothing_goes_away() {
+        let dir = scratch();
+        let path = dir.path().join("out.jsonl");
+        drop(AppendFile::open(&path).expect("open"));
+        assert!(!path.exists());
+        std::fs::write(&path, "").expect("an empty file of the user");
+        drop(AppendFile::open(&path).expect("open"));
+        assert!(path.exists());
+        std::fs::remove_file(&path).expect("remove");
+        let mut file = AppendFile::open(&path).expect("open");
+        file.write(LINE).expect("write");
+        drop(file);
+        assert_eq!(text(&path), LINE);
+    }
+
+    /// A full disk takes a part of a block.
+    #[test]
+    fn a_failed_write_can_be_repeated() {
+        let dir = scratch();
+        let path = dir.path().join("out.jsonl");
+        let mut file = AppendFile::open(&path).expect("open");
+        file.write(LINE).expect("write");
+        let read_only = File::open(&path).expect("read only");
+        let writable = std::mem::replace(&mut file.file, read_only);
+        file.write(LINE).expect_err("read only");
+        assert!(!file.cut, "it left nothing behind");
+        (&writable).write_all(b"{\"rec").expect("part");
+        file.write(LINE).expect_err("read only");
+        assert!(file.cut, "it could not be cut either");
+        file.file = writable;
+        file.write(LINE).expect("write");
+        assert_eq!(text(&path), format!("{LINE}{{\"rec!\n{LINE}"));
+        assert_eq!(file.len, text(&path).len() as u64);
+    }
+
+    #[test]
     fn rotation_and_truncation_are_noticed() {
         let dir = scratch();
         let path = dir.path().join("out.jsonl");
@@ -329,7 +411,8 @@ mod tests {
         );
         std::fs::write(&path, "").expect("logrotate creates it");
         assert_eq!(sink.destination(), Ok(Destination::Moved));
-        sink.move_on(LINE).expect("the old file still takes a line");
+        let stays = sink.move_on(LINE).expect("the old file still takes a line");
+        assert_eq!(stays, None);
         assert_eq!(sink.destination(), Ok(Destination::Same));
         sink.write(LINE).expect("write");
         assert_eq!(text(&old), LINE.repeat(2));

@@ -17,13 +17,14 @@ also retained under the older `ktot_gap` diagnostic name) is not a lost-call
 count: an in-flight writer can advance one read after the other. Only after
 a `quiescent` close (below) is no writer in flight. A difference larger than
 `queued_omissions` then means calls of algorithms that found the 1024-row
-table full: they are in the totals but in no row, and `aggregate_counts` is
-`Partial`. Zero
+table full: they are in the totals but in no row, their number is in the counter
+`uncovered:calls_without_row`, and `aggregate_counts` is `Partial`. Zero
 difference and zero ring drops do not prove an atomic sample. They do not
 prove the kernel invoked the sensor for every operation: runs that the
 kernel skipped reach no map. They are counted as `kernel_misses` when the
-kernel's counters are readable, and can be a large share of the calls when
-several busy tasks share a CPU.
+kernel's counters are readable, with a counter `kernel_misses:<function>` for each
+kernel function, and can be a large share of the calls when
+[several busy tasks share a CPU](kcrypto-support.md#missed-calls-on-busy-cpus).
 
 Accordingly a session without measured loss reports `aggregate_counts`,
 `detailed_events`, and `completion` coverage as `Unknown` (reason

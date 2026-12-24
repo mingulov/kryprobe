@@ -44,7 +44,8 @@ A row with an unknown origin stays in the report. The reasons are:
 - KryProbe cannot read the names of kernel functions. Then all origins are
   unknown. On most systems this needs root or the capability `CAP_SYSLOG`, and
   `kryprobe token mint` is not enough. If `/proc/sys/kernel/kptr_restrict` is 2,
-  root cannot read them either.
+  root cannot read them either. A capture says so on standard error when it starts,
+  and the `start` record of `--interval` has `"origins_known": false`.
 - The table of stacks is full (1024 stacks), or two stacks fall on the same place
   in it twice.
 - With `--interval`: a new process has the process ID of an earlier one, and the

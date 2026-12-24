@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Once a week: all checks of main again (new security advisories, new runner
+# images), and the live check on the newest kernel. GitHub mails a failure to
+# the last person who changed the schedule.
+#
+# Nothing else may be in this file. After 60 days without a commit, GitHub
+# switches off every workflow file that has a schedule, and then nothing in it
+# runs any more. The first step prevents that.
+name: watch
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  weekly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: stay switched on
+        run: gh api --method PUT "repos/$GH_REPO/actions/workflows/watch.yml/enable"
+      - name: start the checks and wait for them
+        run: |
+          since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          gh workflow run ci.yml --ref main
+          gh workflow run kernels.yml --ref main -f kernels=newest
+          sleep 60
+          status=0
+          for workflow in ci.yml kernels.yml; do
+            run=$(gh run list --workflow "$workflow" --event workflow_dispatch --created ">=$since" \
+              --limit 1 --json databaseId --jq '.[0].databaseId')
+            gh run watch "${run:?$workflow did not start}" --interval 60 --exit-status > /dev/null || status=1
+            gh run view "$run" >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"

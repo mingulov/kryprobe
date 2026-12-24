@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! M1 Task 06: per-program lane pins (ADR-0013).
 //!
-//! The 22 fexit programs own disjoint lanes in the formerly shared
+//! The 23 fexit programs own disjoint lanes in the formerly shared
 //! per-CPU slots (`KTOT`, `KCTLCOUNT`, `KDROPS`, `KCTX_DROPS`,
 //! `KATTRLOSS`, `KQSKIP`), which restores exactness without BPF atomic RMW: the
 //! trampoline guard serializes each program against itself per CPU,
@@ -16,8 +16,8 @@ use kryprobe_abi::kcrypto_agg::{
     KPROG_AEADENC, KPROG_AEADENC_LEN, KPROG_AHASH, KPROG_AHASHFINAL, KPROG_AHASHFINUP,
     KPROG_AHASHINIT, KPROG_AHASHUPDATE, KPROG_AKCIPHERDEC, KPROG_AKCIPHERENC, KPROG_ALLOC,
     KPROG_DESTROY, KPROG_FINUP, KPROG_RNGRESET, KPROG_SETKEY_AEAD, KPROG_SETKEY_SK, KPROG_SHASH,
-    KPROG_SHASHFINAL, KPROG_SHASHUPDATE, KPROG_SKDEC, KPROG_SKENC, KQSKIP_SLOTS, KTOT_SLOTS,
-    N_KPROGS,
+    KPROG_SHASHFINAL, KPROG_SHASHUPDATE, KPROG_SKDEC, KPROG_SKENC, KPROG_TFMDIGEST, KQSKIP_SLOTS,
+    KTOT_SLOTS, N_KPROGS,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS};
 
@@ -46,7 +46,8 @@ fn program_ordinals_pinned_in_declaration_order() {
     assert_eq!(KPROG_AEADDEC_LEN, 20);
     // v0.5.0 Issue 5: the RNG reset fexit owns the next lane.
     assert_eq!(KPROG_RNGRESET, 21);
-    assert_eq!(N_KPROGS, 22);
+    assert_eq!(KPROG_TFMDIGEST, 22);
+    assert_eq!(N_KPROGS, 23);
 }
 
 #[test]
@@ -58,7 +59,7 @@ fn per_program_slot_counts_pinned() {
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
     assert_eq!(KDROPS_SITES_PER_PROG, 8);
     assert_eq!(KDROPS_SLOTS, N_KPROGS * KDROPS_SITES_PER_PROG);
-    assert_eq!(KDROPS_SLOTS, 176);
+    assert_eq!(KDROPS_SLOTS, 184);
 }
 
 /// BPF twin backstop: the sensor source must declare the same
@@ -90,7 +91,8 @@ fn bpf_twin_matches_abi_consts() {
         ("KPROG_AEADENC_LEN", 19),
         ("KPROG_AEADDEC_LEN", 20),
         ("KPROG_RNGRESET", 21),
-        ("N_KPROGS", 22),
+        ("KPROG_TFMDIGEST", 22),
+        ("N_KPROGS", 23),
     ] {
         let decl = format!("const {name}: u32 = {val};");
         assert!(src.contains(&decl), "BPF twin missing `{decl}`");
@@ -133,17 +135,19 @@ fn bpf_twin_matches_abi_consts() {
     );
 }
 
+/// How many `hook!` entries `symbol` has.
+fn hooks_of(src: &str, symbol: &str) -> usize {
+    src.matches(&format!("\n    \"{symbol}\",\n")).count()
+}
+
 /// v0.5.0 P2 twin backstop: the setkey programs and their state map
 /// exist in the sensor source (ordinals above size their lanes; the
 /// map keys identity hashes to key-length state, never key bytes).
 #[test]
 fn bpf_twin_carries_setkey_programs_and_keylen_map() {
     let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
-    for section in [
-        "#[fexit(function = \"crypto_skcipher_setkey\")]",
-        "#[fexit(function = \"crypto_aead_setkey\")]",
-    ] {
-        assert!(src.contains(section), "BPF twin missing `{section}`");
+    for hook in ["crypto_skcipher_setkey", "crypto_aead_setkey"] {
+        assert_eq!(hooks_of(src, hook), 1, "one hook for {hook}");
     }
     assert!(
         src.contains("static KKEYLEN: PerCpuHashMap<u64, VKeyLen>"),
@@ -163,29 +167,13 @@ fn bpf_twin_carries_setkey_programs_and_keylen_map() {
 #[test]
 fn bpf_twin_carries_aeadlen_programs() {
     let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
-    for twin in ["pub fn kcrypto_aeadenc_len", "pub fn kcrypto_aeaddec_len"] {
-        assert!(src.contains(twin), "BPF twin missing `{twin}`");
-    }
-    for section in [
-        "#[fexit(function = \"crypto_aead_encrypt_len\")]",
-        "#[fexit(function = \"crypto_aead_decrypt_len\")]",
+    // The twins and the main legs: one section per program, always.
+    for hook in [
+        "crypto_aead_encrypt_len",
+        "crypto_aead_decrypt_len",
+        "crypto_aead_encrypt",
+        "crypto_aead_decrypt",
     ] {
-        assert_eq!(
-            src.matches(section).count(),
-            1,
-            "BPF twin must own exactly one `{section}`"
-        );
-    }
-    // And the main legs keep their plain sections (no dupes — one
-    // section per program, always).
-    for section in [
-        "#[fexit(function = \"crypto_aead_encrypt\")]",
-        "#[fexit(function = \"crypto_aead_decrypt\")]",
-    ] {
-        assert_eq!(
-            src.matches(section).count(),
-            1,
-            "main leg must own exactly one `{section}`"
-        );
+        assert_eq!(hooks_of(src, hook), 1, "one hook for {hook}");
     }
 }

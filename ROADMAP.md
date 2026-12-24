@@ -4,12 +4,25 @@
 Open work. Order and dates are not fixed. What is done is in the
 [changelog](CHANGELOG.md).
 
-- **Missed calls on busy CPUs.** On Linux 7.x the counts are too low when several
-  busy tasks share a CPU. Reports say so, but a different kind of probe is needed
-  to avoid it. ([#43](https://github.com/mingulov/kryprobe/issues/43))
+- **0.10: one good report.** The same table and the same JSON for `report`, `watch` and
+  `--interval`, with key sizes, errors by name, program paths and service names.
+- **0.11: the crypto library of the kernel.** More and more kernel code uses it
+  instead of the crypto API. `library-counts` counts those calls; they should have
+  callers and origins too.
+- **0.12: a smaller and simpler project,** and better manuals.
+- **0.13: use by other programs,** for example a CBOM export and metrics for
+  Prometheus.
 
 Other ideas and problems are welcome as
 [issues](https://github.com/mingulov/kryprobe/issues).
+
+Done in 0.9:
+
+- **Missed calls on busy CPUs.** Linux 6.14 and newer need no boot option any more:
+  see [the measurements](docs/kcrypto-support.md#missed-calls-on-busy-cpus).
+  ([#43](https://github.com/mingulov/kryprobe/issues/43))
+- **Right names.** Work in a softirq is no longer charged to an uninvolved
+  process.
 
 Done in 0.8:
 
@@ -30,5 +43,5 @@ Done in 0.7:
   [`library-counts --all`](docs/decisions/ADR-0016.md).
   ([#31](https://github.com/mingulov/kryprobe/issues/31))
 
-Limits of the current release are in its [release notes](docs/releases/v0.8.0.md)
+Limits of the current release are in its [release notes](docs/releases/v0.9.0.md)
 and in [kernel support](docs/kcrypto-support.md).

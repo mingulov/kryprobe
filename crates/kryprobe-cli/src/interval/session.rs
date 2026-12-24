@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Starts and stops the kernel side of an interval capture.
 
-use super::sink::{AppendFile, Sink};
-use super::{Clock, Counters, Failure, Outcome, Setup, drive};
+use super::sink::{AppendFile, Sink, write_patiently};
+use super::{Clock, Counters, Failure, INTERVAL_ROWS_MAX, Outcome, READ_EVERY_NS, Setup, drive};
 use crate::live::{self, LIVE_SOURCE, LiveConfig, LiveError, RealSensor, SessionSensor};
+use crate::obstacles;
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
 use kryprobe_core::backend::{BackendRegistry, ConfigureContext};
 use kryprobe_core::budget::BudgetManager;
@@ -13,13 +14,16 @@ use kryprobe_core::plan::PlanBudget;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_privilege::call_origin::Origins;
-use kryprobe_privilege::host;
+use kryprobe_privilege::host::{self, STALL_LIMIT};
+use kryprobe_privilege::kallsyms;
 use kryprobe_privilege::kcrypto_backend::{
     Caller, CumulativeReading, FinalReading, KCryptoBackend, ProfileBackend, RetireCandidate,
     register_kcrypto_profile,
 };
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
+use kryprobe_privilege::probe_kind::{self, ProbeKind};
 use kryprobe_report::intervals::{Loss, LossReason};
+use std::cell::Cell;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -54,7 +58,7 @@ pub(crate) fn run(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Wr
     // The file is opened first: a capture that cannot be saved must not start.
     let sink = match request.out.map(AppendFile::open).transpose() {
         Ok(Some(file)) => Sink::File(file),
-        Ok(None) => Sink::Stdout(stdout),
+        Ok(None) => Sink::Stdout(&mut *stdout),
         Err(detail) => {
             let _ = writeln!(stderr, "report: {detail}");
             return 1;
@@ -79,6 +83,13 @@ pub(crate) fn run(request: &Request, stdout: &mut dyn Write, stderr: &mut dyn Wr
                 other => (other.to_string(), 4),
             };
             let _ = writeln!(stderr, "report: {detail}");
+            if !failure.unwritten.is_empty() && request.out.is_some() {
+                let _ = writeln!(
+                    stderr,
+                    "report: the records that are missing in the file follow on standard output"
+                );
+                let _ = write_patiently(stdout, failure.unwritten.as_bytes(), STALL_LIMIT);
+            }
             if failure.finished_intervals > 0 {
                 let _ = writeln!(
                     stderr,
@@ -118,6 +129,7 @@ fn start(request: &Request, sink: Sink) -> Result<Outcome, Failure> {
     let refused = |error| Failure {
         error,
         finished_intervals: 0,
+        unwritten: String::new(),
     };
     let mut registry = BackendRegistry::new();
     let profile = register_kcrypto_profile(&mut registry, LifecycleProfile::ApiReturns)
@@ -193,17 +205,22 @@ fn observe(
     let refused = |error| Failure {
         error,
         finished_intervals: 0,
+        unwritten: String::new(),
     };
     let generation = PlanGeneration::new(1);
     let attached = sensor.open().map_err(refused)?;
     let (expected, coverage) = live::hook_coverage();
+    let points = concrete.session_points(generation);
     live::report_attach(
         !request.human,
-        concrete.session_points(generation).as_deref(),
+        points.as_deref(),
         attached,
         expected,
         &coverage,
     );
+    if let Ok(points) = &points {
+        obstacles::check_attached(points).map_err(refused)?;
+    }
     let signals = host::install_sigint_flag().and_then(|()| host::install_sigterm_flag());
     signals.map_err(|err| refused(LiveError::Internal(format!("signal handlers: {err}"))))?;
 
@@ -222,19 +239,35 @@ fn observe(
         hooks_expected: expected as u64,
         hooks_attached: attached as u64,
         hooks_unavailable: live::unavailable_hooks(&coverage),
+        probes: concrete
+            .session_probe_kind(generation)
+            .ok()
+            .map(|kind| kind.name().to_owned()),
+        origins_known: !kallsyms::names_are_hidden(),
         hook_loss: hook_loss(not_attached, coverage.gaps()),
         caller_rows_max: u64::from(capacity.ctx),
+        read_every_ns: READ_EVERY_NS,
+        rows_max: INTERVAL_ROWS_MAX,
         process_gone: host::in_initial_pid_namespace()
             .then_some(&host::process_is_gone as &dyn Fn(u32) -> bool),
     };
+    let seen_off = Cell::new(false);
     let mut counters = LiveCounters {
         backend: concrete,
         sensor,
         generation,
         barrier: 0,
         origins: Origins::default(),
+        // Only this kind can miss calls when tasks are paused.
+        pausing_noted: setup.probes.as_deref() != Some(ProbeKind::Trampoline.name())
+            || probe_kind::tasks_can_pause() != Some(false),
+        seen_off: &seen_off,
+        off_noted: false,
     };
-    drive(&setup, &mut counters, &mut SystemClock, sink, request.human)
+    let mut clock = SystemClock {
+        seen_off: &seen_off,
+    };
+    drive(&setup, &mut counters, &mut clock, sink, request.human)
 }
 
 struct LiveCounters<'a, 'b> {
@@ -243,6 +276,9 @@ struct LiveCounters<'a, 'b> {
     generation: PlanGeneration,
     barrier: u64,
     origins: Origins,
+    pausing_noted: bool,
+    seen_off: &'a Cell<bool>,
+    off_noted: bool,
 }
 
 impl Counters for LiveCounters<'_, '_> {
@@ -271,11 +307,30 @@ impl Counters for LiveCounters<'_, '_> {
             .session_final_reading(self.generation, sample.snapshot.overflow_identities)
             .map_err(|err| live::backend_err("interval final reading", err))
     }
+
+    fn switched_off(&mut self) -> bool {
+        if !self.pausing_noted && probe_kind::tasks_can_pause() == Some(true) {
+            self.pausing_noted = true;
+            kryprobe_privilege::note!(
+                "report: the preemption mode of the kernel has changed; calls can be missed from \
+                 now on, and are counted as skipped_probes. A new capture uses other probes"
+            );
+        }
+        let off = self.seen_off.take() || obstacles::tracing_is_off();
+        if off && !std::mem::replace(&mut self.off_noted, true) {
+            obstacles::note_tracing_off();
+        }
+        off
+    }
 }
 
-struct SystemClock;
+/// Between two readings, the clock looks whether somebody has switched the
+/// function tracing off.
+struct SystemClock<'a> {
+    seen_off: &'a Cell<bool>,
+}
 
-impl Clock for SystemClock {
+impl Clock for SystemClock<'_> {
     fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError> {
         loop {
             if host::SIGINT_SEEN.load(Ordering::Relaxed) {
@@ -287,6 +342,9 @@ impl Clock for SystemClock {
             else {
                 return Ok(None);
             };
+            if obstacles::tracing_is_off() {
+                self.seen_off.set(true);
+            }
             std::thread::sleep(Duration::from_nanos(left).min(STOP_POLL));
         }
     }

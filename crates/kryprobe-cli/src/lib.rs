@@ -27,6 +27,7 @@ mod interval;
 mod library_counts;
 pub mod live;
 mod object_origin;
+mod obstacles;
 mod privacy;
 pub mod request_filter;
 mod rng_reference;

@@ -3065,48 +3065,16 @@ mod tests {
         }
     }
 
-    /// Built fixture binary:
-    /// `<target>/debug/examples/kryprobe_launch_fixture` next to the
-    /// test executable's `deps` dir. The fixture is a Cargo *example*
-    /// (test-only by construction: default `cargo build` never
-    /// produces it, default `cargo install` never ships it —
-    /// explicit selection (`--example`/`--examples`/`--all-targets`)
-    /// can also build it). Every all-target `cargo test`
-    /// builds it (including the `xtask check` gate); focused
-    /// `--lib`/`--test` runs must build it first (`cargo build -p
-    /// kryprobe-privilege --example kryprobe_launch_fixture`) — the
-    /// assert says so loudly.
-    fn fixture_binary_path() -> PathBuf {
-        let test_exe = std::env::current_exe().expect("test exe");
-        let bin = test_exe
-            .parent()
-            .expect("deps dir")
-            .parent()
-            .expect("profile dir")
-            .join("examples")
-            .join("kryprobe_launch_fixture");
-        assert!(
-            bin.is_file(),
-            "fixture binary built at {} (run all-target `cargo test -p kryprobe-privilege`)",
-            bin.display()
-        );
-        // Layout pin: the Cargo test-only gate IS this directory — a
-        // fixture resolving anywhere else (e.g. back in the profile
-        // dir as a `src/bin` target) would ship with normal builds.
-        assert_eq!(
-            bin.parent().and_then(|dir| dir.file_name()),
-            Some(std::ffi::OsStr::new("examples")),
-            "fixture resolves from Cargo examples (test-only)"
-        );
-        bin
-    }
-
     /// Stage the fixture binary at `dir/name` with its stem sidecar
     /// (`<stem>.fixture.json`); returns the helper path. The sidecar
     /// selects attest/serve behavior (see the fixture's module docs).
     fn stage_fixture(dir: &Path, name: &str, sidecar: serde_json::Value) -> PathBuf {
         let dst = dir.join(name);
-        std::fs::copy(fixture_binary_path(), &dst).expect("fixture staged");
+        std::fs::copy(
+            kryprobe_testkit::example_program("kryprobe_launch_fixture"),
+            &dst,
+        )
+        .expect("fixture staged");
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let stem = Path::new(name)
             .file_stem()
@@ -3239,7 +3207,11 @@ mod tests {
         // bindable canned response. Handshake and bind both pass, so
         // only the identity pin can refuse it.
         std::fs::remove_file(&helper_path).expect("A removed");
-        std::fs::copy(fixture_binary_path(), &helper_path).expect("B staged");
+        std::fs::copy(
+            kryprobe_testkit::example_program("kryprobe_launch_fixture"),
+            &helper_path,
+        )
+        .expect("B staged");
         std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755))
             .expect("chmod");
         pad_staged_image(&helper_path);

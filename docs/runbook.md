@@ -31,9 +31,13 @@ before reading the rest.
   No operator workaround — fix the host, then re-run `doctor`.
 - `attach`: the object loaded but zero points attached. Read the
   `attach` row detail: `loaded+attach-failed:<detail>` names the
-  failing point (permissions, lockdown, or a kernel that refuses
-  `BPF_TRACE_FEXIT`). If lockdown or a policy change is the
-  cause, no kryprobe-side fix exists — escalate.
+  failing point (permissions, or a kernel that refuses the probes). When
+  KryProbe knows the reason, the line `next:` says it: a kernel in lockdown mode
+  `confidentiality`, function tracing that is switched off
+  (`sysctl kernel.ftrace_enabled`), or type data that is ambiguous (Linux 6.0).
+  `report` then exits with 4 and the same reason. The mode `integrity`, which
+  Secure Boot sets on most distributions, is no obstacle. Nothing in KryProbe can
+  change the mode `confidentiality`: it needs another boot configuration.
 - `object`: the kcrypto object did not resolve. See object
   recovery below.
 

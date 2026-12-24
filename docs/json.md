@@ -108,7 +108,7 @@ Top-level keys (pinned order): `observations`, `coverage`,
 only under `--exclude-selftest`. `verdict` is
 `{"status": "complete"|"partial", "missing": [str], "interrupted": bool}`
 with `missing` naming the uncovered kp2 dimensions in core order
-and `interrupted` naming a window cut by SIGINT or SIGTERM (a clean partial and
+and `interrupted` naming a window cut by SIGINT, SIGTERM or SIGHUP (a clean partial and
 an interrupted window both read `partial` + exit 3 — the
 `interrupted` word plus `capture_window.stop_reason` tell them
 apart). `observations` is the `NativeObservation` serde shape;
@@ -124,7 +124,7 @@ workload-report v4 window fields
 str|null, "stop_reason": str|null}` — u64-as-string like the v4
 codec; `null` object where no capture ran, e.g. hand-fed
 fixtures). `stop_reason` is the R4 reason when the readiness gate
-itself was cut, `sigint` or `sigterm` when that signal cut the window post-live, the v1
+itself was cut, `sigint`, `sigterm` or `sighup` when that signal cut the window post-live, the v1
 terminal reason when a terminal reconcile failed the session
 closed, `observation_cap` when the lifecycle observation cap ended
 capture early, else `null` on full-length runs. When a cut session also

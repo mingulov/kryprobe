@@ -48,7 +48,7 @@
 //! ```sh
 //! WS=/home/user/src/m/kryprobe-ws/.worktrees/kcrypto-v050-p2d
 //! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E $WS/target/debug/deps/p2d_live-* p2d_exclude_selftest_live --exact --nocapture --ignored'"
+//!   'sudo -E <path of p2d_live, printed by cargo test --no-run> p2d_exclude_selftest_live --exact --nocapture --ignored'"
 //! ```
 //!
 //! Env: `P2D_SECS` (window, default 30), `P2D_OUT` (report dir,

@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Interval captures, SIGTERM and the capture window on a real kernel.
 
-Needs root. The load is AF_ALG work on fixed public bytes. Files are written
-to a private temporary directory, and nothing outside it changes.
+Needs root. The load is AF_ALG work on fixed public bytes, and packets between
+two network namespaces that end with the test. Files are written to a private
+temporary directory, and nothing outside it changes.
 """
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -66,27 +68,40 @@ def stop(process, seconds=60):
     return process.wait(timeout=seconds)
 
 
-def intervals(binary, directory):
+def captured(binary, directory, seconds, work):
+    """Runs `work` during an interval capture. Returns what it returned, the
+    exit code of the capture and its records."""
     path = directory / "capture.jsonl"
     with open(directory / "stderr", "wb") as log:
         process = subprocess.Popen(
-            [binary, "report", "--system", "--interval", "1", "--format", "jsonl", "--out", path],
-            stdin=subprocess.DEVNULL, stderr=log)
+            [binary, "report", "--system", "--interval", str(seconds), "--format", "jsonl",
+             "--out", path], stdin=subprocess.DEVNULL, stderr=log)
         try:
             wait_for("start record", lambda: process.poll() is not None
                      or (path.exists() and path.stat().st_size > 0))
             assert process.poll() is None, (directory / "stderr").read_text()
-            # One process ends inside the capture, one lives across intervals.
-            expected = {load(40, 0.001): 40, load(120, 0.02): 120}
-            for pid in expected:
-                finished(pid)
-            time.sleep(1.5)
+            result = work()
             code = stop(process)
         finally:
             if process.poll() is None:
                 process.kill()
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert records[0]["record"] == "start" and records[-1]["record"] == "end", records[-1]
+    return result, code, records
+
+
+def intervals(binary, directory):
+    path = directory / "capture.jsonl"
+
+    def work():
+        # One process ends inside the capture, one lives across intervals.
+        expected = {load(40, 0.001): 40, load(120, 0.02): 120}
+        for pid in expected:
+            finished(pid)
+        time.sleep(1.5)
+        return expected
+
+    expected, code, records = captured(binary, directory, 1, work)
     end, rows = records[-1], [r for r in records if r["record"] == "calls"]
     intervals = [r for r in records if r["record"] == "interval"]
     # Linux before 5.12 does not say how many probe runs it skipped, so no
@@ -108,6 +123,173 @@ def intervals(binary, directory):
     replay = subprocess.run([binary, "report", path], capture_output=True, text=True)
     assert replay.returncode == status, (replay.returncode, replay.stderr)
     return {"intervals": len(intervals), "rows": len(rows)}
+
+
+def busy_cpus(binary, directory):
+    """Three processes on each CPU. When a kernel pauses one of them inside an
+    fexit program, the others miss their calls until it goes on."""
+    calls = 30_000
+
+    def work():
+        loads = [load(calls, 0) for _ in range(3 * os.cpu_count())]
+        for pid in loads:
+            finished(pid)
+        return loads
+
+    loads, _, records = captured(binary, directory, 2, work)
+    seen = dict.fromkeys(loads, 0)
+    for row in records:
+        if row["record"] == "calls" and row["tgid"] in seen and (
+                row["algorithm"], row["operation"]) == ("cbc(aes)", "encrypt"):
+            seen[row["tgid"]] += row["calls"]
+    lost = sum(loss["count"] or 0 for row in records if row["record"] == "interval"
+               for loss in row["loss"])
+    expected, counted = calls * len(loads), sum(seen.values())
+    result = {"probes": records[0].get("probes"), "expected": expected, "counted": counted,
+              "lost": lost}
+    if records[0].get("probes") == "kprobe.session":
+        assert set(seen.values()) == {calls} and lost == 0, result
+    # With fexit, a missed call is at least counted as such.
+    assert counted <= expected <= counted + lost, result
+    return result
+
+
+def one_digest_counts_once(binary, directory):
+    """Each key of ESSIV is hashed with `crypto_shash_tfm_digest`. Older kernels
+    call `crypto_shash_digest` in it, newer ones do not."""
+    keys = 25
+
+    def work():
+        with socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET, 0) as tfm:
+            try:
+                tfm.bind(("skcipher", "essiv(cbc(aes),sha256)"))
+            except OSError as error:
+                return f"not tested: no ESSIV ({error})"
+            for number in range(keys):
+                tfm.setsockopt(SOL_ALG, SET_KEY, bytes([number]) * 16)
+        return None
+
+    skipped, _, records = captured(binary, directory, 1, work)
+    if skipped:
+        return skipped
+    mine = [r for r in records if r["record"] == "calls" and r["tgid"] == os.getpid()
+            and (r["family"], r["operation"]) == ("shash", "digest")]
+    got = (sum(r["calls"] for r in mine), sum(r["bytes"] for r in mine))
+    assert got == (keys, keys * 16), (got, mine)
+    return None
+
+
+def invented_names_do_not_hide_the_others(binary, directory):
+    """Any user can ask AF_ALG for algorithms that do not exist. They must not
+    fill the table of algorithms."""
+    names = 1500
+
+    # Not one start of `modprobe` for each name. New kernels refuse unknown names
+    # before they look for them, unless this is switched off.
+    settings = {Path("/proc/sys/kernel/modprobe"): "\n",
+                Path("/proc/sys/crypto/af_alg_restrict"): "0\n"}
+
+    def work():
+        before = {path: path.read_text() for path in settings if path.exists()}
+        for path in before:
+            path.write_text(settings[path])
+        try:
+            for number in range(names):
+                with socket.socket(socket.AF_ALG, socket.SOCK_SEQPACKET, 0) as tfm:
+                    try:
+                        tfm.bind(("hash", f"invented{number}"))
+                    except FileNotFoundError:
+                        pass
+        finally:
+            for path, text in before.items():
+                path.write_text(text)
+        encrypt(100, 0)
+
+    _, _, records = captured(binary, directory, 1, work)
+    mine = [r for r in records if r["record"] == "calls" and r["tgid"] == os.getpid()]
+    of = {}
+    for row in mine:
+        key = (row["operation"], row["algorithm"].rstrip("0123456789"))
+        of[key] = of.get(key, 0) + row["calls"]
+    assert of.get(("encrypt", "cbc(aes)")) == 100, of
+    assert of.get(("alloc", "invented"), 0) + of.get(("alloc", "(other names)"), 0) == names, of
+    rows = sum(row["algorithm"].startswith("invented") for row in mine)
+    assert rows <= 130, rows
+    return {"rows": rows}
+
+
+def ip(*arguments, pid=None):
+    """Runs `ip` in this network namespace, or in that of a process."""
+    enter = ["nsenter", f"--net=/proc/{pid}/ns/net"] if pid else []
+    subprocess.run([*enter, "ip", *arguments], check=True, capture_output=True, text=True)
+
+
+def send_ipsec_packets(times):
+    """Sends packets over IPsec to another network namespace. Both ends are new
+    and end with this process."""
+    sender, receiver = "10.99.0.1", "10.99.0.2"
+    # Python has this since 3.12 only.
+    if ctypes.CDLL(None, use_errno=True).unshare(0x40000000) != 0:  # CLONE_NEWNET
+        raise OSError(ctypes.get_errno(), "cannot make a network namespace")
+    peer = subprocess.Popen(["unshare", "--net", "sleep", "60"])
+    try:
+        wait_for("second network namespace", lambda: os.readlink(f"/proc/{peer.pid}/ns/net")
+                 != os.readlink("/proc/self/ns/net"))
+        ip("link", "add", "one", "type", "veth", "peer", "name", "two")
+        ip("link", "set", "two", "netns", str(peer.pid))
+        for pid, name, address, direction in [(None, "one", sender, "out"),
+                                              (peer.pid, "two", receiver, "in")]:
+            ip("address", "add", f"{address}/24", "dev", name, pid=pid)
+            ip("link", "set", name, "up", pid=pid)
+            way = ["src", sender, "dst", receiver]
+            ip("xfrm", "state", "add", *way, "proto", "esp", "spi", "0x100", "reqid", "1",
+               "mode", "transport", "aead", "rfc4106(gcm(aes))", "0x" + "11" * 20, "128", pid=pid)
+            ip("xfrm", "policy", "add", *way, "dir", direction, "tmpl", "proto", "esp",
+               "reqid", "1", "mode", "transport", pid=pid)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            for _ in range(times):
+                udp.sendto(bytes(100), (receiver, 9))
+                time.sleep(0.002)
+    finally:
+        peer.kill()
+        peer.wait()
+
+
+def received_packets_belong_to_nobody(binary, directory):
+    """The kernel decrypts a received packet in a softirq, on top of whatever
+    runs. That process must not get the calls."""
+    packets, log = 200, directory / "skipped"
+
+    def work():
+        pid = os.fork()
+        if pid == 0:
+            status = 1
+            try:
+                send_ipsec_packets(packets)
+                status = 0
+            except (OSError, subprocess.CalledProcessError) as error:
+                log.write_text(str(error) + str(getattr(error, "stderr", "")))
+            finally:
+                os._exit(status)
+        os.waitpid(pid, 0)
+        return pid
+
+    sender, _, records = captured(binary, directory, 1, work)
+    if log.exists():
+        return "not tested: " + log.read_text().strip()
+    calls = {"encrypt": {}, "decrypt": {}}
+    for row in records:
+        if row["record"] == "calls" and row["algorithm"] == "rfc4106(gcm(aes))" and (
+                row["operation"] in calls):
+            who = tuple(row[name] for name in ("context", "tgid", "comm", "cgroup_id",
+                                               "process_start_ns"))
+            of = calls[row["operation"]]
+            of[who] = of.get(who, 0) + row["calls"]
+    nobody = ("softirq", 0, None, None, None)
+    assert calls["decrypt"] == {nobody: packets}, calls
+    assert [who[:2] for who in calls["encrypt"]] == [("process", sender)], calls
+    assert sum(calls["encrypt"].values()) == packets, calls
+    return None
 
 
 def sigterm_keeps_the_report(binary, directory):
@@ -204,7 +386,11 @@ def main(binary):
     os.environ["KRYPROBE_ALLOW_UNPINNED"] = "1"
     summary = {"kernel": os.uname().release}
     with tempfile.TemporaryDirectory(prefix="kryprobe-intervals-") as scratch:
-        for name, check in [("intervals", intervals), ("sigterm", sigterm_keeps_the_report),
+        for name, check in [("intervals", intervals), ("busy", busy_cpus),
+                            ("digest", one_digest_counts_once),
+                            ("names", invented_names_do_not_hide_the_others),
+                            ("softirq", received_packets_belong_to_nobody),
+                            ("sigterm", sigterm_keeps_the_report),
                             ("terminal", a_terminal_does_not_end_the_capture),
                             ("window", the_window_is_what_was_asked)]:
             directory = Path(scratch) / name

@@ -3,14 +3,18 @@
 //! of the API-return sensor. No context reads, perf/ring events or stored pins.
 mod counter;
 mod targets;
-use crate::attach::{AttachError, OwnedLink, attach_group_tracing};
-use crate::bpfloader::{insns_to_bytes, mapcreate::map_create_raw, progload::prog_load_fentry_raw};
+use crate::attach::{AttachError, OwnedLink, attach_group_tracing, attach_kprobe};
+use crate::bpfloader::progload::{prog_load_fentry_raw, prog_load_kprobe_raw};
+use crate::bpfloader::{insns_to_bytes, mapcreate::map_create_raw};
 use crate::btf::{Btf, SplitBtf};
 use crate::btf_resolve::{BtfError, find_btf_where, system_object};
 use crate::fd::OwnedFd;
 use crate::local::LocalPrivilegedAuthority;
 use crate::mapops::{map_lookup_bytes, percpu_buffer_len};
-use crate::probe::bpf_sys::{BPF_TRACE_FENTRY, fd_or_errno, load_prog_fd, obj_get_info};
+use crate::probe::bpf_sys::{
+    BPF_TRACE_FENTRY, BPF_TRACE_KPROBE_MULTI, fd_or_errno, load_prog_fd, obj_get_info,
+};
+use crate::probe_kind::{self, ProbeKind};
 use kryprobe_core::ProgramId;
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::ids::PlanGeneration;
@@ -140,7 +144,11 @@ fn kernel_image(fd: &OwnedFd) -> Result<Vec<u8>> {
 struct Loaded {
     map: OwnedFd,
     prog: OwnedFd,
+    symbol: &'static str,
+    kind: ProbeKind,
     origin: &'static str,
+    /// Used when the kernel refuses to attach this one.
+    spare: Option<Box<Loaded>>,
 }
 struct Attached {
     map: OwnedFd,
@@ -161,31 +169,68 @@ pub struct LibraryWindow {
 fn stamp(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
-fn load(id: u32, module: Option<&Module>) -> Result<Loaded> {
+fn load(symbol: &'static str, id: u32, module: Option<&Module>, kind: ProbeKind) -> Result<Loaded> {
     let map = fd_or_errno(map_create_raw(6, 4, 16, 1, None))
         .map_err(|e| Refusal::os("map_refused", e))?;
     let insns = counter::recipe(map.as_raw_fd());
     let bytes = insns_to_bytes(&insns);
     let mut log = vec![0u8; 65536];
-    let prog = load_prog_fd(|| {
-        prog_load_fentry_raw(
+    let count = insns.len() as u32;
+    // The program ignores its context, so it is the same for both kinds.
+    let prog = load_prog_fd(|| match kind {
+        ProbeKind::Trampoline => prog_load_fentry_raw(
             "kp_libentry",
             &bytes,
-            insns.len() as u32,
+            count,
             id,
             module.map_or(0, |m| m.fd.as_raw_fd()),
             &mut log,
             None,
-        )
+        ),
+        ProbeKind::Session | ProbeKind::Entry => prog_load_kprobe_raw(
+            "kp_libentry",
+            &bytes,
+            count,
+            BPF_TRACE_KPROBE_MULTI,
+            &mut log,
+        ),
     })
     .map_err(|e| Refusal::os("program_refused", e))?;
     Ok(Loaded {
         map,
         prog,
+        symbol,
+        kind,
         origin: module.map_or("vmlinux", |m| m.name),
+        spare: None,
     })
 }
-fn attach(loaded: Loaded, epoch: Instant) -> Result<Attached> {
+/// Loads a counter of `kind`. On Linux 6.1 `kprobe.multi` does not find the
+/// functions of modules by name, so these get a counter of the other kind too.
+/// It is loaded here because all loading comes before the first attachment.
+fn load_with_spare(
+    symbol: &'static str,
+    id: u32,
+    module: Option<&Module>,
+    kind: ProbeKind,
+) -> Result<Loaded> {
+    let mut loaded = load(symbol, id, module, kind)?;
+    if module.is_some() && kind != ProbeKind::Trampoline {
+        let spare = load(symbol, id, module, ProbeKind::Trampoline);
+        loaded.spare = spare.ok().map(Box::new);
+    }
+    Ok(loaded)
+}
+fn attach(mut loaded: Loaded, epoch: Instant) -> Result<Attached> {
+    let spare = loaded.spare.take();
+    attach_one(loaded, epoch).or_else(|refusal| {
+        // The reason why the first kind was refused is the one to report.
+        spare.map_or(Err(refusal), |spare| {
+            attach_one(*spare, epoch).map_err(|_| refusal)
+        })
+    })
+}
+fn attach_one(loaded: Loaded, epoch: Instant) -> Result<Attached> {
     let generation = PlanGeneration::new(1);
     let range = CookieAllocator::new(generation)
         .allocate(1)
@@ -198,12 +243,17 @@ fn attach(loaded: Loaded, epoch: Instant) -> Result<Attached> {
         range,
     );
     let attached_from = stamp(epoch);
-    let link = attach_group_tracing(
-        &group,
-        &GenerationGuard { generation },
-        &loaded.prog,
-        BPF_TRACE_FENTRY,
-    )
+    let link = match loaded.kind {
+        ProbeKind::Trampoline => attach_group_tracing(
+            &group,
+            &GenerationGuard { generation },
+            &loaded.prog,
+            BPF_TRACE_FENTRY,
+        ),
+        ProbeKind::Session | ProbeKind::Entry => {
+            attach_kprobe(&loaded.prog, BPF_TRACE_KPROBE_MULTI, loaded.symbol)
+        }
+    }
     .map_err(|e| match e {
         AttachError::LinkFailed { errno, .. } => Refusal::os("attach_refused", errno),
         _ => Refusal::new("scope_refused"),
@@ -279,12 +329,17 @@ fn resolve_and_attach(
         .ok_or(Refusal::new("base_btf_unavailable"))?;
     let bytes = kernel_image(&base_fd)?;
     let base = Btf::parse(&bytes).map_err(btf_err)?;
+    // Facts that cannot be read leave the kind that every kernel has.
+    let kind = probe_kind::read_facts().map_or(ProbeKind::Trampoline, |f| probe_kind::choose(&f).0);
     // Load everything before attaching anything: the kernel hashes each
     // program it loads with its own SHA library function, and an attached
     // counter would report our later loads as system activity.
     let loaded: Vec<_> = targets
         .iter()
-        .map(|target| locate(target, &base, modules).and_then(|(id, module)| load(id, module)))
+        .map(|target| {
+            let (id, module) = locate(target, &base, modules)?;
+            load_with_spare(target.symbol, id, module, kind)
+        })
         .collect();
     Ok(loaded
         .into_iter()

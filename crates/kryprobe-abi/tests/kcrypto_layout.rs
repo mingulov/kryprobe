@@ -176,11 +176,11 @@ fn kattrloss_flag_pins() {
     // lost-call count. The fold units below pin the cap contract the
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
-    assert_eq!(KATTRLOSS_SLOTS, 22);
+    assert_eq!(KATTRLOSS_SLOTS, 23);
     // Tier-2 C5 twin: the separate omission counter sizes
     // identically (one slot per program ordinal).
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
-    assert_eq!(KQSKIP_SLOTS, 22);
+    assert_eq!(KQSKIP_SLOTS, 23);
     assert_eq!(KATTRLOSS_CAP, 255);
     assert_eq!(kattrloss_fold(&[]), 0);
     assert_eq!(kattrloss_fold(&[0, 0, 0]), 0);
@@ -223,9 +223,8 @@ fn kcrypto_enum_values_pinned() {
     assert_eq!(KRES_ERR, 1);
     assert_eq!(KRES_QUEUED, 2);
     assert_eq!(KRES_UNOBSERVED, 3);
-    // CTX order per C7: process, kthread, softirq, unknown. The BPF
-    // never writes SOFTIRQ (no stable detector — honest zero, pinned by
-    // the privileged suite); UNKNOWN covers a failed task read.
+    // CTX order per C7: process, kthread, softirq, unknown (a failed task
+    // read).
     assert_eq!(KCTX_PROC, 0);
     assert_eq!(KCTX_KTHREAD, 1);
     assert_eq!(KCTX_SOFTIRQ, 2);

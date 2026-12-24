@@ -165,9 +165,13 @@ pub fn resolve_schema_at(schema_path: &Path) -> ResolvedSchema {
 
 /// Dev-tree location of the schema copy both resolvers consult.
 fn default_schema_path() -> std::path::PathBuf {
-    // Manifest-dir relative: one fewer `..` than the `include_str!` above,
-    // which resolves from `src/`.
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/event-v0.schema.json")
+    // A released program has no source tree, and must not name the one it was
+    // built in. An empty path is "not found".
+    if cfg!(debug_assertions) {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/event-v0.schema.json")
+    } else {
+        std::path::PathBuf::new()
+    }
 }
 
 /// Validates the stream at `path`; empty means clean.

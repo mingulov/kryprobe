@@ -6,12 +6,13 @@
 //! record seals the rows before it. Rows without a seal belong to an interval
 //! that was never finished and do not count.
 
+use crate::live_render::SOFTIRQ_CALLER;
 use crate::sanitize_cell;
-use crate::validate::{CappedLine, next_bytes_capped};
+use crate::validate::MAX_VALIDATE_LINE_BYTES;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::io::BufRead;
+use std::io::{BufRead, Read as _};
 
 /// Schema name on every line.
 pub const INTERVALS_V1: &str = "kryprobe.intervals/v1";
@@ -82,6 +83,15 @@ pub struct Start {
     /// Calls counted before the first interval: after the last hook was
     /// attached, until the counters were read for the first time.
     pub calls_before_start: u64,
+    /// Kind of probe on the hooks: `fexit` or `kprobe.session`. `null` when
+    /// unknown, absent in files before 0.9.
+    #[serde(default)]
+    pub probes: Option<String>,
+    /// Whether KryProbe can find out where calls come from. `false`: every
+    /// `origin` is `null`, because the names of kernel functions are hidden
+    /// from this user. `null` in files before 0.9.
+    #[serde(default)]
+    pub origins_known: Option<bool>,
 }
 
 /// `calls`: one caller, one algorithm, one kind of call.
@@ -227,7 +237,7 @@ pub struct End {
     pub schema: String,
     /// Capture this belongs to.
     pub session: String,
-    /// Why it ended: `duration`, `sigint` or `sigterm`.
+    /// Why it ended: `duration`, `sigint`, `sigterm` or `sighup`.
     pub reason: String,
     /// Wall clock time (UTC).
     pub time: String,
@@ -254,7 +264,8 @@ pub struct InvalidStream {
 
 impl std::fmt::Display for InvalidStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "line {}: {}", self.line, self.detail)
+        // It can quote the file.
+        write!(f, "line {}: {}", self.line, sanitize_cell(&self.detail))
     }
 }
 
@@ -264,8 +275,10 @@ impl std::error::Error for InvalidStream {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntervalSummary {
     captures: Vec<Capture>,
-    /// Lines that end in the middle of a record.
-    cut_lines: u64,
+    /// Lines that are cut off or damaged.
+    damaged_lines: u64,
+    /// Records after a damaged `start` record.
+    lines_without_start: u64,
     totals: Totals,
 }
 
@@ -279,8 +292,18 @@ struct Capture {
     last_time: String,
     /// First and last interval between the part before this one and this one.
     skipped: Option<(u64, u64)>,
+    /// Intervals of this part that damaged lines belong to.
+    unreadable: Option<Unreadable>,
     loss: BTreeMap<LossReason, Option<u64>>,
     finish: Finish,
+}
+
+/// Some intervals, not always next to each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Unreadable {
+    count: u64,
+    first: u64,
+    last: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,7 +339,11 @@ fn add_rows(totals: &mut Totals, rows: &[Calls]) {
 impl RowKey {
     fn of(row: &Calls) -> Self {
         Self {
-            comm: row.comm.clone(),
+            comm: if row.context == "softirq" {
+                Some(SOFTIRQ_CALLER.to_owned())
+            } else {
+                row.comm.clone()
+            },
             family: row.family.clone(),
             algorithm: row.algorithm.clone(),
             driver: row.driver.clone(),
@@ -331,8 +358,8 @@ impl IntervalSummary {
     /// Reads and checks a stream.
     ///
     /// An unfinished interval, a last line that was cut off and a missing
-    /// `end` are what a killed capture leaves behind. They make the summary
-    /// incomplete, not invalid.
+    /// `end` are what a killed capture leaves behind. A crash of the computer
+    /// can damage lines. All this makes the summary incomplete, not invalid.
     ///
     /// # Errors
     ///
@@ -340,27 +367,20 @@ impl IntervalSummary {
     pub fn read(mut reader: impl BufRead) -> Result<Self, InvalidStream> {
         let mut state = Reader::default();
         let mut line_number = 0;
+        let mut line = Vec::new();
         loop {
             line_number += 1;
-            let line = match next_bytes_capped(&mut reader) {
-                CappedLine::Line(line) => line,
-                CappedLine::Eof => break,
-                CappedLine::Unreadable(detail) => {
-                    return Err(InvalidStream {
-                        line: line_number,
-                        detail,
-                    });
-                }
+            let invalid = |detail| InvalidStream {
+                line: line_number,
+                detail,
             };
-            if line.trim_ascii().is_empty() {
-                continue;
+            let more = read_line(&mut reader, &mut line);
+            if !more.map_err(|err| invalid(err.to_string()))? {
+                break;
             }
-            state
-                .push(&line, line_number)
-                .map_err(|detail| InvalidStream {
-                    line: line_number,
-                    detail,
-                })?;
+            if !line.trim_ascii().is_empty() {
+                state.push(&line).map_err(invalid)?;
+            }
         }
         if state.summary.captures.is_empty() {
             return Err(InvalidStream {
@@ -375,7 +395,7 @@ impl IntervalSummary {
     /// known to be missing.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.cut_lines == 0
+        self.damaged_lines == 0
             && self.captures.iter().all(|capture| {
                 capture.incomplete == 0
                     && capture.skipped.is_none()
@@ -396,11 +416,18 @@ impl IntervalSummary {
         for capture in &self.captures {
             capture.render(&mut out);
         }
-        if self.cut_lines > 0 {
+        if self.damaged_lines > 0 {
             let _ = writeln!(
                 out,
-                "cut-off lines (crash, full disk, or still being written): {}",
-                self.cut_lines
+                "cut-off or damaged lines (crash, full disk, or still being written): {}",
+                self.damaged_lines
+            );
+        }
+        if self.lines_without_start > 0 {
+            let _ = writeln!(
+                out,
+                "lines that belong to a damaged start record, not counted: {}",
+                self.lines_without_start
             );
         }
         out.push('\n');
@@ -409,7 +436,39 @@ impl IntervalSummary {
     }
 }
 
+/// Reads one line into `line`; `false` at the end. A line that is too long is
+/// cut off, and its rest is skipped.
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> std::io::Result<bool> {
+    line.clear();
+    let read = reader
+        .by_ref()
+        .take(MAX_VALIDATE_LINE_BYTES as u64)
+        .read_until(b'\n', line)?;
+    if read == MAX_VALIDATE_LINE_BYTES && !line.ends_with(b"\n") {
+        reader.skip_until(b'\n')?;
+    }
+    Ok(read > 0)
+}
+
 impl Capture {
+    /// The number of the interval after those in this part.
+    fn next_seq(&self) -> u64 {
+        let unreadable = self.unreadable.map_or(0, |some| some.count);
+        (self.start.next_seq.saturating_add(self.intervals)).saturating_add(unreadable)
+    }
+
+    fn lose(&mut self, first: u64, last: u64) {
+        let count = last - first + 1;
+        self.unreadable = Some(match self.unreadable {
+            Some(earlier) => Unreadable {
+                count: earlier.count.saturating_add(count),
+                first: earlier.first,
+                last,
+            },
+            None => Unreadable { count, first, last },
+        });
+    }
+
     fn render(&self, out: &mut String) {
         let start = &self.start;
         let _ = writeln!(
@@ -422,13 +481,15 @@ impl Capture {
             sanitize_cell(&start.time),
             sanitize_cell(&self.last_time),
         );
+        let probes = start.probes.as_deref().map(sanitize_cell);
         let _ = writeln!(
             out,
-            "  kryprobe {} on kernel {}, hooks {}/{}",
+            "  kryprobe {} on kernel {}, hooks {}/{}{}",
             sanitize_cell(&start.version),
             sanitize_cell(&start.kernel),
             start.hooks_attached,
-            start.hooks_expected
+            start.hooks_expected,
+            probes.map_or(String::new(), |kind| format!(" ({kind})"))
         );
         let _ = writeln!(
             out,
@@ -443,6 +504,15 @@ impl Capture {
                 out,
                 "  missing: intervals {first} to {last}, before this part"
             );
+        }
+        if let Some(Unreadable { count, first, last }) = self.unreadable {
+            let _ = match count {
+                1 => writeln!(out, "  missing: interval {first} (damaged lines)"),
+                _ => writeln!(
+                    out,
+                    "  missing: {count} intervals between {first} and {last} (damaged lines)"
+                ),
+            };
         }
         if !start.hooks_unavailable.is_empty() {
             let _ = writeln!(
@@ -483,26 +553,26 @@ struct Reader {
     /// Rows of the interval that is not sealed yet.
     pending: Vec<Calls>,
     next_seq: u64,
-    /// A line that was cut off. Only allowed before a `start`, or before
-    /// more of its kind: the disk may still have been full.
-    torn: Option<u64>,
+    /// There were damaged lines after the last finished interval.
+    damaged: bool,
+    /// The last part of each capture.
+    parts: HashMap<String, usize>,
 }
 
 impl Reader {
-    fn push(&mut self, line: &[u8], number: u64) -> Result<(), String> {
+    fn push(&mut self, line: &[u8]) -> Result<(), String> {
         let record: IntervalRecord = match serde_json::from_slice(line) {
             Ok(record) => record,
-            Err(err) if err.is_eof() => {
-                self.torn.get_or_insert(number);
-                self.summary.cut_lines += 1;
+            Err(err) if err.is_eof() || err.is_syntax() => {
+                self.damaged = true;
+                self.summary.damaged_lines += 1;
                 return Ok(());
             }
             Err(err) => return Err(err.to_string()),
         };
-        if let Some(torn) = self.torn.take()
-            && !matches!(record, IntervalRecord::Start(_))
-        {
-            return Err(format!("line {torn} is cut off and the capture goes on"));
+        if self.damaged && !self.has_start(&record) {
+            self.summary.lines_without_start += 1;
+            return Ok(());
         }
         match record {
             IntervalRecord::Start(start) => self.start(start),
@@ -511,6 +581,32 @@ impl Reader {
             IntervalRecord::Rotated(rotated) => self.rotated(&rotated),
             IntervalRecord::End(end) => self.end(end),
         }
+    }
+
+    /// Whether the `start` record of this record was readable.
+    fn has_start(&self, record: &IntervalRecord) -> bool {
+        let session = match record {
+            IntervalRecord::Start(_) => return true,
+            IntervalRecord::Calls(row) => &row.session,
+            IntervalRecord::Interval(interval) => &interval.session,
+            IntervalRecord::Rotated(rotated) => &rotated.session,
+            IntervalRecord::End(end) => &end.session,
+        };
+        let last = self.summary.captures.last();
+        last.is_some_and(|last| last.finish == Finish::Open && last.start.session == *session)
+    }
+
+    /// Whether interval `seq` can come now. The intervals before it can be
+    /// among the damaged lines.
+    fn reaches(&mut self, seq: u64) -> bool {
+        if self.damaged && seq > self.next_seq {
+            if let Some(capture) = self.summary.captures.last_mut() {
+                capture.lose(self.next_seq, seq - 1);
+            }
+            self.pending.clear();
+            self.next_seq = seq;
+        }
+        seq == self.next_seq
     }
 
     /// The capture that the next record belongs to.
@@ -535,9 +631,12 @@ impl Reader {
         }
         // Joined files of one capture: nothing may be added up twice.
         let mut skipped = None;
-        let mut captures = self.summary.captures.iter();
-        if let Some(earlier) = captures.rfind(|c| c.start.session == start.session) {
-            let next = earlier.start.next_seq + earlier.intervals;
+        if let Some(part) = self.parts.get(&start.session) {
+            let earlier = &self.summary.captures[*part];
+            if self.damaged && earlier.start == start {
+                return Ok(()); // Like the intervals: see `is_repeated`.
+            }
+            let next = earlier.next_seq();
             if matches!(earlier.finish, Finish::Ended(_)) || start.next_seq < next {
                 return Err(format!(
                     "part {} of capture {} after part {}: repeated, or not in order",
@@ -548,7 +647,10 @@ impl Reader {
         }
         // Rows without a seal: their interval was never finished.
         self.pending.clear();
+        self.damaged = false;
         self.next_seq = start.next_seq;
+        let part = self.summary.captures.len();
+        self.parts.insert(start.session.clone(), part);
         self.summary.captures.push(Capture {
             last_time: start.time.clone(),
             start,
@@ -556,16 +658,26 @@ impl Reader {
             incomplete: 0,
             calls: 0,
             skipped,
+            unreadable: None,
             loss: BTreeMap::new(),
             finish: Finish::Open,
         });
         Ok(())
     }
 
+    /// After a failed write that could not be undone, the writer repeats all of
+    /// its text behind the damaged line. What was whole before is known already.
+    fn is_repeated(&self, seq: u64) -> bool {
+        self.damaged && seq < self.next_seq
+    }
+
     fn calls(&mut self, row: Calls) -> Result<(), String> {
-        let expected = self.next_seq;
         self.open(&row.schema, &row.session)?;
-        if row.seq != expected {
+        if self.is_repeated(row.seq) {
+            return Ok(());
+        }
+        if !self.reaches(row.seq) {
+            let expected = self.next_seq;
             return Err(format!("calls of interval {}, not {expected}", row.seq));
         }
         self.pending.push(row);
@@ -573,19 +685,32 @@ impl Reader {
     }
 
     fn interval(&mut self, interval: &Interval) -> Result<(), String> {
-        let expected = self.next_seq;
-        let rows = std::mem::take(&mut self.pending);
-        let capture = self.open(&interval.schema, &interval.session)?;
-        if interval.seq != expected {
+        self.open(&interval.schema, &interval.session)?;
+        if self.is_repeated(interval.seq) {
+            return Ok(());
+        }
+        if !self.reaches(interval.seq) {
+            let expected = self.next_seq;
             return Err(format!("interval {}, not {expected}", interval.seq));
         }
-        let next_seq = expected
-            .checked_add(1)
-            .ok_or("the interval number does not fit")?;
+        let next_seq = (interval.seq.checked_add(1)).ok_or("the interval number does not fit")?;
+        let mut rows = std::mem::take(&mut self.pending);
+        let damaged = std::mem::take(&mut self.damaged);
+        if damaged {
+            // Rows before the damaged line came again behind it.
+            let all = usize::try_from(interval.rows).unwrap_or(usize::MAX);
+            rows.drain(..rows.len().saturating_sub(all));
+        }
+        let capture = self.open(&interval.schema, &interval.session)?;
         let calls = rows
             .iter()
             .try_fold(0u64, |sum, row| sum.checked_add(row.calls));
         if interval.rows != rows.len() as u64 || Some(interval.calls) != calls {
+            if damaged {
+                capture.lose(interval.seq, interval.seq);
+                self.next_seq = next_seq;
+                return Ok(());
+            }
             return Err(format!(
                 "interval {}: its totals do not match its rows",
                 interval.seq
@@ -617,12 +742,11 @@ impl Reader {
     }
 
     fn rotated(&mut self, rotated: &Rotated) -> Result<(), String> {
-        let expected = self.next_seq;
+        self.open(&rotated.schema, &rotated.session)?;
+        let reached = self.reaches(rotated.next_seq);
         self.sealed("rotated")?;
         let capture = self.open(&rotated.schema, &rotated.session)?;
-        if rotated.next_seq != expected
-            || Some(rotated.next_part) != capture.start.part.checked_add(1)
-        {
+        if !reached || Some(rotated.next_part) != capture.start.part.checked_add(1) {
             return Err("rotated: does not continue this file".to_owned());
         }
         capture.finish = Finish::Rotated;
@@ -630,12 +754,13 @@ impl Reader {
     }
 
     fn end(&mut self, end: End) -> Result<(), String> {
-        let expected = self.next_seq;
+        self.open(&end.schema, &end.session)?;
+        let reached = (end.intervals.checked_add(1)).is_some_and(|next| self.reaches(next));
         self.sealed("end")?;
         let capture = self.open(&end.schema, &end.session)?;
         // Only a capture that is whole in this file can be added up.
-        let whole = capture.start.part == 1;
-        if Some(expected) != end.intervals.checked_add(1)
+        let whole = capture.start.part == 1 && capture.unreadable.is_none();
+        if !reached
             || (whole
                 && (end.calls != capture.calls || end.incomplete_intervals != capture.incomplete))
         {

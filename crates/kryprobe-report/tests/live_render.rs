@@ -704,6 +704,10 @@ fn skipped_probe_runs_are_named_above_the_trailer() {
         assert!(text.contains(line), "{name}: {text}");
         assert_eq!(text.replace(line, ""), plain);
     }
+    let text = with("kernel_misses:crypto_ahash_digest", 34);
+    assert!(text.contains("\n  crypto_ahash_digest 34\n"), "{text}");
+    let text = with("uncovered:calls_without_row", 678);
+    assert!(text.contains("MISSED: 678 calls have no row"), "{text}");
 }
 
 #[test]

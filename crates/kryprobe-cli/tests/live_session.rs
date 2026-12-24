@@ -513,192 +513,27 @@ fn kcrypto_object_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/kryprobe-bpf/kcrypto.bpf.o")
 }
 
-/// A `bpftool link show` block header: `<id>:` followed by the link
-/// kind, e.g. `15125: tracing  prog 18393` (K4 evidence
-/// `evidence/k4-1/s1-mon.d/link-*.txt`).
-fn is_link_header(line: &str) -> bool {
-    let mut parts = line.splitn(2, ':');
-    matches!(parts.next(), Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-        && parts.next().is_some()
-}
-
-/// Count TRUE `trace_fexit` links in `bpftool link show` output.
-///
-/// Each link is a block (a `<id>:` header plus continuation lines); only
-/// blocks carrying `attach_type trace_fexit` count. Foreign links
-/// (`raw_tracepoint`/`perf_event`, 1–2 lines each) and transient
-/// `Error: ...` lines are ignored, and empty output yields 0. Counting
-/// raw lines instead passes the gate mid-ramp (3 lines per tracing
-/// link), which flaked exactness assertions — see K4 T1 root cause.
-fn count_trace_fexit_links(output: &str) -> usize {
-    let mut count = 0;
-    let mut in_block = false;
-    let mut block_has_fexit = false;
-    for line in output.lines() {
-        if is_link_header(line) {
-            in_block = true;
-            block_has_fexit = false;
-        } else if in_block && !block_has_fexit && line.contains("attach_type trace_fexit") {
-            block_has_fexit = true;
-            count += 1;
-        }
-    }
-    count
-}
-
-/// Tracing-link count via bpftool (lane-only helper; the test runs as
-/// root so no sudo indirection is needed). `None` when bpftool itself
-/// errors (transient during attach storms — the caller retries; the
-/// overall timeout keeps a broken bpftool loud).
-fn link_count_or_none() -> Option<usize> {
-    let output = std::process::Command::new("bpftool")
-        .args(["link", "show"])
-        .output()
-        .or_else(|_| {
-            std::process::Command::new("/usr/sbin/bpftool")
-                .args(["link", "show"])
-                .output()
-        })
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    Some(count_trace_fexit_links(&text))
-}
-
-/// `target_btf_id` of one `bpftool link show` detail line (`None`
-/// when the line carries no target id; mirrors `live_k5.rs`).
-fn parse_target_btf_id(line: &str) -> Option<u32> {
-    let mut words = line.split_whitespace();
-    while let Some(word) = words.next() {
-        if word == "target_btf_id" {
-            return words.next()?.parse().ok();
-        }
-    }
-    None
-}
-
-/// `target_btf_id` values of TRUE `trace_fexit` links in `bpftool
-/// link show` output (tier-1 round-14 U-MAJOR-1, mirrors
-/// `live_k5.rs`): one id per fexit block — the attached kernel
-/// function's live-BTF id, the same id space the bringup
-/// validated — in block order. Foreign and non-fexit blocks
-/// contribute nothing.
-fn trace_fexit_target_ids(output: &str) -> Vec<u32> {
-    let mut ids = Vec::new();
-    let mut in_fexit_block = false;
-    let mut taken = false;
-    for line in output.lines() {
-        if is_link_header(line) {
-            in_fexit_block = false;
-            taken = false;
-        } else if !taken && !in_fexit_block && line.contains("attach_type trace_fexit") {
-            in_fexit_block = true;
-        } else if in_fexit_block
-            && !taken
-            && let Some(id) = parse_target_btf_id(line)
-        {
-            ids.push(id);
-            taken = true;
-        }
-    }
-    ids
-}
-
-/// `target_btf_id`s of TRUE `trace_fexit` links via bpftool. `None`
-/// when bpftool itself errors (the caller retries).
+/// The BTF ids of the functions that have a probe, whatever its kind. `None`
+/// when bpftool itself errors (transient during attach storms: the caller
+/// retries).
 fn link_target_ids_or_none() -> Option<Vec<u32>> {
-    let output = std::process::Command::new("bpftool")
-        .args(["link", "show"])
-        .output()
-        .or_else(|_| {
-            std::process::Command::new("/usr/sbin/bpftool")
-                .args(["link", "show"])
-                .output()
-        })
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    Some(trace_fexit_target_ids(&text))
+    static IDS: std::sync::OnceLock<std::collections::HashMap<String, u32>> =
+        std::sync::OnceLock::new();
+    let known = IDS.get_or_init(|| {
+        let coverage = kryprobe_privilege::btf_resolve::resolve_hook_coverage();
+        coverage.map_or_else(
+            |_| std::collections::HashMap::new(),
+            |coverage| coverage.core.ids,
+        )
+    });
+    let hooked = kryprobe_testkit::links::Hooked::now()?;
+    let named = hooked.names.iter().filter_map(|name| known.get(name));
+    Some(hooked.ids.iter().chain(named).copied().collect())
 }
 
-#[test]
-fn link_parser_empty_case() {
-    // `link-0.txt`: zero bytes before attach.
-    assert_eq!(count_trace_fexit_links(""), 0);
-    assert_eq!(count_trace_fexit_links("\n"), 0);
-}
-
-#[test]
-fn link_parser_midramp_with_error_case() {
-    // Verbatim `s1-mon.d/link-21.txt` (modulo trailing spaces): 3
-    // tracing links plus a transient per-id error line → 3, not 10.
-    let sample = "15125: tracing  prog 18393\n\
-        \tprog_type tracing  attach_type trace_fexit\n\
-        \ttarget_obj_id 1  target_btf_id 105300\n\
-        15126: tracing  prog 18394\n\
-        \tprog_type tracing  attach_type trace_fexit\n\
-        \ttarget_obj_id 1  target_btf_id 105301\n\
-        15127: tracing  prog 18395\n\
-        \tprog_type tracing  attach_type trace_fexit\n\
-        \ttarget_obj_id 1  target_btf_id 105317\n\
-        Error: can't get link by id (15128): Resource temporarily unavailable\n";
-    assert_eq!(count_trace_fexit_links(sample), 3);
-}
-
-#[test]
-fn target_id_parser_pins_fexit_blocks() {
-    // Same mid-ramp shape: ids kept per fexit block in order, the
-    // error line contributes nothing.
-    let sample = "15125: tracing  prog 18393\n\
-        \tprog_type tracing  attach_type trace_fexit\n\
-        \ttarget_obj_id 1  target_btf_id 105300\n\
-        15126: tracing  prog 18394\n\
-        \tprog_type tracing  attach_type trace_fexit\n\
-        \ttarget_obj_id 1  target_btf_id 105301\n\
-        15127: raw_tracepoint  prog 18395\n\
-        \tprog_type tracing  attach_type trace_raw_tp\n\
-        \ttarget_obj_id 0  target_btf_id 999999\n\
-        Error: can't get link by id (15128): Resource temporarily unavailable\n";
-    assert_eq!(trace_fexit_target_ids(sample), vec![105300, 105301]);
-    assert_eq!(trace_fexit_target_ids(""), Vec::<u32>::new());
-}
-
-#[test]
-fn link_parser_foreign_only_case() {
-    // Verbatim shapes from `s3-late-module-load.txt` (1-line
-    // raw_tracepoint/perf_event) and `s4-two-implementations.txt`
-    // (2-line perf_event + uprobe/uretprobe continuation): no fexit → 0.
-    let sample = "15407: raw_tracepoint  prog 18717\n\
-        15408: raw_tracepoint  prog 18718\n\
-        15410: perf_event  prog 18716\n\
-        15826: perf_event  prog 18715\n\
-        \tuprobe /proc/self/fd/18+0x27a60\n\
-        15827: perf_event  prog 18715\n\
-        \turetprobe /proc/self/fd/58+0x315f0  cookie 413\n";
-    assert_eq!(count_trace_fexit_links(sample), 0);
-}
-
-#[test]
-fn link_parser_full_session_case() {
-    // A fully attached session holds one core trace_fexit link per
-    // validated core hook (single sensor, H1(b); 9 on a full host,
-    // was 18 across the twins), plus resolved route hooks; the live
-    // gate waits for the validated count (the synthetic sample
-    // models the full-host 9). Foreign links interleaved must not
-    // inflate the count.
-    let mut sample = String::from("15407: raw_tracepoint  prog 18717\n");
-    for id in 15125..15125 + 9 {
-        sample.push_str(&format!(
-            "{id}: tracing  prog {}\n\tprog_type tracing  attach_type trace_fexit\n\ttarget_obj_id 1  target_btf_id 105300\n",
-            18393 + (id - 15125)
-        ));
-    }
-    sample.push_str("15826: perf_event  prog 18715\n\tuprobe /proc/self/fd/18+0x27a60\n");
-    assert_eq!(count_trace_fexit_links(&sample), 9);
+/// The number of probes, or `None` like [`link_target_ids_or_none`].
+fn link_count_or_none() -> Option<usize> {
+    Some(kryprobe_testkit::links::Hooked::now()?.count())
 }
 
 fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
@@ -1120,7 +955,7 @@ fn live_capture_proves_session() {
     set_bpf_dir(object_path.as_os_str());
 
     // Mid-session traffic burst (positive control): gated on the
-    // session sensor fully attached (one true `trace_fexit` link per
+    // session sensor fully attached (one link per
     // validated core hook — one session per K4 graded gates) —
     // deterministic, no sleep-guessing against BPF load times — and
     // done well before the window closes. Synchronously prepare
@@ -1136,7 +971,7 @@ fn live_capture_proves_session() {
     assert_eq!(
         link_count_or_none(),
         Some(0),
-        "live_capture_proves_session: lane must start clean (no kryprobe-owned trace_fexit links)"
+        "live_capture_proves_session: lane must start clean (no kryprobe-owned links)"
     );
     // Needed-leg ids (tier-1 round-14 U-MAJOR-1): the strict
     // asserts below need rows from these 7 hooks, so the gate trips

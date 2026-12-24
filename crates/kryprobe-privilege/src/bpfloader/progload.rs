@@ -335,6 +335,39 @@ pub(crate) fn prog_load_raw(
     }
 }
 
+/// Raw `BPF_PROG_LOAD` for a program of the kprobe kind: `attach_type` is
+/// `BPF_TRACE_KPROBE_MULTI` or `BPF_TRACE_KPROBE_SESSION`. The functions are
+/// named when it is linked. Returns fd or -1.
+pub(crate) fn prog_load_kprobe_raw(
+    name: &str,
+    insn_bytes: &[u8],
+    insn_cnt: u32,
+    attach_type: u32,
+    log: &mut [u8],
+) -> c_long {
+    let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
+    let mut attr = plain_prog_attr(&ProgSpec {
+        prog_type: BPF_PROG_TYPE_KPROBE,
+        name,
+        insns_ptr: insn_bytes.as_ptr() as u64,
+        insn_cnt,
+        log_level,
+        log_ptr,
+        log_len,
+        expected_attach_type: attach_type,
+        attach_btf_id: 0,
+        attach_union: 0,
+    });
+    // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
+    unsafe {
+        bpf(
+            BPF_PROG_LOAD,
+            (&raw mut attr).cast::<c_void>(),
+            size_of::<ProgLoadAttr>() as u32,
+        )
+    }
+}
+
 /// Raw `BPF_PROG_LOAD` for one fexit program; `log` receives the
 /// verifier log. Returns fd or -1.
 ///

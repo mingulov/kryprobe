@@ -5,23 +5,27 @@
 //! per-prog `attach_btf_id`, per-point outcomes) plus the dot-free pin
 //! gate ([`check_pin_name`]) and [`pin_fd`] (R2/R3).
 
-use super::kfunc::rewrite_kfunc_stubs;
+use super::kfunc::{rewrite_kfunc_stubs, rewrite_preempt_count};
 use super::mapcreate::map_create_raw;
 use super::parse::{
-    BpfInsn, insns_to_bytes, parse_kcrypto_object, parse_lifecycle_object, pseudo_map_fd,
+    BpfInsn, FENTRY_PREFIX, FEXIT_PREFIX, SESSION_PREFIX, insns_to_bytes, parse_kcrypto_object,
+    parse_lifecycle_object, pseudo_map_fd,
 };
 use super::progload::{
     attach_type_for_section, prog_load_fentry_raw, prog_load_fexit_raw, prog_load_fsession_raw,
-    prog_load_raw,
+    prog_load_kprobe_raw, prog_load_raw,
 };
 use crate::bpfloader::{
     ContextCapacity, KcryptoMaps, LifecycleMaps, LoadedKcrypto, LoadedLifecycle, LoadedSpine,
-    LoaderError, ParsedSpine, PointStatus, SpineMaps, SpineProgs,
+    LoaderError, ParsedProg, ParsedSpine, PointStatus, SpineMaps, SpineProgs,
 };
-use crate::btf_resolve::resolve_kfunc_ids;
+use crate::btf_resolve::{resolve_kfunc_ids, resolve_preempt_count};
 use crate::fd::OwnedFd;
 use crate::kcrypto_lifecycle::profile::{missing_required_points, required_gate_error};
-use crate::probe::bpf_sys::{BPF_OBJ_PIN, bpf, fd_or_errno, last_errno, load_prog_fd};
+use crate::probe::bpf_sys::{
+    BPF_OBJ_PIN, BPF_TRACE_KPROBE_SESSION, bpf, fd_or_errno, last_errno, load_prog_fd,
+};
+use crate::probe_kind::ProbeKind;
 use core::ffi::{c_long, c_void};
 use std::ffi::CString;
 use std::os::fd::RawFd;
@@ -165,7 +169,13 @@ pub fn load_kcrypto(
     attach_ids: &[(String, u32)],
     token_fd: Option<RawFd>,
 ) -> Result<(LoadedKcrypto, Vec<PointStatus>), LoaderError> {
-    load_kcrypto_sized(bytes, attach_ids, token_fd, ContextCapacity::OBJECT)
+    load_kcrypto_as(
+        ProbeKind::Trampoline,
+        bytes,
+        attach_ids,
+        token_fd,
+        ContextCapacity::OBJECT,
+    )
 }
 
 /// Creates a map with `wanted` entries. When the kernel is short of
@@ -184,9 +194,11 @@ fn create_shrinking<T>(
     }
 }
 
-/// [`load_kcrypto`] with chosen sizes for the two context tables. The
-/// object's own dims are still checked first.
-pub fn load_kcrypto_sized(
+/// [`load_kcrypto`] with a chosen form of the programs and sizes for the two
+/// context tables. The object's own dims are still checked first. A program
+/// keeps its name in both forms.
+pub fn load_kcrypto_as(
+    kind: ProbeKind,
     bytes: &[u8],
     attach_ids: &[(String, u32)],
     token_fd: Option<RawFd>,
@@ -201,8 +213,14 @@ pub fn load_kcrypto_sized(
     let parsed = parse_kcrypto_object(bytes)?;
     let mut fds: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.maps.len());
     for map in &parsed.maps {
-        let wanted = capacity.entries(&map.name, map.dims);
-        let fd = create_shrinking(wanted, map.dims.max_entries, |entries| {
+        // Only the session form keeps arguments there.
+        let unused = map.name == "KCALL" && kind != ProbeKind::Session;
+        let (wanted, floor) = if unused {
+            (1, 1)
+        } else {
+            (capacity.entries(&map.name, map.dims), map.dims.max_entries)
+        };
+        let fd = create_shrinking(wanted, floor, |entries| {
             fd_or_errno(map_create_raw(
                 map.dims.map_type,
                 map.dims.key_size,
@@ -252,37 +270,68 @@ pub fn load_kcrypto_sized(
             })?;
         second.imm = 0;
     }
-    let mut progs: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.programs.len());
-    let mut statuses: Vec<PointStatus> = Vec::with_capacity(parsed.programs.len());
+    let hooks = hooks_of(&parsed.programs, kind)?;
+    if kind == ProbeKind::Session {
+        let kfunc_ids = resolve_kfunc_ids().map_err(|err| LoaderError::BadObject {
+            reason: format!("session kfunc BTF ids: {err}"),
+        })?;
+        for hook in &hooks {
+            rewrite_kfunc_stubs(&mut streams[hook.index], hook.symbol, &kfunc_ids)?;
+        }
+    }
+    let preempt_count = resolve_preempt_count().unwrap_or(None);
+    if preempt_count.is_none() {
+        crate::note!(
+            "kryprobe: note: this kernel does not show which work it does in a softirq, for \
+             example for received packets; such calls are listed under the process that was \
+             interrupted"
+        );
+    }
+    for index in hooks.iter().flat_map(|hook| [Some(hook.index), hook.start]) {
+        let Some(index) = index else { continue };
+        let section = &parsed.programs[index].section;
+        rewrite_preempt_count(&mut streams[index], section, preempt_count)?;
+    }
+    let mut progs: Vec<(String, OwnedFd)> = Vec::with_capacity(hooks.len());
+    let mut symbols: Vec<String> = Vec::with_capacity(hooks.len());
+    let mut starts: Vec<(String, OwnedFd)> = Vec::new();
+    let mut statuses: Vec<PointStatus> = Vec::with_capacity(hooks.len());
     let mut first_err: Option<LoaderError> = None;
-    let attempts = in_parallel(parsed.programs.len(), |index| {
-        let prog = &parsed.programs[index];
-        let symbol = prog.section.strip_prefix("fexit/").unwrap_or_default();
-        let (_, id) = attach_ids.iter().find(|(name, _)| name == symbol)?;
-        Some(load_fexit_program(
-            &prog.name,
-            &streams[index],
-            *id,
-            token_fd,
-        ))
+    let attempts = in_parallel(hooks.len(), |at| {
+        let hook = &hooks[at];
+        let insns = &streams[hook.index];
+        let (_, id) = attach_ids.iter().find(|(name, _)| name == hook.symbol)?;
+        Some(if kind == ProbeKind::Session {
+            load_session_program(hook.name, insns).map(|fd| (fd, None))
+        } else {
+            load_fexit_program(hook.name, insns, *id, token_fd).and_then(|fd| {
+                let start = hook
+                    .start
+                    .map(|index| load_start_program(hook.name, &streams[index], *id, token_fd))
+                    .transpose()?;
+                Ok((fd, start))
+            })
+        })
     });
-    for (prog, attempt) in parsed.programs.iter().zip(attempts) {
+    for (prog, attempt) in hooks.iter().zip(attempts) {
         let Some(result) = attempt else {
             statuses.push(PointStatus::Missing {
-                name: prog.name.clone(),
+                name: prog.name.to_owned(),
             });
             continue;
         };
         match result {
-            Ok(fd) => {
+            Ok((fd, start)) => {
                 statuses.push(PointStatus::Loaded {
-                    name: prog.name.clone(),
+                    name: prog.name.to_owned(),
                 });
-                progs.push((prog.name.clone(), fd));
+                progs.push((prog.name.to_owned(), fd));
+                symbols.push(prog.symbol.to_owned());
+                starts.extend(start.map(|fd| (prog.name.to_owned(), fd)));
             }
             Err(err) => {
                 statuses.push(PointStatus::Unsupported {
-                    name: prog.name.clone(),
+                    name: prog.name.to_owned(),
                     detail: short_detail(&err),
                 });
                 if first_err.is_none() {
@@ -295,7 +344,7 @@ pub fn load_kcrypto_sized(
         return Err(first_err.unwrap_or_else(|| LoaderError::BadObject {
             reason: format!(
                 "no attach_btf_id supplied for any of {} programs",
-                parsed.programs.len()
+                hooks.len()
             ),
         }));
     }
@@ -331,6 +380,9 @@ pub fn load_kcrypto_sized(
                 qskip: take("KQSKIP")?,
             },
             progs,
+            symbols,
+            starts,
+            kind,
         },
         statuses,
     ))
@@ -728,6 +780,61 @@ fn short_detail(err: &LoaderError) -> String {
     }
 }
 
+/// One hook of the kcrypto object in the chosen form.
+struct Hook<'a> {
+    /// Name of its fexit program: the same in both forms.
+    name: &'a str,
+    /// The hooked function (or the `_len` twin of one).
+    symbol: &'a str,
+    /// Which parsed program to load.
+    index: usize,
+    /// The program for the start of a call, if this form needs one.
+    start: Option<usize>,
+}
+
+/// All hooks of the object, each with its program in the form of `kind`.
+fn hooks_of(programs: &[ParsedProg], kind: ProbeKind) -> Result<Vec<Hook<'_>>, LoaderError> {
+    let find = |prefix: &str, symbol: &str| {
+        programs
+            .iter()
+            .position(|twin| twin.section.strip_prefix(prefix) == Some(symbol))
+    };
+    programs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, prog)| Some((index, prog, prog.section.strip_prefix(FEXIT_PREFIX)?)))
+        .map(|(index, prog, symbol)| {
+            let (index, start) = if kind == ProbeKind::Session {
+                let twin = find(SESSION_PREFIX, symbol).ok_or_else(|| LoaderError::BadObject {
+                    reason: format!("'{symbol}' has no session program"),
+                })?;
+                (twin, None)
+            } else {
+                (index, find(FENTRY_PREFIX, symbol))
+            };
+            Ok(Hook {
+                name: &prog.name,
+                symbol,
+                index,
+                start,
+            })
+        })
+        .collect()
+}
+
+fn load_session_program(name: &str, insns: &[BpfInsn]) -> Result<OwnedFd, LoaderError> {
+    let bytes = insns_to_bytes(insns);
+    load_or_explain(name, |log| {
+        prog_load_kprobe_raw(
+            name,
+            &bytes,
+            insns.len() as u32,
+            BPF_TRACE_KPROBE_SESSION,
+            log,
+        )
+    })
+}
+
 fn load_fexit_program(
     name: &str,
     insns: &[BpfInsn],
@@ -746,6 +853,27 @@ fn load_fexit_program(
             &bytes,
             insns.len() as u32,
             attach_btf_id,
+            log,
+            token_fd,
+        )
+    })
+}
+
+/// Loads what runs at the start of a call to the function `attach_btf_id`.
+fn load_start_program(
+    name: &str,
+    insns: &[BpfInsn],
+    attach_btf_id: u32,
+    token_fd: Option<RawFd>,
+) -> Result<OwnedFd, LoaderError> {
+    let bytes = insns_to_bytes(insns);
+    load_or_explain(name, |log| {
+        prog_load_fentry_raw(
+            name,
+            &bytes,
+            insns.len() as u32,
+            attach_btf_id,
+            0,
             log,
             token_fd,
         )

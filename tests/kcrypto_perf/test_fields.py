@@ -760,7 +760,7 @@ class InventoryMechanismTest(unittest.TestCase):
                         "kcrypto_lifecycle/profile.rs").read_text()
 
     def test_agg_programs_name_real_bpf_programs(self):
-        programs = set(re.findall(r"pub fn (kcrypto_\w+)", self.bpf_src))
+        programs = set(re.findall(r"^    (kcrypto_\w+),$", self.bpf_src, re.M))
         self.assertTrue(programs, "BPF program extraction must not be empty")
         for field, inv in FIELD_AGG_CAPTURE.items():
             for program in inv["programs"]:

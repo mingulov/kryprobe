@@ -1609,9 +1609,9 @@ class GuestInventory(unittest.TestCase):
 
 class PreparedIntegrity(unittest.TestCase):
     def bundle(self, root):
-        paths = ["stage/runner.py", "stage/kcrypto_gen.py", "stage/debug/test-current"]
+        paths = ["stage/runner.py", "stage/kcrypto_gen.py", "stage/debug/build/example/1f/out/test-current"]
         paths += [f"{directory}/{name}" for directory in (
-            "stage/kryprobe-bpf", "stage/debug/kryprobe-bpf", "stage/debug/deps/kryprobe-bpf"
+            "stage/kryprobe-bpf", "stage/debug/kryprobe-bpf", "stage/debug/build/example/1f/out/kryprobe-bpf"
         ) for name in lane.OBJECTS]
         hashes = {}
         for name in paths:
@@ -1622,8 +1622,8 @@ class PreparedIntegrity(unittest.TestCase):
         return {"sha256": hashes, "host_debug": "/compiled/debug", "artifacts": [{
             "package_id": "example", "package": "example", "target": "test-current",
             "kind": ["test"], "features": [], "test": True,
-            "executable": "/compiled/debug/test-current", "staged": "stage/debug/test-current",
-            "sha256": hashes["stage/debug/test-current"], "bodies": ["required"],
+            "executable": "/compiled/debug/build/example/1f/out/test-current", "staged": "stage/debug/build/example/1f/out/test-current",
+            "sha256": hashes["stage/debug/build/example/1f/out/test-current"], "bodies": ["required"],
         }]}
 
     def test_incomplete_hash_cover_and_changed_bytes_are_refused(self):
@@ -1631,12 +1631,12 @@ class PreparedIntegrity(unittest.TestCase):
             root = Path(tmp)
             manifest = self.bundle(root)
             lane.verify_stage(root, manifest)
-            for missing in ["stage/debug/test-current", "stage/kryprobe-bpf/kcrypto-lifecycle.bpf.o", "stage/kcrypto_gen.py"]:
+            for missing in ["stage/debug/build/example/1f/out/test-current", "stage/kryprobe-bpf/kcrypto-lifecycle.bpf.o", "stage/kcrypto_gen.py"]:
                 broken = copy.deepcopy(manifest)
                 del broken["sha256"][missing]
                 with self.subTest(missing=missing), self.assertRaises(ValueError):
                     lane.verify_stage(root, broken)
-            (root / "stage/debug/test-current").write_text("old executable")
+            (root / "stage/debug/build/example/1f/out/test-current").write_text("old executable")
             with self.assertRaises(ValueError):
                 lane.verify_stage(root, manifest)
 

@@ -13,7 +13,8 @@ use kryprobe_abi::kcrypto_agg::{
     KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KCtl,
     KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KOP_ALLOC,
     KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINAL, KOP_FINUP, KOP_INIT, KOP_RESET,
-    KOP_UPDATE, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, VAgg, kctl_unpack_lens, kh_of,
+    KOP_UPDATE, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, NO_USER, VAgg, kctl_unpack_lens,
+    kh_of,
 };
 use kryprobe_abi::kcrypto_ctx::KCTL_CTX_OVERFLOW;
 use kryprobe_core::enums::{BackendId, CallKind, EvidencePhase, OperationClass};
@@ -357,7 +358,9 @@ fn render_first_errno(first_errno: Option<i32>) -> Option<i32> {
 /// when `ppid` is 0 with an all-zero `pcomm` (the BPF writes
 /// both-or-neither, gated on `parent_ok`); params keys drop when `params`
 /// is `None` (the BPF inserts `KPARAMS` iff `params_ok`, so an absent row
-/// is unresolved); `first_errno` follows [`render_first_errno`]. The
+/// is unresolved); `first_errno` follows [`render_first_errno`]. A call in a
+/// softirq has no caller: `uid` is `null`, `tgid` and `cgroup` are 0 and
+/// `comm` is empty. The
 /// `stack` block is never gated (a negative `id` is the raw helper errno
 /// with empty `frames`; unresolvable syms are `null`, raw `ip` kept).
 pub fn observation_for_who(
@@ -374,7 +377,7 @@ pub fn observation_for_who(
         "tgid": who.key.tgid,
         "tid": who.val.tid,
         "comm": comm_str(&who.val.comm),
-        "uid": who.val.uid,
+        "uid": (who.val.uid != NO_USER).then_some(who.val.uid),
         "cgroup": who.val.cgroup,
         "stack": {
             "id": who.val.stack,
@@ -468,6 +471,7 @@ pub fn observation_for_ctx(ctx: &CtxSnapshot, id: ObservationId) -> NativeObserv
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kryprobe_abi::kcrypto_agg::{KWhoKey, VWho};
     use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
 
     fn snapshot(cgroup: u64, start_ns: u64) -> CtxSnapshot {
@@ -520,6 +524,43 @@ mod tests {
             );
             assert_eq!(obs.backend_payload["row"], "ctx");
         }
+    }
+
+    /// Received packets are nobody's work: the row must not show the "no user"
+    /// number as a user.
+    #[test]
+    fn a_softirq_row_has_no_user() {
+        let mut who = WhoSnapshot {
+            key: KWhoKey {
+                kh: 7,
+                tgid: 0,
+                _pad: 0,
+            },
+            val: VWho {
+                comm: [0; 16],
+                tid: 0,
+                uid: NO_USER,
+                cgroup: 0,
+                ppid: 0,
+                pcomm: [0; 16],
+                stack: -1,
+                calls: 3,
+                first_ns: 11,
+                last_ns: 22,
+                identity_present: 1,
+                _rsv: 0,
+            },
+            stack_ips: Vec::new(),
+            first_errno: None,
+            params: None,
+        };
+        let table = SymTable::default();
+        let obs = observation_for_who(&who, ObservationId::new(5), &table);
+        assert!(obs.backend_payload["uid"].is_null());
+        assert_eq!(obs.backend_payload["comm"], "");
+        who.val.uid = 0;
+        let obs = observation_for_who(&who, ObservationId::new(5), &table);
+        assert_eq!(obs.backend_payload["uid"], 0, "root is a user");
     }
 
     /// Synthetic RNG reset row: `stdrng` reseeded twice with the

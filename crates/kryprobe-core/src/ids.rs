@@ -153,7 +153,7 @@ impl IdIssuer {
         // order — `AcqRel` publishes the increment to other issuers.
         match self
             .next
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
         {
             // Success implies `prev < u64::MAX`, so `prev + 1` cannot overflow.
             Ok(prev) => Ok(ObservationId::new(prev + 1)),

@@ -30,6 +30,7 @@
 //! [`register_kcrypto_profile`], so they can never choose different
 //! profiles/decoders.
 
+use crate::obstacles;
 use crate::workload::{
     LenJoin, ParsedNative, TerminalWorkload, WorkloadCapture, execution_kind_for_ctx, join_capture,
     mint_session_id,
@@ -57,7 +58,7 @@ use kryprobe_privilege::btf_resolve::{
     AttachGaps, ConfiguredPoint, HookCoverage, drift_reason_for_program,
     expected_attach_points_for, resolve_hook_coverage,
 };
-use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
+use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns, stop_waiting_for_readers};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
 use kryprobe_privilege::kcrypto_backend::{
     AggregateTerminalSample, CtxSnapshot, KCryptoBackend, KDROP_DESTROY, KDROP_SITES, MissTerminal,
@@ -79,6 +80,7 @@ use kryprobe_privilege::workload_launch::{WorkloadPreflight, preflight_helper};
 use kryprobe_report::api_session::{
     ApiSessionAssembly, SessionBoundaryRow, SessionTerminalRow, assemble_api_session,
 };
+use kryprobe_report::live_render::{CALLS_WITHOUT_ROW, MISSED_IN};
 use kryprobe_report::workload::NativeIdentity;
 use kryprobe_report::{
     ApiReturnSession, ApiSessionTerminal, ApiTerminalState, AttachCoverage, ReadinessReceipt,
@@ -1132,7 +1134,8 @@ const EMIT_CHUNK_BYTES: usize = 8 * 1024;
 /// interruption already latched into the outcome (`interrupted`,
 /// exit 3) — a stale set must never abort the partial-window
 /// render. Only a FRESH arrival after the re-arm aborts (a second
-/// Ctrl-C during a slow emit).
+/// Ctrl-C during a slow emit). But after such a stop the output is
+/// given up when nobody reads it.
 ///
 /// P7-N1: the chunk body is a manual `write` loop, never `write_all`
 /// (which retries `Interrupted` — exactly the hang: a blocked write
@@ -1152,7 +1155,9 @@ pub fn emit_stdout_text(
     text: &str,
     code: i32,
 ) -> i32 {
-    SIGINT_SEEN.store(false, Ordering::Relaxed);
+    if SIGINT_SEEN.swap(false, Ordering::Relaxed) {
+        stop_waiting_for_readers();
+    }
     let bytes = text.as_bytes();
     let mut written = 0usize;
     for chunk in bytes.chunks(EMIT_CHUNK_BYTES) {
@@ -1289,6 +1294,9 @@ pub(crate) fn load_inputs(cfg: &LiveConfig) -> Result<(Vec<u8>, Option<std::fs::
         let digest = kryprobe_privilege::sha256_hex(&object_bytes);
         emit_audit(true, &audit_object_line(&object_path, &digest));
     }
+    if let Some(obstacle) = obstacles::find() {
+        return Err(LiveError::Unusable(obstacle));
+    }
     // Resolve authority after the object, before `configure` loads
     // anything. An explicit unqualified token never falls back to caps;
     // without one, a usable file-capability grant may supply authority.
@@ -1319,38 +1327,26 @@ pub(crate) fn report_attach(
         }
     };
     emit_audit(json_audit, &audit);
-    // Hook coverage rides the human stderr channel (never
-    // the frozen envelopes): a kernel without some hook BTF is
-    // ordinary variation, but a silent zero must name it — a
-    // drifted hook must name its reason (never attached), and
-    // a layout-darkened family must name its family + reason.
-    for name in coverage
-        .core
+    // A kernel without some functions is ordinary, but a silent zero is not.
+    let (core, route) = (&coverage.core, &coverage.route);
+    let missing: Vec<&str> = core
         .missing
         .iter()
-        .chain(coverage.route.missing.iter())
-    {
-        kryprobe_privilege::note!(
-            "kryprobe: note: hook {name} unavailable on this kernel (no BTF)"
-        );
+        .chain(&route.missing)
+        .map(AsRef::as_ref)
+        .collect();
+    if !missing.is_empty() {
+        kryprobe_privilege::note!("kryprobe: note: not in this kernel: {}", missing.join(", "));
     }
-    for drift in coverage
-        .core
-        .incompatible
-        .iter()
-        .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
-        .chain(
-            coverage
-                .route
-                .incompatible
-                .iter()
-                .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
-        )
-    {
+    let unclear = core.incompatible.iter().map(|drift| drift.symbol.as_str());
+    let unclear: Vec<&str> = unclear
+        .chain(route.incompatible.iter().map(|drift| drift.symbol.as_str()))
+        .collect();
+    if !unclear.is_empty() {
         kryprobe_privilege::note!(
-            "kryprobe: note: hook {} present but incompatible (not attached): {}",
-            drift.0,
-            drift.1
+            "kryprobe: note: not observed, because the type data of this kernel is unclear or \
+             unknown to KryProbe: {}; 'kryprobe doctor' has the reasons",
+            unclear.join(", ")
         );
     }
     for darken in &coverage.darkened {
@@ -1532,6 +1528,12 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
             CoverageStatus::Unknown
         },
     );
+    if table_full {
+        aggregate_counts.counters.push(counter(
+            CALLS_WITHOUT_ROW,
+            m.ktot_gap.unwrap_or(0) - m.queued_omissions,
+        ));
+    }
     if !m.snapshot_quiescent {
         aggregate_counts
             .counters
@@ -2395,6 +2397,21 @@ fn measured_misses(misses: &MissTerminal) -> Option<u64> {
     }
 }
 
+/// The kernel functions whose probes were skipped, as counters of the report.
+fn missed_functions(misses: &MissTerminal) -> Vec<DimensionCounter> {
+    let MissTerminal::Available(deltas) = misses else {
+        return Vec::new();
+    };
+    let skipped = deltas.iter().filter(|delta| delta.miss_delta > 0);
+    let name = |section: &str| section.rsplit('/').next().unwrap_or_default().to_owned();
+    skipped
+        .map(|delta| {
+            let function = name(&delta.section);
+            counter(&format!("{MISSED_IN}{function}"), delta.miss_delta)
+        })
+        .collect()
+}
+
 /// Governed tick driver over a caller-supplied sensor (P0-4 +
 /// 1B-H4): the ARCH §4.1 machine walks `Attaching -> Observing ->
 /// Quiescing -> Draining -> Finalized` on the success path; any
@@ -2830,9 +2847,14 @@ fn drive_session_inner(
     let mut ctx_overflow_identities = 0u64;
     let mut barrier_id = 0u64;
     let mut interrupted = false;
+    let mut tracing_off = false;
     // Cancellation is checked before admitting another full running tick.
     // Even a pre-stopped session receives the terminal sample.
     loop {
+        if !tracing_off && obstacles::tracing_is_off() {
+            tracing_off = true;
+            obstacles::note_tracing_off();
+        }
         interrupted |= SIGINT_SEEN.load(Ordering::Relaxed);
         if stop.load(Ordering::Relaxed)
             || interrupted
@@ -2990,7 +3012,7 @@ fn drive_session_inner(
         route,
     )?;
     let gap = reconcile.gap;
-    let coverage = session_coverage(&SessionMeasurements {
+    let mut coverage = session_coverage(&SessionMeasurements {
         attached_points,
         expected_points,
         // Taken at the start and passed down (tier-1 MN-2): a new BTF
@@ -3020,6 +3042,13 @@ fn drive_session_inner(
             end_ns: Some(terminal.snapshot.monotonic_ns),
         },
     });
+    let missed = api_misses.iter().flat_map(missed_functions);
+    coverage.aggregate_counts.counters.extend(missed);
+    if tracing_off {
+        let off = counter("function_tracing_switched_off", 1);
+        coverage.attachment.status = CoverageStatus::Partial;
+        coverage.attachment.counters.push(off);
+    }
     // Unhooked-route diagnostic (human stderr only): setup rows
     // without operation rows mean idle transforms or unhookable
     // traffic — either way the zero must not stand unexplained.
@@ -4440,6 +4469,9 @@ fn run_live_session_inner(
             expected_points,
             &coverage,
         );
+        if let Ok(points) = &points {
+            obstacles::check_attached(points)?;
+        }
         // A readiness hook arms SIGTERM itself once the capture is live
         // (see `boot::production_capture`).
         arm_stop_signals(hook.is_none())?;
@@ -5958,6 +5990,25 @@ mod tests {
             "kernel_misses kept: {:?}",
             coverage.aggregate_counts.counters
         );
+    }
+
+    #[test]
+    fn skipped_probes_are_named_by_their_function() {
+        use kryprobe_privilege::kcrypto_backend::AggProgMissDelta;
+        let delta = |section: &str, miss_delta| AggProgMissDelta {
+            section: section.to_owned(),
+            program_id: 1,
+            miss_baseline: 5,
+            miss_current: 5 + miss_delta,
+            miss_delta,
+            run_delta: None,
+        };
+        let misses = MissTerminal::Available(vec![
+            delta("fexit/crypto_skcipher_encrypt", 40),
+            delta("fexit/crypto_ahash_digest", 0),
+        ]);
+        let expected = counter("kernel_misses:crypto_skcipher_encrypt", 40);
+        assert_eq!(missed_functions(&misses), [expected]);
     }
 
     #[test]

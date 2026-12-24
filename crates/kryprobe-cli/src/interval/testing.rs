@@ -71,6 +71,8 @@ pub(super) struct Script<'a> {
     pub(super) detach_time_ns: u64,
     pub(super) retired: Vec<KCtxKey>,
     pub(super) finished: bool,
+    /// The kernel runs no probes at these times.
+    pub(super) switched_off_ns: std::ops::Range<u64>,
 }
 
 impl<'a> Script<'a> {
@@ -84,6 +86,7 @@ impl<'a> Script<'a> {
             detach_time_ns: 0,
             retired: Vec::new(),
             finished: false,
+            switched_off_ns: 0..0,
         }
     }
 
@@ -129,6 +132,10 @@ impl Counters for Script<'_> {
             reading: self.next()?,
             quiescent: self.quiescent,
         })
+    }
+
+    fn switched_off(&mut self) -> bool {
+        self.switched_off_ns.contains(&self.now.get())
     }
 }
 
