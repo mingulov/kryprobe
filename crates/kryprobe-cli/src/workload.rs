@@ -994,7 +994,12 @@ pub fn observations_for_rows(
     use kryprobe_core::evidence::payload_keys as K;
     let mut by_kh: HashMap<u64, &NativeObservation> = HashMap::with_capacity(agg_obs.len());
     for obs in agg_obs {
-        if let Some(kh) = obs.backend_payload.get("key_hash").and_then(|v| v.as_u64()) {
+        // Identity and caller rows carry the same `key_hash`, but neither
+        // names the algorithm: only an aggregate row is a template.
+        let payload = &obs.backend_payload;
+        if payload.get(K::ROW).and_then(|v| v.as_str()) == Some("agg")
+            && let Some(kh) = payload.get(K::KEY_HASH).and_then(|v| v.as_u64())
+        {
             by_kh.entry(kh).or_insert(obs);
         }
     }
@@ -1405,13 +1410,12 @@ fn finish_with_response(
     // pre-live row count (both or neither — ungated captures carry
     // no receipt, and assembly refuses a half-present pair).
     let readiness = outcome.canary_receipt.as_ref().map(|receipt| {
-        let coverage = if receipt.families_darkened == 0
-            && receipt.attached_points == receipt.expected_points
-        {
-            AttachCoverage::Complete
-        } else {
-            AttachCoverage::Partial
-        };
+        let coverage =
+            if receipt.gaps.is_empty() && receipt.attached_points == receipt.expected_points {
+                AttachCoverage::Complete
+            } else {
+                AttachCoverage::Partial
+            };
         ReadinessReceipt {
             canary_seen: receipt.seen,
             canary_expected: u32::try_from(receipt.expected).expect("canary_expected is 32"),
@@ -2715,7 +2719,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: Default::default(),
             live_since_ns: Some(500),
             failure_reason: None,
             foreign_error_rows: 0,
@@ -3001,7 +3005,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: Default::default(),
             live_since_ns: None,
             failure_reason: Some("canary_interrupted:seen=0".to_owned()),
             foreign_error_rows: 0,
@@ -3253,7 +3257,7 @@ mod tests {
             "named asserted row:\n{text}"
         );
         assert!(
-            text.contains("9 43 101 1000 555 proc 10 4 2 0 0 md5 md5-generic unknown unresolved -"),
+            text.contains("9 43 101 1000 555 proc 10 shash destroy ok process md5 md5-generic unknown unresolved -"),
             "unresolved row stays numeric:\n{text}"
         );
         assert!(
@@ -3739,11 +3743,11 @@ mod tests {
             "typed unavailability renders:\n{text}"
         );
         assert!(
-            text.contains("7 42 100 1000 555 proc 20 1 2 0 0 cbc(aes) aesni unknown unresolved -"),
+            text.contains("7 42 100 1000 555 proc 20 skcipher destroy ok process cbc(aes) aesni unknown unresolved -"),
             "cgroup-42 row numeric:\n{text}"
         );
         assert!(
-            text.contains("9 43 101 1000 555 proc 10 1 2 0 0 md5 md5-generic unknown unresolved -"),
+            text.contains("9 43 101 1000 555 proc 10 skcipher destroy ok process md5 md5-generic unknown unresolved -"),
             "cgroup-43 row numeric:\n{text}"
         );
         assert!(!text.contains("name:"), "no name cell:\n{text}");

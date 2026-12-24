@@ -4,7 +4,7 @@
 //! `KERR`/`KPARAMS`).
 //!
 //! Each program observes one kernel crypto call at function EXIT: it
-//! reads the return value (`bpf_get_func_ret`), chases the request/tfm
+//! reads the return value (validated fexit trampoline slot), chases the request/tfm
 //! identity with loader-resolved offsets (from `KCFG`, G6 option (a) —
 //! aya-ebpf 0.2.1 has no CO-RE), classifies context (`PF_KTHREAD`), and
 //! records one observation into the per-CPU aggregates (`KAGG` + `KTOT`,
@@ -41,8 +41,7 @@
 //! reloc, so this crate must be call-free):
 //! - every helper is `#[inline(always)]` (a failure to inline is a loud
 //!   compile error, not a silent call); this includes the return-value
-//!   reader (aya's `FExitContext::ret` is NOT `inline(always)`, so the
-//!   same logic is re-implemented below rather than trusted to inline);
+//!   reader (a fixed, independently validated trampoline slot);
 //! - zeroing uses `volatile` stores (LLVM fuses plain zero chains into
 //!   `memset` calls — spine precedent); varying-value stores are plain;
 //! - no indexing (raw pointers + bounded `while` loops), no div/mod, no
@@ -60,8 +59,8 @@ use aya_ebpf::{
     EbpfContext as _,
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_pid_tgid, bpf_get_current_task,
-        bpf_get_current_uid_gid, bpf_get_func_ret, bpf_get_stackid, bpf_ktime_get_ns,
-        bpf_probe_read_kernel, bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
+        bpf_get_current_uid_gid, bpf_get_stackid, bpf_ktime_get_ns, bpf_probe_read_kernel,
+        bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
     },
     macros::{fexit, map},
     maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf, StackTrace},
@@ -135,7 +134,7 @@ const KIDN_DROPS: u64 = u64::MAX;
 
 // (F02/BPF2: the K5 attribution-insert-failure counter left `KIDN`
 // for its own `KATTRLOSS` array — a lazily inserted marker went blind
-// exactly when the identity gate filled. `KIDN` keeps all 256 entries
+// exactly when the identity gate filled. `KIDN` keeps all its entries
 // for identity gating; no silent capacity reduction.)
 
 /// `VWho.identity_present` marker: `who_upsert` writes this into the
@@ -151,7 +150,8 @@ const KWHO_IDENTITY_PRESENT: u32 = 1;
 /// counters. Order is a BPF/userspace contract (`KDROP_SITES` pins
 /// the 8 sites; slot = program × 8 + site).
 const KDROPS_CFG: u32 = 0;
-const KDROPS_FRET: u32 = 1;
+// Site 1 remains reserved in the published drop ABI. Direct typed fexit
+// context loads have no fallible helper call; an invalid prototype is never attached.
 const KDROPS_ARGNULL: u32 = 2;
 const KDROPS_CHASE: u32 = 3;
 const KDROPS_NAME: u32 = 4;
@@ -270,11 +270,10 @@ pub struct KConfig {
     /// Reserved, zero.
     pub _pad4: [u8; 3],
     /// `crypto_alg.cra_name` extent (bytes, loader-clamped to 128):
-    /// the R5-M1 read bound + R4-M1 scan backstop for the alg copy.
+    /// the R5-M1 read bound for the alg copy.
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` extent (bytes, loader-clamped
-    /// to 128): the R5-M1 read bound + R4-M1 scan backstop for the
-    /// driver copy.
+    /// to 128): the R5-M1 read bound for the driver copy.
     pub alg_drv_len: u32,
     /// `crypto_type.tfmsize` member offset (bytes; the alloc chase
     /// reads the frontend's `tfmsize` here — the returned pointer
@@ -445,12 +444,14 @@ const _: () = assert!(size_of::<VKeyLen>() == 32);
 
 #[map]
 static KCFG: Array<KConfig> = Array::with_max_entries(1, 0);
+/// Twin: `KAGG_MAX_ENTRIES` in `kryprobe-abi/src/kcrypto_agg.rs`.
+const KAGG_MAX_ENTRIES: u32 = 1024;
 #[map]
-static KAGG: PerCpuHashMap<KAgg, VAgg> = PerCpuHashMap::with_max_entries(256, 0);
+static KAGG: PerCpuHashMap<KAgg, VAgg> = PerCpuHashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
 static KTOT: PerCpuArray<VAgg> = PerCpuArray::with_max_entries(N_KPROGS, 0);
 #[map]
-static KIDN: HashMap<u64, u8> = HashMap::with_max_entries(256, 0);
+static KIDN: HashMap<u64, u8> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
 static KRING: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 #[map]
@@ -458,15 +459,15 @@ static KWHO: PerCpuHashMap<KWhoKey, VWho> = PerCpuHashMap::with_max_entries(2048
 #[map]
 static KSTACK: StackTrace = StackTrace::with_max_entries(1024, 0);
 #[map]
-static KERR: HashMap<u64, i32> = HashMap::with_max_entries(256, 0);
+static KERR: HashMap<u64, i32> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
-static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(256, 0);
+static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 // v0.5.0 P2: per-identity setkey-length state, written by the setkey
 // fexit legs only. Per-CPU: two CPUs setting different lengths at once
 // must not overwrite each other; the host folds the lanes (insert-zero + in-place update; a full map counts
 // `KATTRLOSS` like any other caller-map insert failure).
 #[map]
-static KKEYLEN: PerCpuHashMap<u64, VKeyLen> = PerCpuHashMap::with_max_entries(256, 0);
+static KKEYLEN: PerCpuHashMap<u64, VKeyLen> = PerCpuHashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 #[map]
 static KDROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS * 8, 0);
 // ctx-v1 maps (ADR-0008): per-context accounting + fence + overflow gate.
@@ -479,7 +480,7 @@ static KCTLCLOSED: Array<u8> = Array::with_max_entries(1, 0);
 #[map]
 static KCTLCOUNT: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS, 0);
 #[map]
-static KCTXOVF: HashMap<u64, u8> = HashMap::with_max_entries(256, 0);
+static KCTXOVF: HashMap<u64, u8> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 // F02/BPF2: dedicated WHO-loss flag, one slot per program ordinal
 // (a lazy `KIDN` marker went blind exactly when the identity gate
 // filled, so caller-map insertion loss rides its own fixed-capacity
@@ -550,14 +551,14 @@ fn try_read_u32(addr: u64) -> Option<u32> {
 /// merely zeroed after the fact; the caller pre-zeroed the lane so
 /// the uncopied tail stays zero-padded). `bound` clamps to the 128B
 /// lane. `false` = unreadable source, fail-closed by the caller.
-/// The `min` is straight-line (one range merge, no loop dataflow —
-/// the latch loop takes no bound input, see `canon_len`).
 #[inline(always)]
 fn read_name(src: u64, dst: *mut u8, bound: u32) -> bool {
     if src == 0 {
         return false;
     }
-    let len = bound.min(128) as usize;
+    // `black_box` puts the bound in one register. Otherwise LLVM can test
+    // one copy and pass another to the helper, which 6.6 refuses.
+    let len = core::hint::black_box(bound).min(128) as usize;
     // SAFETY: `dst` spans 128 exclusive stack bytes (caller
     // contract) and `len <= 128` (clamp above).
     let slice = unsafe { core::slice::from_raw_parts_mut(dst, len) };
@@ -635,28 +636,21 @@ fn current_comm(dst: *mut u8) {
     let _ = unsafe { bpf_get_current_comm_raw(dst as *mut _, 16) };
 }
 
-/// Read the traced function's return register (`bpf_get_func_ret`,
-/// helper 184, Linux 5.17+). `None` = helper refused (fail-closed by the
-/// caller: an unclassified observation is skipped, never misbucketed).
-///
-/// Same logic as aya's `FExitContext::ret` (including the `black_box`
-/// spill that breaks the verifier-side scalar link between the helper
-/// status and the return value on kernels 5.17–6.7 — aya-ebpf 0.2.1
-/// `programs/fexit.rs`, Linux commits d028f87517d6 + 9e314f5d8682),
-/// re-implemented `#[inline(always)]` because aya's method is not and R4
-/// fails the build on any call reloc.
+/// The typed return follows N single-word arguments on an fexit trampoline
+/// (Linux v5.14 selftests/bpf/progs/fexit_test.c). Userspace proves exact arity,
+/// scalar/pointer slot widths and the return type before attaching. The kernel
+/// verifier also validates each resulting constant-offset load. No buffer or
+/// argument contents are exposed. The void destroy hook never calls this.
 #[inline(always)]
-fn func_ret(ctx: &FExitContext) -> Option<u64> {
-    let mut ret_val = 0u64;
-    // SAFETY: helper with (ctx, out-pointer); `ret_val` is a live stack slot.
-    let err = unsafe { bpf_get_func_ret(ctx.as_ptr(), &raw mut ret_val) };
-    let err = core::hint::black_box(err);
-    if err == 0 { Some(ret_val) } else { None }
+fn single_word_return<const N: usize>(ctx: &FExitContext) -> u64 {
+    ctx.arg(N)
 }
 
 /// Classify an `int`-returning crypto call: 0 → ok; `-EINPROGRESS`/
 /// `-EBUSY` → queued; other `<0` → errors. Positive returns are
 /// unexpected from these entry points and count as ok (non-error).
+/// Only for calls that can queue; a synchronous call (shash, akcipher,
+/// rng) has no later completion and uses [`classify_sync_ret`].
 #[inline(always)]
 fn classify_ret(ret: i32) -> u8 {
     if ret == 0 {
@@ -1018,87 +1012,38 @@ fn kh_of(key: &KAgg) -> u64 {
     hash
 }
 
-/// NUL-scan one 128B name (bounded `strnlen`, the C5 `val1` input)
-/// AND NUL-canonicalize it in place, single pass (fix wave, G-I1):
-/// zero every byte at/after the first NUL so the `KAGG` map key — and
-/// the hashes over it — are canonical (kernel heap padding past the
-/// NUL used to split logical identities into phantom keys, burning
-/// the 256-entry map). Returns the first-NUL index (128 when the name
-/// has no NUL). One 128-iteration pass (the scan and the rewrite
-/// fused): fewer hot-path instructions means a smaller preemption
-/// window means fewer `bpf_prog_active` guard-skips (G-C1 root cause —
-/// every skip is an event whose program never runs, uncountable
-/// in-product, so the window is minimized, not merely bounded).
-/// Branchless prefix latch — NO early exit: a `break` produces 129
-/// exact-len paths that multiply every downstream loop past the
-/// verifier's 1M-insn budget (observed E2BIG); this yields one range
-/// state instead (the `byte != 0` diamonds rejoin within each
-/// iteration). The keep-mask is `black_box`'d: LLVM otherwise proves
-/// the `{0, 0xFF}` range and rewrites the byte-select as branches,
-/// defeating verifier state-merging (observed E2BIG); opaque, it
-/// emits one straight-line AND. Register scalars only — no new stack
-/// slots (the 512B frame binds).
-/// R4-M1 `bound`: the resolved field extent (loader-clamped to
-/// 128). The probe read already stops at the bound (R5-M1), and a
-/// SECOND pass zeroes `[bound, 128)` while the length clamps to
-/// `min(len0, bound)`: copy bytes at/after the bound never count,
-/// even when the field holds no in-bounds NUL (a stranger byte
-/// there would otherwise join the key). The second pass normally
-/// re-zeroes zeroes — it stands as the backstop that keeps
-/// `canon_len` correct standalone for any bound. The bound lives
-/// ONLY in the second pass — folding it into the pass-1 latch
-/// (comparison, u32 arithmetic, or u64 borrow alike) breaks program
-/// load (observed: the verifier grinds, then refuses every
-/// `observe()` program with ENOSPC); the second pass is a plain
-/// bounded zeroing loop whose only runtime input is its START.
-/// The `bound >= 128` early return refines the runtime bound UP
-/// FRONT (one value, one check — every downstream copy inherits
-/// the bounded range). Refining at the loop guard or a `min`
-/// instead lets LLVM split `bound` into two zero-extension chains
-/// where the refinement lands on the wrong copy and the store
-/// offset stays unbounded (observed EACCES `invalid unbounded
-/// variable-offset write to stack`). Volatile stores:
-/// plain zero chains fuse into `memset` calls and break R4 (same
-/// hazard as the key-zeroing loop in `observe`). Correct for ANY
-/// u32 bound; a bound above 128 degrades to the historical full
-/// scan (the early return skips the second loop — but the loader
-/// never emits one).
+/// Length of a name in its 128 bytes, and zeros from the first NUL on:
+/// the bytes are part of map keys and hashes, and the kernel leaves
+/// garbage behind the NUL. Bytes past the end of the kernel's field are
+/// zero already: the caller zeroes all 128, and [`read_name`] stops there.
+///
+/// Only arithmetic, no branch on a byte. The verifier follows both sides
+/// of a branch, 128 times over: that took 30,000 steps of the budget in
+/// 6.6 and more than the allowed million in 6.1. `black_box` keeps LLVM
+/// from turning the arithmetic back into branches.
 #[inline(always)]
-fn canon_len(name: *mut u8, bound: u32) -> u32 {
-    let mut len0 = 0u32;
-    let mut nz = 1u32;
-    let mut i = 0u32;
+fn canon_len(name: *mut u8) -> u32 {
+    let mut len = 0u64;
+    let mut inside = 1u64;
+    let mut i = 0usize;
     while i < 128 {
-        let byte = unsafe { *name.add(i as usize) };
-        nz &= u32::from(byte != 0);
-        len0 += nz;
-        // `nz` (post-update) is 1 iff byte `i` is still inside the
-        // leading-nonzero prefix — it already encodes keep/drop.
-        let keep = core::hint::black_box((nz * 0xFF) as u8);
+        let byte = u64::from(unsafe { *name.add(i) });
+        // The top bit of `-byte` is set unless the byte is zero.
+        inside &= core::hint::black_box(byte.wrapping_neg()) >> 63;
+        len += inside;
+        let keep = core::hint::black_box(inside.wrapping_neg());
         unsafe {
-            *name.add(i as usize) = byte & keep;
+            *name.add(i) = (byte & keep) as u8;
         }
         i += 1;
     }
-    // Up-front bound refinement (see doc above): past the lane,
-    // the full scan stands and no second pass runs.
-    if bound >= 128 {
-        return len0;
-    }
-    let mut j = bound;
-    while j < 128 {
-        unsafe {
-            name.add(j as usize).write_volatile(0);
-        }
-        j += 1;
-    }
-    if len0 < bound { len0 } else { bound }
+    len as u32
 }
 
 /// Emit one control event (`val0` = packed head, `val1` = packed name
 /// lengths, `val2` = event `now`, `val3` = reserved zero — C5).
 /// Reserve failure feeds the [`KIDN_DROPS`] saturating counter instead
-/// (control-event volume is identity-bounded to ~512 per attach lifetime
+/// (control-event volume is identity-bounded to 2048 per attach lifetime
 /// against ~18k ring capacity, so this is defensive-only — but never
 /// silent).
 #[inline(always)]
@@ -1129,6 +1074,8 @@ fn emit_ctl(kind: u8, key_hash: u64, head: u64, lens: u64, now: u64) {
             pad = pad.add(1);
             i += 1;
         }
+        // The compiler's own padding before `key_hash` is ring memory too.
+        ptr.cast::<u32>().add(1).write_volatile(0);
         core::ptr::addr_of_mut!((*ptr).key_hash).write(key_hash);
         core::ptr::addr_of_mut!((*ptr).val0).write(head);
         core::ptr::addr_of_mut!((*ptr).val1).write(lens);
@@ -1883,15 +1830,13 @@ fn fill_row_key(
         *base.add(2) = res;
         *base.add(3) = ctx_class;
     }
-    // G-I1: two-pass scan + rewrite BEFORE the hashes (each pass
-    // yields one range state, so the rewritten bytes stay single-state
-    // through them — see `ident_hash`). The alloc path's drv bytes are
-    // pre-zeroed, so its length is 0 without a wasted scan. Runs before
+    // G-I1: scan and rewrite BEFORE the hashes. The alloc path's drv bytes
+    // are pre-zeroed, so its length is 0 without a wasted scan. Runs before
     // any `key_ref` borrow of the slot (no shared borrow live across
     // the mutation).
-    let alg_len = canon_len(unsafe { base.add(4) }, alg_bound);
+    let alg_len = canon_len(unsafe { base.add(4) });
     let drv_len = if drv_src != 0 {
-        canon_len(unsafe { base.add(132) }, cfg.alg_drv_len)
+        canon_len(unsafe { base.add(132) })
     } else {
         0
     };
@@ -2017,7 +1962,7 @@ fn observe(
     // First-seen gate: exactly one `IDENT` per identity (the `is_ok`
     // resolves the concurrent-inserter race). A full `KIDN` (insert
     // failed AND the key is still absent — not a lost race) stays SILENT
-    // by design (C9): the 257th+ distinct identity gets no ring event,
+    // by design (C9): an identity beyond the table size gets no ring event,
     // because a per-observation `OVERFLOW` here would flood the ring
     // (kp2 S7: rare control events only). Observable via the
     // `KTOT`-vs-sum gap (K2 `attribution_overflow`) + the `KIDN` dump
@@ -2131,10 +2076,7 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_ALLOC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_ALLOC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<5>(&ctx);
     let res = classify_alloc_ptr(ret);
     // First-errno input: the decoded negative errno of an `ERR_PTR`
     // (else 0 = no record); the params chase runs on the returned tfm
@@ -2250,10 +2192,7 @@ fn kcrypto_skenc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SKENC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SKENC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (tier-2 C5 MAJOR): these are raw APIs
     // returning the provider status directly (`crypto/skcipher.c`,
     // 7.4 tree) — on QUEUED the request lifetime at fexit is
@@ -2310,10 +2249,7 @@ fn kcrypto_skdec_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SKDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SKDEC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (tier-2 C5 MAJOR — same raw-API
     // argument as the encrypt leg): length and chase both run
     // only off-QUEUED via the shared lazy pins.
@@ -2367,10 +2303,7 @@ fn kcrypto_aeadenc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AEADENC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AEADENC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (tier-2 C5 MAJOR): raw API returning
     // the provider status directly (`crypto/aead.c`, 7.4 tree)
     // — an AEAD completion can free the allocation containing
@@ -2426,10 +2359,7 @@ fn kcrypto_aeaddec_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AEADDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AEADDEC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (tier-2 C5 MAJOR — same raw-API
     // argument as the encrypt leg): length and chase both run
     // only off-QUEUED via the shared lazy pins.
@@ -2483,10 +2413,7 @@ fn kcrypto_ahash_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASH, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASH, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued length is unavailable (tier-2 C5 MAJOR): a digest
     // completion can free the request storage, and a probe read
@@ -2548,10 +2475,7 @@ fn kcrypto_shash_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SHASH, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SHASH, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<4>(&ctx);
     // Low 32 bits are the `unsigned int` len whatever the caller
     // extension did (R2-M2: the full 64-bit slot would let upper
     // register bits pollute byte totals).
@@ -2570,7 +2494,7 @@ fn kcrypto_shash_inner(ctx: FExitContext) -> i32 {
         KPROG_SHASH,
         KFAM_SHASH,
         KOP_DIGEST,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         len,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2603,10 +2527,7 @@ fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_FINUP, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_FINUP, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<4>(&ctx);
     // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
     let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let shash = read_u64(desc);
@@ -2623,7 +2544,7 @@ fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
         KPROG_FINUP,
         KFAM_SHASH,
         KOP_FINUP,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         len,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2660,10 +2581,7 @@ fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHFINAL, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASHFINAL, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued identity is unavailable (tier-2 C4 MAJOR — the
     // shared `chase_for_res` pin; final is a finup passthrough
@@ -2713,10 +2631,7 @@ fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHFINUP, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASHFINUP, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued input length is unavailable (tier-2 MAJOR#3 — same
     // shared `nbytes_for_res` as the update leg):
@@ -2777,10 +2692,7 @@ fn kcrypto_ahashinit_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHINIT, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASHINIT, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued identity is unavailable (tier-2 C4 MAJOR — the
     // shared `chase_for_res` pin; init returns the alg verdict
@@ -2831,10 +2743,7 @@ fn kcrypto_shashupdate_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SHASHUPDATE, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SHASHUPDATE, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<3>(&ctx);
     // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
     let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let shash = read_u64(desc);
@@ -2851,7 +2760,7 @@ fn kcrypto_shashupdate_inner(ctx: FExitContext) -> i32 {
         KPROG_SHASHUPDATE,
         KFAM_SHASH,
         KOP_UPDATE,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         len,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2885,10 +2794,7 @@ fn kcrypto_shashfinal_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SHASHFINAL, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SHASHFINAL, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<2>(&ctx);
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_SHASHFINAL, KDROPS_CHASE);
@@ -2903,7 +2809,7 @@ fn kcrypto_shashfinal_inner(ctx: FExitContext) -> i32 {
         KPROG_SHASHFINAL,
         KFAM_SHASH,
         KOP_FINAL,
-        classify_ret(ret as i32),
+        classify_sync_ret(ret as i32),
         0,
         alg.wrapping_add(cfg.alg_name as u64),
         alg.wrapping_add(cfg.alg_drv as u64),
@@ -2937,10 +2843,7 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AHASHUPDATE, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AHASHUPDATE, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     let res = classify_ret(ret as i32);
     // Queued input length is unavailable (tier-2 MAJOR#3): on the
     // `-EINPROGRESS`/`-EBUSY` path `crypto_ahash_update` returns
@@ -3011,10 +2914,7 @@ fn kcrypto_akcipherenc_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AKCIPHERENC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AKCIPHERENC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<5>(&ctx);
     // Low 32 bits are the `unsigned int` slen (R2-M2).
     let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
@@ -3060,10 +2960,7 @@ fn kcrypto_akcipherdec_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_AKCIPHERDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_AKCIPHERDEC, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<5>(&ctx);
     // Low 32 bits are the `unsigned int` slen (R2-M2).
     let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
@@ -3116,10 +3013,7 @@ fn kcrypto_rngreset_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_RNGRESET, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_RNGRESET, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<3>(&ctx);
     // Low 32 bits are the `unsigned int` slen (R2-M2).
     let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
     // First-member link, proven by the route gate (a nonzero or
@@ -3199,8 +3093,8 @@ fn setkey_observe(
         drop_inc(prog, KDROPS_NAME);
         return 0;
     }
-    canon_len(lane, cfg.alg_name_len);
-    canon_len(unsafe { lane.add(128) }, cfg.alg_drv_len);
+    canon_len(lane);
+    canon_len(unsafe { lane.add(128) });
     let key = setkey_hash(fam, lane as *const u8, unsafe {
         lane.add(128) as *const u8
     });
@@ -3238,10 +3132,7 @@ fn kcrypto_setkey_sk_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SETKEY_SK, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SETKEY_SK, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<3>(&ctx);
     let keylen_arg: u64 = ctx.arg(2);
     let keylen: u32 = keylen_arg as u32;
     setkey_observe(
@@ -3283,10 +3174,7 @@ fn kcrypto_setkey_aead_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SETKEY_AEAD, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(KPROG_SETKEY_AEAD, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<3>(&ctx);
     let keylen_arg: u64 = ctx.arg(2);
     let keylen: u32 = keylen_arg as u32;
     setkey_observe(
@@ -3328,10 +3216,7 @@ fn aeadlen_observe(prog: u32, op: u8, ctx: FExitContext) -> i32 {
         drop_inc(prog, KDROPS_ARGNULL);
         return 0;
     }
-    let Some(ret) = func_ret(&ctx) else {
-        drop_inc(prog, KDROPS_FRET);
-        return 0;
-    };
+    let ret = single_word_return::<1>(&ctx);
     // Classify FIRST (same tier-2 C5 rule as the main legs): the
     // request lifetime at fexit is unproven on the queued path, so
     // the twin chases and reads nothing there. The main leg records

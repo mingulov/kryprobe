@@ -17,7 +17,7 @@ use crate::kcrypto_backend::object::lifecycle_object_bytes;
 use crate::kcrypto_backend::{btf_unsupported, charge, configured_error_to_backend};
 use crate::kcrypto_lifecycle::profile::{LIFECYCLE_MAPS, LifecycleProfile, manifest};
 use crate::kcrypto_lifecycle::sensor::{
-    DrainOutcome, LifecycleLedger, LifecycleSensor, QuietOutcome, fips_compliance_bit_config,
+    DrainOutcome, LifecycleLedger, LifecycleSensor, QuietOutcome,
 };
 use crate::kcrypto_lifecycle::view::prog_miss_delta_sum;
 use crate::probe::{ProbeOutcome, fsession_capable};
@@ -1109,16 +1109,8 @@ impl Backend for LifecycleBackend {
         // process guard inside bring_up — mapped like every other
         // ConfiguredError; bring_up is all-or-nothing so a failure
         // stashes nothing).
-        // I4 arm-path config: the operator-supplied per-target
-        // FIPS bit (`KRYPROBE_FIPS_COMPLIANCE_BIT`) enters at
-        // bring-up; absent/invalid warns + records "bit unsupplied"
-        // inside the sensor — never a configure refusal (R-A2).
-        let (sensor, points) = LifecycleSensor::bring_up_with_fips_bit(
-            &object_bytes,
-            token_fd,
-            fips_compliance_bit_config(),
-        )
-        .map_err(configured_error_to_backend)?;
+        let (sensor, points) = LifecycleSensor::bring_up(&object_bytes, token_fd)
+            .map_err(configured_error_to_backend)?;
         // L6 loser (the aggregate idiom): a racing configure for this
         // generation already stashed — drop ours (sensor + guard),
         // report success, never double-charge.

@@ -1676,25 +1676,25 @@ class PreparedIntegrity(unittest.TestCase):
     def test_only_the_runtime_fsession_refusal_counts_as_supported_refusal(self):
         reason = "report: unsupported: kcrypto_fsession_unavailable (attach type 58 refused (errno 22) despite session kfuncs)"
         self.assertEqual(lane.lifecycle_verdict(4, reason), "SUPPORTED_REFUSAL")
-        # F-C1: P5 manifest is 10 required fsession + 2 optional fentry
-        # callbacks (attach-if-present, never gating); bring-up is
-        # all-or-nothing on the required set, so a live sensor reports
-        # attached in 10..12 against expected 12.
+        # 10 hooks, and up to 2 more where the kernel has the function.
         for attached in (10, 11, 12):
             with self.subTest(attached=attached):
-                line = json.dumps({"attached": attached, "audit": "attach", "expected": 12}) + "\n"
+                line = json.dumps({"attached": attached, "audit": "attach", "expected": attached}) + "\n"
                 self.assertEqual(lane.lifecycle_verdict(3, line), "PASS")
         self.assertEqual(lane.lifecycle_verdict(
             0, '{"attached":12,"audit":"attach","expected":12}\n'), "PASS")
         for code, output in [(0, reason), (4, "kernel 6.12"), (4, "object missing"),
                              (4, "permission denied"), (3, "partial without attach proof"),
                              (3, '{"attached":9,"audit":"attach","expected":12}\n'),
-                             (3, '{"attached":13,"audit":"attach","expected":12}\n'),
+                             (3, '{"attached":13,"audit":"attach","expected":13}\n'),
+                             (3, '{"attached":10,"audit":"attach","expected":12}\n'),
+                             (3, '{"attached":11,"audit":"attach","expected":10}\n'),
+                             (3, '{"attached":10,"audit":"attach","expected":10.0}\n'),
                              (3, '{"attached":10,"audit":"attach","expected":11}\n'),
                              (3, '{"attached":7,"audit":"attach","expected":7}\n'),
-                             (1, '{"attached":10,"audit":"attach","expected":12}\n'),
+                             (1, '{"attached":10,"audit":"attach","expected":10}\n'),
                              (3, '{"attached":10,"audit":"attach"}\n'),
-                             (3, '{"attached":10,"audit":"attach","expected":12,"extra":1}\n')]:
+                             (3, '{"attached":10,"audit":"attach","expected":10,"extra":1}\n')]:
             with self.subTest(code=code, output=output):
                 self.assertEqual(lane.lifecycle_verdict(code, output), "FAIL")
 
@@ -2988,7 +2988,7 @@ class ExecuteWiring(unittest.TestCase):
             out, lock = self._prepared_out(root)
             success = PartialReceipt.OCT13_LOG.encode()
             support = json.dumps({"audit": "attach", "attached": lane.LIFECYCLE_REQUIRED,
-                                  "expected": lane.LIFECYCLE_EXPECTED}).encode()
+                                  "expected": lane.LIFECYCLE_REQUIRED}).encode()
 
             def routed(command, log, *args, **kwargs):
                 if command[1:2] == ["report"]:
@@ -3013,7 +3013,7 @@ class ExecuteWiring(unittest.TestCase):
             root = Path(tmp)
             out, lock = self._prepared_out(root)
             success = json.dumps({"audit": "attach", "attached": lane.LIFECYCLE_REQUIRED,
-                                  "expected": lane.LIFECYCLE_EXPECTED}).encode()
+                                  "expected": lane.LIFECYCLE_REQUIRED}).encode()
 
             def routed(command, log, *args, **kwargs):
                 if command[1:2] == ["report"]:
@@ -3040,7 +3040,7 @@ class ExecuteWiring(unittest.TestCase):
             failure = b"test result: ok. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
             listing = (body + ": test\n1 test, 0 benchmarks\n").encode()
             support = json.dumps({"audit": "attach", "attached": lane.LIFECYCLE_REQUIRED,
-                                  "expected": lane.LIFECYCLE_EXPECTED}).encode()
+                                  "expected": lane.LIFECYCLE_REQUIRED}).encode()
 
             def routed(command, log, *args, **kwargs):
                 if "--list" in command:
@@ -3071,7 +3071,7 @@ class ExecuteWiring(unittest.TestCase):
             success = captured + PartialReceipt.OCT13_LOG.encode()
             listing = (body + ": test\n1 test, 0 benchmarks\n").encode()
             support = json.dumps({"audit": "attach", "attached": lane.LIFECYCLE_REQUIRED,
-                                  "expected": lane.LIFECYCLE_EXPECTED}).encode()
+                                  "expected": lane.LIFECYCLE_REQUIRED}).encode()
             self.assertEqual(lane.body_verdict(0, captured.decode()), "PASS")
 
             def routed(command, log, *args, **kwargs):
@@ -3318,7 +3318,7 @@ class ExecuteWiring(unittest.TestCase):
             passing = json.dumps(
                 {"audit": "attach",
                  "attached": lane.LIFECYCLE_REQUIRED,
-                 "expected": lane.LIFECYCLE_EXPECTED}).encode() + b"\n"
+                 "expected": lane.LIFECYCLE_REQUIRED}).encode() + b"\n"
             failing = b"no lifecycle announcement here\n"
             self.assertEqual(
                 lane.lifecycle_verdict(0, failing.decode()), "FAIL")

@@ -29,7 +29,7 @@ pub struct AggregateTerminalSample {
     pub drops: [u64; 8],
     /// Joined transport statistics, including bounded-sweep residue.
     pub drain: DrainStats,
-    /// Monotonic lower bound recorded before the first possible attach.
+    /// Monotonic time at which all hooks were attached and began to count.
     pub started_ns: u64,
     /// ctx-v1 writer-fence outcome: `Quiescent` (with the completion
     /// bound) proves no admitted writer remained when the terminal
@@ -39,6 +39,30 @@ pub struct AggregateTerminalSample {
 }
 
 impl AggregateTerminalSample {
+    /// A call that was inside a probe when the counting ended is still
+    /// counted, so the interval lasts until the last of them. A stamp
+    /// after `now` is not such a call; [`Self::validate_interval`]
+    /// refuses it.
+    fn include_last_calls(&mut self, now: u64) -> Result<(), BackendError> {
+        let mut last = self.snapshot.monotonic_ns;
+        let rows = self.snapshot.rows.iter().map(|row| row.as_bytes());
+        let totals = self.snapshot.totals.iter().map(|row| row.as_bytes());
+        for row in rows.chain(totals) {
+            if let ParsedRow::Agg { vagg, .. } | ParsedRow::Totals { vagg } =
+                parse_snapshot_row(row)?
+            {
+                last = last.max(vagg.last_ns);
+            }
+        }
+        for who in &self.who {
+            last = last.max(who.val.last_ns);
+        }
+        if last <= now {
+            self.snapshot.monotonic_ns = last;
+        }
+        Ok(())
+    }
+
     /// Reject contradictory clocks rather than clamping them into the interval.
     pub fn validate_interval(&self) -> Result<(), BackendError> {
         let end = self.snapshot.monotonic_ns;
@@ -107,10 +131,12 @@ pub(super) struct ConfiguredSession {
     /// bytes at configure time (miss-telemetry labels; empty when the
     /// table was unbuildable — telemetry then reads unavailable).
     pub(super) miss_sections: HashMap<String, String>,
-    /// Pre-attach miss absolutes (`None` when the baseline read
-    /// failed — fail-soft: the capture still runs, telemetry reads
-    /// unavailable rather than failing the session).
+    /// Miss absolutes read just before the counting began (`None` when
+    /// the baseline read failed — fail-soft: the capture still runs,
+    /// telemetry reads unavailable rather than failing the session).
     pub(super) miss_baseline: Option<Vec<AggProgMissAbs>>,
+    /// The same absolutes, read when the counting ended.
+    pub(super) misses_at_end: Option<Result<Vec<AggProgMissAbs>, String>>,
 }
 
 impl ConfiguredSession {
@@ -129,6 +155,7 @@ impl ConfiguredSession {
             attached_points,
             miss_sections,
             miss_baseline,
+            misses_at_end: None,
             drain: None,
             drain_stats: None,
             fence_outcome: None,
@@ -137,7 +164,7 @@ impl ConfiguredSession {
         }
     }
 
-    fn active(&self) -> Result<(), BackendError> {
+    pub(super) fn active(&self) -> Result<(), BackendError> {
         match &self.phase {
             SessionPhase::Active => Ok(()),
             _ => Err(protocol(
@@ -152,7 +179,7 @@ pub(super) fn protocol(reason: &'static str, detail: &str) -> BackendError {
     BackendError::Internal(InternalError::with_detail(reason, detail))
 }
 
-fn configured(
+pub(super) fn configured(
     state: &mut Option<ConfiguredSession>,
     generation: PlanGeneration,
 ) -> Result<&mut ConfiguredSession, BackendError> {
@@ -228,23 +255,32 @@ impl KCryptoBackend {
         result
     }
 
-    /// Detach links, then close the kernel fence (F1 order,
-    /// structural — the ONLY fence path; `finish_session` never calls
-    /// `close_kernel_fence` directly). Detaching FIRST stops new BPF
-    /// invocations at the source (fast quiescence under load + a
-    /// crisp session bound: nothing executes past detach); the fence
-    /// then refuses laggards (`CLOSED`) and drain-waits (polls +
-    /// visibility grace/rescan). The old order (fence-then-detach
-    /// with a single all-zero poll) issued the receipt while an
-    /// admitted writer's increment could still be invisible to the
-    /// closer — a torn terminal read. Map faults fail loud; deadline
-    /// exhaustion yields `Pending`, never a receipt.
-    fn detach_and_close_fence(
+    /// End the counting of all hooks at one moment, then detach them and
+    /// wait for the last writer (ADR-0009). Returns that moment too.
+    ///
+    /// Detaching takes about 0.1 s for each hook, so the fence is held
+    /// first: otherwise the last hook counts seconds longer than the
+    /// first one. The receipt still comes from the close after the
+    /// detach: no run can start then, the polls drain those inside, and
+    /// the grace with its second scan makes a late increment visible.
+    /// Map faults fail loud; an exhausted deadline yields `Pending`,
+    /// never a receipt.
+    fn end_counting(
         state: &mut ConfiguredSession,
-    ) -> Result<crate::kcrypto_fence::CloseOutcome, BackendError> {
+    ) -> Result<(u64, crate::kcrypto_fence::CloseOutcome), BackendError> {
+        let fence =
+            |err: crate::mapops::MapOpsError| protocol("kcrypto_fence_close", &err.to_string());
+        crate::kcrypto_fence::hold_kernel_fence(&state.sensor.loaded.maps).map_err(fence)?;
+        let ended_ns = crate::host::monotonic_ns()
+            .map_err(|err| protocol("kcrypto_terminal_clock", &err.to_string()))?;
+        // Runs skipped from here on are not missing from any count.
+        state.misses_at_end = Some(
+            snapshot_agg_misses(&state.sensor.loaded.progs, &state.miss_sections)
+                .map_err(|err| err.to_string()),
+        );
         state.sensor.links.clear();
-        crate::kcrypto_fence::close_kernel_fence(&state.sensor.loaded.maps)
-            .map_err(|err| protocol("kcrypto_fence_close", &err.to_string()))
+        let close = crate::kcrypto_fence::close_kernel_fence(&state.sensor.loaded.maps);
+        Ok((ended_ns, close.map_err(fence)?))
     }
 
     /// Close owned links once, join and check the drain, then read one terminal
@@ -256,19 +292,16 @@ impl KCryptoBackend {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let state = configured(&mut guard, generation)?;
         state.active()?;
-        // ctx-v1 fence close (ADR-0009, F1 order): detach FIRST, then
-        // refuse + drain — a `Quiescent` receipt proves the terminal
-        // reads below saw no admitted writer (nothing can start past
-        // detach+CLOSED; the grace+rescan closes the
-        // increment-visibility race). A `Pending` close keeps the
-        // sample a non-atomic sample (never exact).
-        let fence = Self::detach_and_close_fence(state)?;
-        // F-01: the receipt gates the terminal ctx read below — a
-        // `Pending` close must omit the line, never print a sample as
-        // terminal. Recorded before the drain stop so it survives a
-        // later drain failure (the fence fact stays factual).
-        state.fence_outcome = Some(fence);
         let result = (|| {
+            // A `Quiescent` receipt proves that the terminal reads below
+            // saw no admitted writer. A `Pending` close keeps the sample
+            // a non-atomic sample (never exact).
+            let (ended_ns, fence) = Self::end_counting(state)?;
+            // F-01: the receipt gates the terminal ctx read below — a
+            // `Pending` close must omit the line, never print a sample as
+            // terminal. Recorded before the drain stop so it survives a
+            // later drain failure (the fence fact stays factual).
+            state.fence_outcome = Some(fence);
             let drain = state
                 .drain
                 .take()
@@ -290,9 +323,8 @@ impl KCryptoBackend {
                     .map_err(|err| protocol("kcrypto_terminal_qskip", &err.to_string()))?;
                 let drops = snapshot_drops(&state.sensor)
                     .map_err(|err| protocol("kcrypto_terminal_drops", &err.to_string()))?;
-                snapshot.monotonic_ns = crate::host::monotonic_ns()
-                    .map_err(|err| protocol("kcrypto_terminal_clock", &err.to_string()))?;
-                let sample = AggregateTerminalSample {
+                snapshot.monotonic_ns = ended_ns;
+                let mut sample = AggregateTerminalSample {
                     snapshot,
                     who,
                     who_drops,
@@ -302,6 +334,9 @@ impl KCryptoBackend {
                     started_ns: state.started_ns,
                     fence,
                 };
+                let now = crate::host::monotonic_ns()
+                    .map_err(|err| protocol("kcrypto_terminal_clock", &err.to_string()))?;
+                sample.include_last_calls(now)?;
                 sample.validate_interval()?;
                 let integrity = integrity_for_snapshot(
                     &sample.snapshot,
@@ -471,7 +506,7 @@ impl KCryptoBackend {
 
     /// Terminal program-miss account from one post-finish read (M1
     /// Stage 1): per-program guard-skip deltas joined by (`section`,
-    /// `program_id`) bijection against the pre-attach baseline.
+    /// `program_id`) bijection against the baseline.
     /// Fail-closed on the fence receipt (same F-01 rule as ctx):
     /// `Pending` (or no fence attempt yet) is a protocol error, never
     /// a terminal read. Fail-SOFT on the telemetry itself: an
@@ -498,18 +533,15 @@ impl KCryptoBackend {
                 let Some(baseline) = state.miss_baseline.as_ref() else {
                     return Ok(miss_terminal_no_baseline());
                 };
-                let current =
-                    match snapshot_agg_misses(&state.sensor.loaded.progs, &state.miss_sections) {
-                        Ok(current) => current,
-                        Err(err) => {
-                            return Ok(MissTerminal::Unavailable {
-                                reason: format!("miss current unreadable: {err}"),
-                            });
-                        }
-                    };
-                Ok(miss_terminal_from_join(join_agg_miss_deltas(
-                    baseline, &current,
-                )))
+                Ok(match state.misses_at_end.as_ref() {
+                    Some(Ok(end)) => miss_terminal_from_join(join_agg_miss_deltas(baseline, end)),
+                    Some(Err(err)) => MissTerminal::Unavailable {
+                        reason: format!("miss current unreadable: {err}"),
+                    },
+                    None => MissTerminal::Unavailable {
+                        reason: "miss current unreadable: no reading at the end".to_owned(),
+                    },
+                })
             }
         }
     }

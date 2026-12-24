@@ -52,6 +52,17 @@ struct ObsPayload<'a> {
     duration_ns: Option<String>,
 }
 
+/// Longest native name the frozen event-v0 schema can carry.
+const MAX_NATIVE_NAME_CHARS: usize = 96;
+
+/// A native name as the wire can carry it, else null. Kernel names reach
+/// 127 bytes; a shortened name would read as a different algorithm.
+fn wire_name(name: &str) -> Option<&str> {
+    (1..=MAX_NATIVE_NAME_CHARS)
+        .contains(&name.chars().count())
+        .then_some(name)
+}
+
 /// kcrypto pending status (`-EINPROGRESS`); any other negative fails.
 const EINPROGRESS: i32 = 115;
 
@@ -195,7 +206,7 @@ impl JsonlWriter {
                 native_operation: &extra.native_operation,
                 native_result,
                 algorithm: AlgorithmPayload {
-                    safe_native_name: extra.algorithm_native.as_deref(),
+                    safe_native_name: extra.algorithm_native.as_deref().and_then(wire_name),
                     canonical_id: extra.algorithm_canonical.as_deref(),
                     resolution: &extra.algorithm_resolution,
                 },

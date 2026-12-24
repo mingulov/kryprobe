@@ -26,6 +26,10 @@ fn run_with_schema(
     stderr: &mut dyn Write,
     resolved: &ResolvedSchema,
 ) -> i32 {
+    if let Some(detail) = out.and_then(crate::cmd_report::preflight_out_writable) {
+        let _ = writeln!(stderr, "selftest synthetic: {detail}");
+        return 1;
+    }
     let backend = SyntheticBackend::new(canonical_script());
     let issuer = IdIssuer::default();
     let run = match backend.run_script(SessionId::new(1), &issuer) {

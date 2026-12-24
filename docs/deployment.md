@@ -65,9 +65,9 @@ $PREFIX/bin/kryprobe
 $PREFIX/bin/kryprobe-workload-helper
 $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
 $PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
-$PREFIX/bin/spine_fixture                             (v0.5.0 stage only)
-$PREFIX/kryprobe-bpf/spine.bpf.o                       (v0.5.0 stage only)
-$PREFIX/share/kryprobe/install-receipt.v2              (v0.5.0 stage)
+$PREFIX/bin/spine_fixture                             (since v0.5.0)
+$PREFIX/kryprobe-bpf/spine.bpf.o                       (since v0.5.0)
+$PREFIX/share/kryprobe/install-receipt.v2              (since v0.5.0)
 $PREFIX/share/kryprobe/install-receipt.v1              (v3 stage or no stage)
 ```
 
@@ -179,11 +179,13 @@ error directs the operator to inspect it.
 
 ## Kernel requirements
 
-Any kernel with BTF (`/sys/kernel/btf/vmlinux`), `bpf()`,
-fentry/fexit tracing, and ringbuf. There is no release-number
-floor: the `doctor` capability probes decide support, never
-`uname`. The request-lifecycle sensor needs fsession attach
-(type 58 — see ADR-0006); kernels without it refuse typed
+Linux 5.10 or newer (not 6.0) with BTF (`/sys/kernel/btf/vmlinux`),
+fentry/fexit tracing and ringbuf. KryProbe does not compare version numbers:
+the probes of `doctor` decide, never `uname`, so an older kernel with these
+features backported can work too. The
+[table of tested kernels](kcrypto-support.md#kernels-tested-with-070) has the
+limits of 5.10, 6.0 and RHEL 8. The request-lifecycle sensor needs fsession
+attach (type 58 — see ADR-0006); kernels without it refuse typed
 (`Unsupported`, never a silent no-op). The full profile × family
 × boundary × provider × kernel table is `docs/kcrypto-support.md`.
 

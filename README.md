@@ -13,22 +13,24 @@ coverage. Keys, PINs, passwords, payload bytes, and arbitrary target
 memory are never retained. BPF backends never perform privileged
 operations directly; they produce plans consumed by authority code.
 
-Status: the kcrypto backend is live. Beyond the thin-spine
-skeleton (session/target/authority model, CLI, reporting, synthetic
-backend, BPF spine, token lane, bench receipts), this tree ships
-system-wide kernel-crypto observation (`watch`/`report --system`),
-policy checks (`check --system`), and token-delegated privileged
-bring-up (`token mint|status`). `docs/commands.md` is the command
-reference; this file is the overview.
+## Start here
 
-This tree prepares **0.6.0**. The [candidate notes](docs/releases/v0.6.0.md)
-explain the standalone executable, native packages, live readiness and saved
-formats. The last published release is [0.5.1](docs/releases/v0.5.1.md);
-preparing these notes does not publish a new version. [Start with the 0.6.0
-operator guide](docs/kcrypto-quickstart-v0.6.0.md) for package choice,
-offline verification and a counted live window. The historical [0.5.0 quick
-start](docs/kcrypto-quickstart-v0.5.0.md) covers system and boot capture;
-[older releases](docs/releases/) retain their original measured scope.
+The [quick start](docs/kcrypto-quickstart.md) goes from a download to a first
+result. The most useful commands, as root:
+
+```sh
+kryprobe doctor                                          # can this host capture?
+kryprobe report --system --interval 10 --duration 60     # which program used which algorithm
+kryprobe report --system --duration 30                   # one detailed report
+kryprobe library-counts --system --duration 10 --all --format text   # direct kernel library calls
+```
+
+- [Command reference](docs/commands.md) and [JSON output](docs/json.md)
+- [Capture for hours or days](docs/interval-capture.md)
+- [Kernel support and limits](docs/kcrypto-support.md) and
+  [what the numbers prove](docs/kcrypto-evidence.md)
+- [Changes](CHANGELOG.md), [release notes](docs/releases/) and
+  [downloads](https://github.com/mingulov/kryprobe/releases)
 
 ## Backends
 
@@ -45,21 +47,21 @@ backend and is rejected by non-test decoders.
 
 ```
 kryprobe --version
-kryprobe doctor [--json]
+kryprobe doctor [--json] [--versions]
 kryprobe backends [--json]
 kryprobe inspect --pid N [--json]
-kryprobe selftest synthetic [--out FILE]
-kryprobe selftest bpf [--calls N] [--out FILE]
-kryprobe selftest token-smoke
-kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
-kryprobe token status [--bin PATH]
-kryprobe watch --system [--source S] [--duration N] [--token PATH] [--kcrypto-profile P] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
-kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--source S] [--token PATH] [--kcrypto-profile P] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
+kryprobe report --system --interval N [--duration N] [--format human|jsonl] [--out FILE]
+kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out FILE] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F] [--require-ready --session-out FILE]
 kryprobe report FILE
-kryprobe check --system --policy FILE [--duration N] [--source S] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata F]
-kryprobe <command> --help   # per-command help with examples (exit 0)
+kryprobe report --compare-rng-reference FILE
+kryprobe watch --system [--duration N] [the filters and groups of report]
+kryprobe check --system --policy FILE [--duration N] [--filter-cgroup-id ID] [--workload-metadata F]
+kryprobe library-counts --system --duration N [--all] [--format json|text]
+kryprobe token mint | token status
+kryprobe selftest synthetic | bpf | token-smoke
 kryprobe boot capture|finalize|persist|units   # opt-in boot capture, see docs/kcrypto-boot-capture.md
-kryprobe plan|observe|run ...   # honest stub: exits 4, see below
+kryprobe plan|observe|run ...                  # not implemented: exits 4
+kryprobe <command> --help                      # all options, with examples
 ```
 
 `doctor` prints the capability probe matrix and degrades honestly
@@ -78,29 +80,29 @@ validate structurally — see `docs/commands.md`.)
 `plan`, `observe`, and `run` parse their arguments and exit 4 with a
 typed `unsupported-in-thin-spine` marker; they never pretend success.
 
-`watch --system`, `report --system`, and `check --system` are the
-system-wide kcrypto commands: `--system` select-all is the only v0.1
-scope. `watch` runs until stopped and then prints its tables; `report` runs one bounded
-capture (human, `json`, or validated event-v0 `jsonl`); `check`
-evaluates one capture against an explicit policy file.
-`--token PATH` overrides token discovery on all three
-(see `docs/commands.md` and `docs/deployment.md`).
-`--kcrypto-profile` selects `api-returns` (default, needs BTF + fexit + ringbuf)
-or `request-lifecycle` (per-request lifecycles, needs kernel 7.0+);
-the profile × family × boundary × provider × kernel table lives in
-`docs/kcrypto-support.md`.
+`watch`, `report` and `check` always observe the whole system; `--system`
+is required. `report` captures for a fixed time, `watch` until it is stopped,
+and `check` compares one capture with a policy file. `report --interval N`
+reports every N seconds and can run for days. `--filter-pid`, `--filter-uid`
+and `--filter-comm` choose which callers are shown; the capture and the totals
+stay system-wide. A live capture needs Linux 5.10 or newer (not 6.0), for
+example Debian 11, Ubuntu 22.04 or RHEL 9. The same binary works on all of them.
 
-M1 adds workload views on the system-wide commands: `--group-by
-cgroup|container` renders per-workload crypto call counts joined to
-kernel context, `--filter-cgroup-id ID` narrows to one exact cgroup,
-`--workload-metadata FILE` binds operator metadata (asserted /
-stale / unresolved — never guessed), and `--format workload-json`
-emits the machine-readable `kryprobe.workload-report.v2` bytes that
-`report FILE` replays later with no helper and no host queries.
-Scoped `check --filter-cgroup-id` evaluates one cgroup view against
-a scoped policy. Pod/runtime selectors refuse until M2; see
-`docs/commands.md` and the recipes in
-`docs/kcrypto-quickstart.md` §6.
+`--kcrypto-profile` selects `api-returns` (default, needs BTF + fexit +
+ringbuf) or `request-lifecycle` (single requests, needs kernel 7.0+). The table
+of profiles, families and kernels is in `docs/kcrypto-support.md`.
+
+`--group-by cgroup|container` counts calls for each workload, and
+`--filter-cgroup-id ID` reports on one cgroup. `--workload-metadata FILE` adds
+container names from a file that you provide; they are marked asserted, stale or
+unresolved, never guessed. `--format workload-json` saves such a report, and
+`report FILE` shows it later on any host. See the
+[quick start](docs/kcrypto-quickstart.md#6-calls-for-each-cgroup-or-container).
+
+`library-counts` counts calls of kernel crypto library functions, which some
+kernel code (WireGuard, for example) uses without the crypto API. These counts
+have no callers and must not be added to a report. It needs root. See
+[its rules](docs/decisions/ADR-0016.md).
 
 ## Exit codes
 
@@ -166,7 +168,7 @@ agent workflow rules. Human contributors need three procedures:
   goldens below.
 - Privileged lanes: `cargo xtask test bpf` builds the BPF objects
   and runs the runnable privileged suites (honest `Denied` without
-  caps). The sudo lanes (`#[ignore]`d tests naming \"the lane lock\"
+  caps). The sudo lanes (`#[ignore]`d tests naming "the lane lock"
   or a lease) run under sudo with the workspace lane lock —
   lane-exclusive, never alongside other BPF activity.
 - Goldens: byte-exact expectations live under `tests/goldens/` (CLI,
@@ -184,7 +186,7 @@ version bump, additive only.
 
 ## Roadmap
 
-See [ROADMAP.md](ROADMAP.md) for open work and what the 0.6.0 candidate does not yet guarantee.
+See [ROADMAP.md](ROADMAP.md) for open work.
 
 ## License
 

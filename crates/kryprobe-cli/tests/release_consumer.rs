@@ -191,7 +191,7 @@ if [ "$#" -eq 3 ] && [ "$1" = doctor ] && [ "$2" = --versions ] && [ "$3" = --js
     lifecycle=$(sha256sum "$objects/kcrypto-lifecycle.bpf.o")
     printf '{"pins_enforced":true,"profile_pins_enforced":true,"kcrypto":{"path":"%s/kcrypto.bpf.o","sha256":"%s"},"kcrypto_lifecycle":{"path":"%s/kcrypto-lifecycle.bpf.o","sha256":"%s"}}\n' "$objects" "${aggregate%% *}" "$objects" "${lifecycle%% *}"
 elif [ "$#" -eq 4 ] && [ "$1" = token ] && [ "$3" = --bin ] && [ "$4" = "$0" ]; then
-    case "$2" in mint|status) : ;; *) exit 98 ;; esac
+    case "$2" in mint) : ;; status) exit "${KRYPROBE_TEST_TOKEN_STATUS:-0}" ;; *) exit 98 ;; esac
 elif [ "$#" -eq 1 ] && [ "$1" = doctor ]; then
     cat "$KRYPROBE_TEST_DOCTOR_OUT"
     printf '%s\n' 'doctor diagnostic on stderr' >&2
@@ -242,6 +242,9 @@ fi
         }
         Some("destdir") => {
             cmd.arg("--destdir").arg(scratch.path().join("destdir"));
+        }
+        Some("token-status") => {
+            cmd.env("KRYPROBE_TEST_TOKEN_STATUS", "4");
         }
         Some("non-root") => {}
         None => {}
@@ -360,6 +363,18 @@ fn installer_requires_one_well_formed_row_per_selected_predicate() {
             assert!(!String::from_utf8_lossy(&out.stdout).contains("+ install verified"));
         }
     }
+}
+
+#[test]
+fn installer_names_a_failed_token_status() {
+    let out = install_doctor_fixture(b"doctor must not run\n", 7, Some("token-status"));
+    assert_eq!(out.status.code(), Some(4), "token status is preserved");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("install.sh: token status verify failed (exit 4)"),
+        "{stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("+ install verified"));
 }
 
 #[test]
@@ -742,7 +757,8 @@ fn write_strip_wrapper(path: &Path) {
 /// A custom `CARGO_TARGET_DIR` build stages the executable from that
 /// build — not a distinguishable prior binary sitting in the default
 /// target. The strip setting differentiates the two real builds
-/// without touching source; the default target is left alone.
+/// without touching source; the default target is left alone. The
+/// directory is new, so this is also the build from scratch.
 #[test]
 fn build_release_stages_actual_target_dir_build() {
     let scratch = kryprobe_testkit::TempDir::named("target-dir-stage").expect("scratch");
@@ -758,6 +774,7 @@ fn build_release_stages_actual_target_dir_build() {
     let wrapper = scratch.path().join("cargo-stripped.sh");
     write_strip_wrapper(&wrapper);
     let isolated = scratch.path().join("isolated-target");
+    assert!(!isolated.exists(), "target dir starts cold");
     let stage = scratch.path().join("pkg");
     let out = run(Command::new("sh")
         .arg(&script)
@@ -834,38 +851,11 @@ fn build_release_stages_relative_target_dir_build() {
     std::fs::remove_dir_all(root.join(&rel)).expect("cleanup");
 }
 
-/// A cold target dir (never built — no prebuilt binary to lean on)
-/// still stages: the script builds from scratch. A private scratch
-/// target dir proves the precondition; tests never mutate the shared
-/// ambient/default target dirs (concurrent script runs and sibling
-/// hashes race on them).
-#[test]
-fn build_release_builds_cold_target_dir() {
-    let scratch = kryprobe_testkit::TempDir::named("target-dir-cold").expect("scratch");
-    let script = workspace_root().join("packaging/build-release.sh");
-    let isolated = scratch.path().join("cold-target");
-    assert!(!isolated.exists(), "target dir starts cold");
-    let stage = scratch.path().join("pkg");
-    let out = run(Command::new("sh")
-        .arg(&script)
-        .args(["--dest"])
-        .arg(&stage)
-        .env("CARGO_TARGET_DIR", &isolated));
-    assert!(
-        out.status.success(),
-        "cold-target build stages: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        sha256_file(&stage.join("bin/kryprobe")),
-        sha256_file(&isolated.join("release/kryprobe")),
-        "stage contains the cold build"
-    );
-}
-
 /// `--dest` accepts relative and absolute directories: both stage a
 /// pin-enforced release. The relative form is resolved against the
-/// caller's directory before the script changes directory.
+/// caller's directory before the script changes directory; the
+/// absolute form goes through a symlinked directory, which the staged
+/// binary reports by its physical path.
 #[test]
 fn build_release_accepts_relative_and_absolute_dest() {
     let scratch = kryprobe_testkit::TempDir::named("dest-paths").expect("scratch");
@@ -879,7 +869,8 @@ fn build_release_accepts_relative_and_absolute_dest() {
         "relative --dest stages: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let abs = scratch.path().join("abs-pkg");
+    std::os::unix::fs::symlink(".", scratch.path().join("link")).expect("link");
+    let abs = scratch.path().join("link/abs-pkg");
     assert!(abs.is_absolute(), "test premise: absolute control");
     let out = run(Command::new("sh").arg(&script).args(["--dest"]).arg(&abs));
     assert!(

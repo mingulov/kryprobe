@@ -14,7 +14,7 @@
 //! denials also exit 4; worker failures and leaks are exit 1 (never
 //! silent, never unmarked skips).
 
-use crate::cmd_selftest::{locate_bpf_object, sibling_binary};
+use crate::cmd_selftest::{MISSING_SPINE, locate_bpf_object, sibling_binary};
 use kryprobe_privilege::host as priv_host;
 use kryprobe_privilege::token::{TokenError, denial_proves_no_token_support, run_smoke_roundtrip};
 use std::io::Write;
@@ -55,10 +55,7 @@ pub fn run(stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         return 4;
     };
     let Some(object) = locate_bpf_object() else {
-        let _ = writeln!(
-            stderr,
-            "selftest token-smoke: missing object (run `cargo xtask build --bpf`)"
-        );
+        let _ = writeln!(stderr, "selftest token-smoke: {MISSING_SPINE}");
         return 4;
     };
     match run_smoke_roundtrip(&worker, &object) {

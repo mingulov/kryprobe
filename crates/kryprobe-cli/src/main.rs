@@ -44,6 +44,9 @@ impl StdoutGuard<kryprobe_privilege::host::InterruptibleWriter> {
 impl<W: Write> Write for StdoutGuard<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self.inner.write(buf) {
+            // Not a failure: the caller repeats the write, or says itself
+            // that it gave up.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Err(err),
             Err(err) if self.failed.is_none() => {
                 self.failed = Some(err.to_string());
                 Err(err)
@@ -97,9 +100,23 @@ fn main() {
     // `install_sigint_flag` never clears (pre-set arrivals must
     // survive into the capture); the CLI wipes once here instead.
     kryprobe_privilege::host::SIGINT_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
-    let argv: Vec<String> = std::env::args_os()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    // Never rewrite an argument: a lossy path would silently name
+    // (and write) another file.
+    let mut argv = Vec::new();
+    for (index, arg) in std::env::args_os().enumerate() {
+        match arg.into_string() {
+            Ok(arg) => argv.push(arg),
+            // argv[0] is never parsed.
+            Err(arg) if index == 0 => argv.push(arg.to_string_lossy().into_owned()),
+            Err(arg) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "kryprobe: argument {index} is not valid UTF-8: {arg:?}"
+                );
+                std::process::exit(2);
+            }
+        }
+    }
     // P7-N1: production stdout is the interruptible fd writer (a
     // fresh SIGINT aborts a stalled terminal emit within ~50 ms
     // instead of hanging a blocked write under `SA_RESTART`).
@@ -111,7 +128,7 @@ fn main() {
     let mut stdout = match kryprobe_privilege::host::InterruptibleWriter::stdout() {
         Ok(writer) => StdoutGuard::new(writer),
         Err(err) => {
-            eprintln!("kryprobe: stdout unusable: {err}");
+            let _ = writeln!(std::io::stderr(), "kryprobe: stdout unusable: {err}");
             std::process::exit(STDOUT_FAILED);
         }
     };
@@ -161,6 +178,29 @@ mod tests {
         // A second failure does not overwrite the first.
         assert!(guard.write(b"boom").is_err());
         assert_eq!(guard.failed(), Some("boom"));
+    }
+
+    /// A reader that is slow while a stop signal waits: the write is
+    /// repeated and succeeds, so nothing is missing and 0 stays 0.
+    #[test]
+    fn a_repeated_write_is_not_a_failure() {
+        struct SlowOnce(bool);
+        impl Write for SlowOnce {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut guard = StdoutGuard::new(SlowOnce(true));
+        guard.write_all(b"evidence").expect("retried");
+        let mut stderr = Vec::new();
+        assert_eq!(finish(0, &mut guard, &mut stderr), 0);
+        assert!(stderr.is_empty());
     }
 
     /// P2r2/R2(b): a flush-ONLY failure (writes succeed, the final

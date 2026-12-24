@@ -58,7 +58,7 @@ pub const STATUS_CANONICAL: &str = "status_canonical";
 pub const EXECUTION: &str = "execution";
 /// Unobserved-result note (agg, `KRES_UNOBSERVED` only).
 pub const RESULT_NOTE: &str = "result_note";
-/// Ident marker kind (`ident`/`overflow`/`unknown`).
+/// Ident marker kind (`ident`/`overflow`/`ctx_overflow`/`unknown`).
 pub const IDENT_KIND: &str = "ident_kind";
 /// Name-length block (`NAME_LENS_KEYS`).
 pub const NAME_LENS: &str = "name_lens";

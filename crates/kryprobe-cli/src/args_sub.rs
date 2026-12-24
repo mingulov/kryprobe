@@ -279,23 +279,6 @@ const KERNEL_CRYPTO_SOURCE: &str = "kernel-crypto";
 /// The maximum user-requested capture window is 24 hours.
 const MAX_DURATION_SECS: u64 = 86_400;
 
-/// Exactly-once guard for single-value flags (A8+B6): a repeated
-/// flag is a usage error even when both values agree — silently
-/// keeping the last value risks a wrong-process snapshot (`--pid`)
-/// or a misdirected output (`--out`, token mint operands), so
-/// document-last-wins stays rejected. Call sites: `parse_inspect`
-/// (`--pid`), the three `--out` sites (`parse_out_only`, selftest
-/// bpf, live report), and `parse_token` (`mint --bin`/`--receipt`,
-/// `status --bin`). Other single-value flags (`--token`,
-/// `--duration`, …) are NOT covered here; the parser-wide audit is
-/// deferred.
-fn reject_repeat<T>(slot: &Option<T>, flag: &str, what: &str) -> Result<(), ArgsError> {
-    if slot.is_some() {
-        return Err(usage(format!("{what}: {flag} may occur only once")));
-    }
-    Ok(())
-}
-
 /// Parses `inspect --pid N [--json]` (requires exactly one pid).
 pub(crate) fn parse_inspect(args: &[String], json: bool) -> Result<Command, ArgsError> {
     let mut pid: Option<u32> = None;
@@ -308,12 +291,9 @@ pub(crate) fn parse_inspect(args: &[String], json: bool) -> Result<Command, Args
                 rest = tail;
             }
             "--pid" => {
-                let Some((value, tail)) = tail.split_first() else {
-                    return Err(usage("inspect: --pid needs a value"));
-                };
-                reject_repeat(&pid, "--pid", "inspect")?;
+                let (value, next) = take_value(tail, "--pid", "inspect")?;
                 pid = Some(value.parse().map_err(|_| usage("inspect: invalid --pid"))?);
-                rest = tail;
+                rest = next;
             }
             other => return Err(usage(format!("inspect: unexpected '{other}'"))),
         }
@@ -341,24 +321,19 @@ pub(crate) fn parse_selftest(args: &[String]) -> Result<Command, ArgsError> {
             while let Some((arg, tail)) = rest.split_first() {
                 match arg.as_str() {
                     "--calls" => {
-                        let Some((value, tail)) = tail.split_first() else {
-                            return Err(usage("selftest bpf: --calls needs a value"));
-                        };
+                        let (value, next) = take_value(tail, "--calls", "selftest bpf")?;
                         calls = value
                             .parse()
                             .map_err(|_| usage("selftest bpf: invalid --calls"))?;
                         if calls == 0 {
                             return Err(usage("selftest bpf: --calls must be >= 1"));
                         }
-                        rest = tail;
+                        rest = next;
                     }
                     "--out" => {
-                        let Some((value, tail)) = tail.split_first() else {
-                            return Err(usage("selftest bpf: --out needs a value"));
-                        };
-                        reject_repeat(&out, "--out", "selftest bpf")?;
+                        let (value, next) = take_value(tail, "--out", "selftest bpf")?;
                         out = Some(PathBuf::from(value));
-                        rest = tail;
+                        rest = next;
                     }
                     other => return Err(usage(format!("selftest bpf: unexpected '{other}'"))),
                 }
@@ -383,12 +358,9 @@ fn parse_out_only(args: &[String], what: &str) -> Result<Option<PathBuf>, ArgsEr
         if arg != "--out" {
             return Err(usage(format!("{what}: unexpected '{arg}'")));
         }
-        let Some((value, tail)) = tail.split_first() else {
-            return Err(usage(format!("{what}: --out needs a value")));
-        };
-        reject_repeat(&out, "--out", what)?;
+        let (value, next) = take_value(tail, "--out", what)?;
         out = Some(PathBuf::from(value));
-        rest = tail;
+        rest = next;
     }
     Ok(out)
 }
@@ -472,7 +444,14 @@ fn cgroup_hint(what: &str, arg: &str) -> ArgsError {
     ))
 }
 
-/// Takes the value after a `--flag` (missing value is a usage error).
+/// Takes the value after a single-value `--flag`. Refused as usage
+/// errors, for every such flag of every command:
+/// - no value, or another option where the value belongs: taking it
+///   would drop that option and use its name as a path or filter
+///   (`./--name` still spells such a file);
+/// - the same flag again later: keeping either value silently risks a
+///   wrong-process snapshot or a misdirected output. Option names are
+///   never values, so a later occurrence is always a repeat.
 fn take_value<'a>(
     tail: &'a [String],
     flag: &str,
@@ -481,6 +460,14 @@ fn take_value<'a>(
     let Some((value, rest)) = tail.split_first() else {
         return Err(usage(format!("{what}: {flag} needs a value")));
     };
+    if value.starts_with("--") {
+        return Err(usage(format!(
+            "{what}: {flag} needs a value, got '{value}'"
+        )));
+    }
+    if rest.iter().any(|arg| arg == flag) {
+        return Err(usage(format!("{what}: {flag} may occur only once")));
+    }
     Ok((value, rest))
 }
 
@@ -509,6 +496,19 @@ fn parse_duration(value: &str, what: &str) -> Result<u64, ArgsError> {
     Ok(seconds)
 }
 
+/// Length of one interval in seconds, with the same bounds as a capture.
+fn parse_interval(value: &str) -> Result<u64, ArgsError> {
+    value
+        .parse()
+        .ok()
+        .filter(|seconds| (1..=MAX_DURATION_SECS).contains(seconds))
+        .ok_or_else(|| {
+            usage(format!(
+                "report: --interval must be 1..={MAX_DURATION_SECS} seconds"
+            ))
+        })
+}
+
 /// Capture profile by exact name; anything else is invalid input
 /// (exit 2), never a silent default.
 fn parse_profile(value: &str, what: &str) -> Result<LifecycleProfile, ArgsError> {
@@ -527,6 +527,24 @@ fn parse_filter_id(value: &str, flag: &str, what: &str) -> Result<u32, ArgsError
             "{what}: invalid {flag} '{value}' (exact unsigned id)"
         ))
     })
+}
+
+/// Thread-name filter. The kernel keeps 15 bytes of a name, so a longer
+/// value would match nothing and hide every row. An invalid raw byte is
+/// shown, and matched, as one U+FFFD.
+fn parse_filter_comm(value: &str, what: &str) -> Result<String, ArgsError> {
+    const MAX_COMM_BYTES: usize = 15;
+    let raw_len: usize = value
+        .chars()
+        .map(|c| if c == '\u{fffd}' { 1 } else { c.len_utf8() })
+        .sum();
+    if raw_len > MAX_COMM_BYTES {
+        let kept = String::from_utf8_lossy(&value.as_bytes()[..MAX_COMM_BYTES]);
+        return Err(usage(format!(
+            "{what}: --filter-comm '{value}' can match nothing: the kernel cuts thread names to {MAX_COMM_BYTES} bytes; use '{kept}'"
+        )));
+    }
+    Ok(value.to_owned())
 }
 
 /// Workload row grouping by exact name; anything else is invalid
@@ -647,7 +665,7 @@ pub(crate) fn parse_watch(args: &[String]) -> Result<Command, ArgsError> {
             }
             "--filter-comm" => {
                 let (value, next) = take_value(tail, "--filter-comm", "watch")?;
-                filter.comm = Some(value.to_owned());
+                filter.comm = Some(parse_filter_comm(value, "watch")?);
                 rest = next;
             }
             "--group-by" => {
@@ -700,6 +718,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
     let mut system = false;
     let mut source = KERNEL_CRYPTO_SOURCE.to_owned();
     let mut duration = None;
+    let mut interval = None;
     let mut format = ReportFormat::Human;
     let mut out = None;
     let mut token = None;
@@ -734,6 +753,11 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
                 duration = Some(parse_duration(value, "report")?);
                 rest = next;
             }
+            "--interval" => {
+                let (value, next) = take_value(tail, "--interval", "report")?;
+                interval = Some(parse_interval(value)?);
+                rest = next;
+            }
             "--format" => {
                 let (value, next) = take_value(tail, "--format", "report")?;
                 format = match value {
@@ -751,7 +775,6 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             }
             "--out" => {
                 let (value, next) = take_value(tail, "--out", "report")?;
-                reject_repeat(&out, "--out", "report")?;
                 out = Some(PathBuf::from(value));
                 rest = next;
             }
@@ -774,7 +797,6 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             }
             "--session-out" => {
                 let (value, next) = take_value(tail, "--session-out", "report")?;
-                reject_repeat(&session_out, "--session-out", "report")?;
                 session_out = Some(PathBuf::from(value));
                 rest = next;
             }
@@ -790,7 +812,7 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             }
             "--filter-comm" => {
                 let (value, next) = take_value(tail, "--filter-comm", "report")?;
-                filter.comm = Some(value.to_owned());
+                filter.comm = Some(parse_filter_comm(value, "report")?);
                 rest = next;
             }
             "--group-by" => {
@@ -823,6 +845,40 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
         || filter_cgroup_id.is_some()
         || workload_metadata.is_some()
         || format == ReportFormat::WorkloadJson;
+    if let Some(interval) = interval {
+        let single = [
+            (profile != LifecycleProfile::ApiReturns, "--kcrypto-profile"),
+            (expose_stack_ips, "--expose-stack-ips"),
+            (exclude_selftest, "--exclude-selftest"),
+            (require_ready, "--require-ready"),
+            (session_out.is_some(), "--session-out"),
+            (
+                filter.is_active(),
+                "--filter-pid/--filter-uid/--filter-comm",
+            ),
+            (workload, "workload options"),
+        ];
+        if let Some((_, flag)) = single.iter().find(|(given, _)| *given) {
+            return Err(usage(format!(
+                "report: --interval cannot be combined with {flag}"
+            )));
+        }
+        if format == ReportFormat::Json {
+            return Err(usage("report: --interval needs --format human or jsonl"));
+        }
+        if out.is_some() && format != ReportFormat::Jsonl {
+            return Err(usage(
+                "report: --interval writes files only with --format jsonl",
+            ));
+        }
+        return Ok(Command::ReportIntervals {
+            interval,
+            duration,
+            jsonl: format == ReportFormat::Jsonl,
+            out,
+            token,
+        });
+    }
     check_workload_profile("report", workload, profile)?;
     check_workload_filters("report", workload, &filter)?;
     // The brief-exact JSON doc and the JSONL envelopes render live
@@ -896,6 +952,17 @@ fn parse_report_live(args: &[String]) -> Result<Command, ArgsError> {
             "report: --session-out and --out must be independent (one destination inside the other would invalidate it when the atomic rename lands)"
                 .to_string(),
         ));
+    }
+    // The metadata file is an input: a destination naming it would
+    // replace it with the report.
+    if let Some(metadata) = workload_metadata.as_ref() {
+        for (flag, dest) in [("--out", &out), ("--session-out", &session_out)] {
+            if dest.as_ref().is_some_and(|d| same_output_file(d, metadata)) {
+                return Err(usage(format!(
+                    "report: {flag} and --workload-metadata must differ (the report would replace its input)"
+                )));
+            }
+        }
     }
     // P2D: the proven-provenance cut covers the historical live
     // views only. The jsonl envelopes are raw evidence exports
@@ -1053,13 +1120,11 @@ pub(crate) fn parse_token(args: &[String]) -> Result<Command, ArgsError> {
                 match arg.as_str() {
                     "--bin" => {
                         let (value, next) = take_value(tail, "--bin", "token mint")?;
-                        reject_repeat(&bin, "--bin", "token mint")?;
                         bin = Some(PathBuf::from(value));
                         rest = next;
                     }
                     "--receipt" => {
                         let (value, next) = take_value(tail, "--receipt", "token mint")?;
-                        reject_repeat(&receipt, "--receipt", "token mint")?;
                         receipt = Some(PathBuf::from(value));
                         rest = next;
                     }
@@ -1083,7 +1148,6 @@ pub(crate) fn parse_token(args: &[String]) -> Result<Command, ArgsError> {
                 match arg.as_str() {
                     "--bin" => {
                         let (value, next) = take_value(tail, "--bin", "token status")?;
-                        reject_repeat(&bin, "--bin", "token status")?;
                         bin = Some(PathBuf::from(value));
                         rest = next;
                     }
@@ -1119,19 +1183,16 @@ fn parse_boot_root<'a>(
     match arg {
         "--run-root" => {
             let (value, next) = take_value(tail, "--run-root", what)?;
-            reject_repeat(&roots.run_root, "--run-root", what)?;
             roots.run_root = Some(PathBuf::from(value));
             Ok((true, next))
         }
         "--store-root" => {
             let (value, next) = take_value(tail, "--store-root", what)?;
-            reject_repeat(&roots.store_root, "--store-root", what)?;
             roots.store_root = Some(PathBuf::from(value));
             Ok((true, next))
         }
         "--boot-id" => {
             let (value, next) = take_value(tail, "--boot-id", what)?;
-            reject_repeat(&roots.boot_id, "--boot-id", what)?;
             if let Err(detail) = crate::boot::validate_boot_id(value) {
                 return Err(usage(format!("{what}: invalid --boot-id ({detail})")));
             }
@@ -1184,13 +1245,11 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
                 match arg.as_str() {
                     "--duration" => {
                         let (value, next) = take_value(tail, "--duration", what)?;
-                        reject_repeat(&duration, "--duration", what)?;
                         duration = Some(parse_duration(value, what)?);
                         rest = next;
                     }
                     "--token" => {
                         let (value, next) = take_value(tail, "--token", what)?;
-                        reject_repeat(&token, "--token", what)?;
                         token = Some(PathBuf::from(value));
                         rest = next;
                     }
@@ -1242,9 +1301,6 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
                 match arg.as_str() {
                     "--prefix" => {
                         let (value, next) = take_value(tail, "--prefix", what)?;
-                        if prefix.is_some() {
-                            return Err(usage(format!("{what}: --prefix may occur only once")));
-                        }
                         if !value.starts_with('/') {
                             return Err(usage(format!("{what}: --prefix must be absolute")));
                         }
@@ -1297,7 +1353,6 @@ pub(crate) fn parse_boot(args: &[String]) -> Result<Command, ArgsError> {
                     }
                     "--out-dir" => {
                         let (value, next) = take_value(tail, "--out-dir", what)?;
-                        reject_repeat(&out_dir, "--out-dir", what)?;
                         let dir = PathBuf::from(value);
                         match std::fs::metadata(&dir) {
                             Ok(meta) if meta.is_dir() => {}

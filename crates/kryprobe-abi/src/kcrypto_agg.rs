@@ -199,10 +199,11 @@ pub const KCTL_HEALTH: u8 = 5;
 /// corrupt (the value only ever saturates upward).
 pub const KIDN_DROPS: u64 = u64::MAX;
 
-/// `KKEYLEN` capacity: per-identity setkey-length rows (v0.5.0 P2 —
-/// the `KERR`/`KPARAMS` 256-entry precedent: identity-scoped state,
-/// not per-operation data).
-pub const KKEYLEN_MAX_ENTRIES: u32 = 256;
+/// Rows of the tables with one row for each algorithm, driver, operation,
+/// result and context (`KAGG`, `KIDN`, `KERR`, `KPARAMS`, `KCTXOVF`) or for
+/// some of these (`KKEYLEN`). A RHEL 10 boot in FIPS mode, with the
+/// kernel's self-tests, needs 464.
+pub const KAGG_MAX_ENTRIES: u32 = 1024;
 
 /// `KATTRLOSS` slots: one per fexit program ordinal (F02/BPF2 —
 /// the K5 attribution-insert-failure flag lives in its own
@@ -353,12 +354,10 @@ pub struct KConfig {
     /// Reserved, zero.
     pub _pad4: [u8; 3],
     /// `crypto_alg.cra_name` array extent in bytes, clamped to 128
-    /// (R5-M1: the BPF stops its alg probe read at this length; the
-    /// R4-M1 scan bound backstops it).
+    /// (R5-M1: the BPF stops its alg probe read at this length).
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` array extent in bytes, clamped
-    /// to 128 (same R5-M1 read bound + R4-M1 scan backstop for the
-    /// driver copy).
+    /// to 128 (same R5-M1 read bound for the driver copy).
     pub alg_drv_len: u32,
     /// `crypto_type.tfmsize` member offset (bytes; D3 alloc-chase
     /// fix — `crypto_alloc_tfm_node` returns the frontend-tfm
@@ -1025,10 +1024,11 @@ pub fn kh_of(fam: u8, op: u8, res: u8, ctx: u8, alg: &[u64; 16], drv: &[u64; 16]
 /// Fold per-CPU `VAgg` lanes into one total.
 ///
 /// Counters and histogram lanes sum saturating; `first_ns` is the minimum
-/// over lanes with `calls > 0` (a zero-`calls` lane holds `first_ns == 0`
-/// and must not poison the min); `last_ns` is the maximum; both stamps
-/// are 0 when no lane observed anything. BPF-full-path overflow needs
-/// 256+ distinct identities, so it is untestable live — the synthetic
+/// over stamped lanes with `calls > 0` (a zero-`calls` lane holds
+/// `first_ns == 0`, and so does a busy lane that a live read catches
+/// between its first count and its stamp; neither may poison the min);
+/// `last_ns` is the maximum; both stamps are 0 when no lane holds one. BPF-full-path overflow needs
+/// more than [`KAGG_MAX_ENTRIES`] distinct identities, so it is untestable live — the synthetic
 /// fold tests + no-overflow gates are the backstop.
 #[must_use]
 pub fn fold_vagg(lanes: &[VAgg]) -> VAgg {
@@ -1045,7 +1045,7 @@ pub fn fold_vagg(lanes: &[VAgg]) -> VAgg {
         for (slot, add) in out.lat.iter_mut().zip(lane.lat.iter()) {
             *slot = slot.saturating_add(*add);
         }
-        if lane.calls > 0 {
+        if lane.calls > 0 && lane.first_ns != 0 {
             any = true;
             first = first.min(lane.first_ns);
         }
@@ -1084,7 +1084,7 @@ pub fn try_fold_vagg(lanes: &[VAgg]) -> Option<VAgg> {
         for (slot, add) in out.lat.iter_mut().zip(lane.lat.iter()) {
             *slot = slot.checked_add(*add)?;
         }
-        if lane.calls > 0 {
+        if lane.calls > 0 && lane.first_ns != 0 {
             any = true;
             first = first.min(lane.first_ns);
         }
@@ -1101,8 +1101,8 @@ pub fn try_fold_vagg(lanes: &[VAgg]) -> Option<VAgg> {
 /// `tid`/`comm` fold separately from the latest-writer lane
 /// (greatest `last_ns`, first on ties); `calls` sums checked (the
 /// [`try_fold_vagg`] N5 contract: a saturated input word or an
-/// overflowing sum refuses); `first_ns` is the minimum over lanes
-/// with `calls > 0` (0 when no lane observed anything); `last_ns`
+/// overflowing sum refuses); `first_ns` is the minimum over stamped
+/// lanes with `calls > 0` (0 when there is none); `last_ns`
 /// is the maximum. The folded value carries
 /// [`KWHO_IDENTITY_PRESENT`] (qualified insertion-observed
 /// identity) with zero reserved padding.
@@ -1158,6 +1158,7 @@ impl WhoFold {
     fn select(values: impl Iterator<Item = Option<(u64, u64, u64, u32)>>) -> Option<Self> {
         let mut source = None;
         let (mut calls, mut first_ns, mut last_ns, mut winner) = (0u64, u64::MAX, 0, 0);
+        let mut stamped = false;
         for (i, lane) in values.enumerate() {
             let (n, first, last, mark) = lane?;
             match mark {
@@ -1169,7 +1170,8 @@ impl WhoFold {
                 return None;
             }
             calls = calls.checked_add(n)?;
-            if n > 0 {
+            if n > 0 && first != 0 {
+                stamped = true;
                 first_ns = first_ns.min(first);
             }
             if last > last_ns {
@@ -1181,7 +1183,7 @@ impl WhoFold {
             source: source?,
             winner,
             calls,
-            first_ns: if calls == 0 { 0 } else { first_ns },
+            first_ns: if stamped { first_ns } else { 0 },
             last_ns,
         })
     }
@@ -1437,6 +1439,36 @@ mod tests {
         let folded = fold_vagg(&[idle, idle]);
         assert_eq!(folded.first_ns, 0);
         assert_eq!(folded.last_ns, 0);
+    }
+
+    #[test]
+    fn fold_ignores_a_lane_read_before_its_first_stamp() {
+        // BPF counts a lane's first call before it stamps `first_ns`, so
+        // a live read can catch calls == 1 with the stamp still 0. That
+        // lane's calls count; its missing stamp must not become the min.
+        let settled = VAgg {
+            calls: 4,
+            first_ns: 100,
+            last_ns: 200,
+            ..VAgg::default()
+        };
+        let torn = VAgg {
+            calls: 1,
+            ..VAgg::default()
+        };
+        for lanes in [[settled, torn], [torn, settled]] {
+            let folded = fold_vagg(&lanes);
+            assert_eq!((folded.calls, folded.first_ns), (5, 100));
+            assert_eq!(try_fold_vagg(&lanes), Some(folded));
+        }
+        assert_eq!(fold_vagg(&[torn]).first_ns, 0);
+        assert_eq!(try_fold_vagg(&[torn]).map(|v| v.first_ns), Some(0));
+        let marked = who_lane((1000, 1, 1), 10, (4, 100, 200), true);
+        let fresh = who_lane((0, 0, 0), 11, (1, 0, 0), false);
+        let folded = try_fold_vwho(&[marked, fresh]).expect("one marked lane");
+        assert_eq!((folded.calls, folded.first_ns), (5, 100));
+        let only = who_lane((1000, 1, 1), 10, (1, 0, 0), true);
+        assert_eq!(try_fold_vwho(&[only]).map(|v| v.first_ns), Some(0));
     }
 
     #[test]

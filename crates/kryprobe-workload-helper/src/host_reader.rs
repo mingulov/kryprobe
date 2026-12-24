@@ -398,7 +398,11 @@ impl HostView {
         if hint.is_empty() {
             return Err(HostReadError::Invalid);
         }
-        let stat_text = match read_bounded(&base.join("stat")) {
+        // The process name in `stat` is raw bytes; the fields read here
+        // are ASCII.
+        let stat_text = match read_bounded_bytes(&base.join("stat"))
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        {
             Ok(text) => text,
             Err(HostReadError::Unsupported) => return Err(HostReadError::GonePid { tgid }),
             Err(other) => return Err(map_pid_error(other, tgid)),
@@ -674,11 +678,15 @@ fn check_candidate(
 /// Read a small host file bounded; missing files map to `Unsupported` so
 /// pid readers can reinterpret them as gone.
 fn read_bounded(path: &Path) -> Result<String, HostReadError> {
+    String::from_utf8(read_bounded_bytes(path)?).map_err(|_| HostReadError::Invalid)
+}
+
+fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, HostReadError> {
     let bytes = std::fs::read(path).map_err(|e| host_io_error(e, true))?;
     if bytes.len() > MAX_PID_FILE_BYTES {
         return Err(HostReadError::Invalid);
     }
-    String::from_utf8(bytes).map_err(|_| HostReadError::Invalid)
+    Ok(bytes)
 }
 
 /// Map an I/O error to a typed host error (no path echo). `missing_ok`
@@ -841,6 +849,21 @@ mod tests {
                 .expect("clock")
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn a_process_name_that_is_not_utf8_does_not_hide_its_workload() {
+        let root = scratch("raw-comm");
+        let pid = root.join("42");
+        std::fs::create_dir_all(&pid).expect("mkdir");
+        std::fs::write(pid.join("cgroup"), "0::/system.slice/web.service\n").expect("cgroup");
+        let mut stat = b"42 (\xffweb) S".to_vec();
+        stat.extend_from_slice(" 0".repeat(18).as_bytes());
+        stat.extend_from_slice(b" 777 0\n");
+        std::fs::write(pid.join("stat"), &stat).expect("stat");
+        let entry = HostView::new(&root, &root).read_pid(42);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        assert_eq!(entry.expect("readable").start_ticks, 777);
     }
 
     /// Counting walker: delegates to the live tree while recording every

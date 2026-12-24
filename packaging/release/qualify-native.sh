@@ -38,8 +38,10 @@ test "${standalone%% *}" = "${installed%% *}"
 # Do not silently skip a missing page: print its name before failing.
 qualify_manual() {
     for page in README.md SECURITY.md docs/commands.md docs/kcrypto-support.md \
-        docs/kcrypto-quickstart-v0.6.0.md docs/releases/v0.6.0.md \
-        docs/decisions/ADR-0016.md schemas/library-entry-counts-v1.schema.json; do
+        docs/kcrypto-quickstart.md docs/interval-capture.md docs/releases/v0.7.0.md \
+        docs/decisions/ADR-0016.md schemas/intervals-v1.schema.json \
+        schemas/library-entry-counts-v1.schema.json \
+        schemas/library-entry-counts-v2.schema.json; do
         test -s "/usr/share/doc/kryprobe/$page" || {
             echo "missing installed operator asset: $page" >&2; return 1;
         }

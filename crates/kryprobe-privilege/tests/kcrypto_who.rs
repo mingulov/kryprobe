@@ -7,9 +7,9 @@
 //! frozen [`Backend`](kryprobe_core::backend::Backend) trait.
 
 use kryprobe_abi::kcrypto_agg::{
-    KATTRLOSS_CAP, KATTRLOSS_SLOTS, KCTX_PROC, KFAM_SK, KIDN_DROPS, KOP_ENC, KPROG_AEADDEC,
-    KPROG_SHASH, KPROG_SKENC, KRES_OK, KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VParams, VWho,
-    kattrloss_fold, kh_of, try_fold_vwho,
+    KAGG_MAX_ENTRIES, KATTRLOSS_CAP, KATTRLOSS_SLOTS, KCTX_PROC, KFAM_SK, KIDN_DROPS, KOP_ENC,
+    KPROG_AEADDEC, KPROG_SHASH, KPROG_SKENC, KRES_OK, KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS,
+    VParams, VWho, kattrloss_fold, kh_of, try_fold_vwho,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTX_MAX_ENTRIES, VCtx, try_fold_vctx};
 use kryprobe_core::backend::{Backend, DecodeContext};
@@ -56,9 +56,52 @@ fn k5_symbolize_fixture_file() {
     // Below the first entry: no floor, `None`.
     let out = symbolize(&[0xffffffff80ffffff], FIXTURE);
     assert_eq!(out[0].sym, None);
-    // Past the last entry: floor is the last symbol.
+    // Past the last entry: nothing tells where that function ends.
     let out = symbolize(&[0xffffffff81004099], FIXTURE);
-    assert_eq!(out[0].sym.as_deref(), Some("crypto_alloc_tfm_node"));
+    assert_eq!(out[0].sym, None);
+}
+
+/// An address between two symbols need not be code of the first one.
+#[test]
+fn an_address_outside_known_code_has_no_name() {
+    let map = "ffffffff81001000 T hash_sendmsg\n\
+        ffffffff81002000 D some_table\n\
+        ffffffffc0001000 t hash_bind\t[algif_hash]\n\
+        ffffffffc0002000 d alg_types\t[algif_hash]\n\
+        ffffffffc0005000 t bpf_prog_69e9648668e32c54_kcrypto_shash\t[bpf]\n\
+        ffffffffc0006000 t bpf_prog_bc432849855bd3da_kcrypto_skdec\t[bpf]\n\
+        ffffffffc0009000 t xfs_qm_init\t[xfs]\n";
+    let name = |ip| symbolize(&[ip], map).remove(0).sym;
+    assert_eq!(name(0xffffffff81001010).as_deref(), Some("hash_sendmsg"));
+    assert_eq!(name(0xffffffff81002010), None, "data is not code");
+    assert_eq!(name(0xffffffffc0001010).as_deref(), Some("hash_bind"));
+    assert_eq!(name(0xffffffffc0002010), None, "data of a module");
+    // KryProbe's own probes. After the detach their trampolines have no
+    // symbol, and would get the name of another probe.
+    assert_eq!(name(0xffffffffc0005010), None, "a BPF program");
+    assert_eq!(name(0xffffffffc0006010), None, "a detached trampoline");
+    // RHEL lists no BPF symbols: here the last module ends somewhere.
+    assert_eq!(name(0xffffffffc0009010), None, "behind the last module");
+}
+
+/// The kernel keeps the parts of a module in different places.
+#[test]
+fn a_gap_inside_a_module_has_no_name() {
+    let map = "ffffffff81001000 T hash_sendmsg\n\
+        ffffffff81090000 T _einittext\n\
+        ffffffffc0001000 t xfs_qm_init\t[xfs]\n\
+        ffffffffc0101000 t xfs_agf_verify\t[xfs]\n\
+        ffffffffc0102000 t a_init\t[a]\n\
+        ffffffffc0102000 t b_run\t[b]\n\
+        ffffffffc0103000 t b_stop\t[b]\n\
+        ffffffffc0104000 t b_end\t[b]\n";
+    let name = |ip| symbolize(&[ip], map).remove(0).sym;
+    assert_eq!(name(0xffffffffc0001010), None, "BPF code can be here");
+    assert_eq!(name(0xffffffffc0102010), None, "freed code, and new code");
+    assert_eq!(name(0xffffffffc0103010).as_deref(), Some("b_stop"));
+    assert_eq!(name(0xffffffffc0104010), None, "nothing follows");
+    // The kernel itself is in one piece, and knows large functions.
+    assert_eq!(name(0xffffffff81020000).as_deref(), Some("hash_sendmsg"));
 }
 
 #[test]
@@ -69,8 +112,8 @@ fn k5_symbolize_ignores_hidden_and_unparseable() {
     let out = symbolize(&[0xffffffff81001500], hidden);
     assert_eq!(out[0].sym, None);
     // Mixed: the zero line is skipped, the real line still floors.
-    let mixed =
-        "0000000000000000 T hidden\nffffffff81001000 T hash_sendmsg\nnot-an-addr T bogus\nshort\n";
+    let mixed = "0000000000000000 T hidden\nffffffff81001000 T hash_sendmsg\n\
+        not-an-addr T bogus\nshort\nffffffff81002000 T _etext\n";
     let out = symbolize(&[0xffffffff81001500, 0x10], mixed);
     assert_eq!(out[0].sym.as_deref(), Some("hash_sendmsg"));
     assert_eq!(out[1].sym, None);
@@ -698,13 +741,12 @@ fn who_fold_refuses_missing_and_conflicting_provenance() {
 // F02/BPF2: WHO loss indication independent of KIDN capacity.
 // ---------------------------------------------------------------------------
 
-/// `KIDN` capacity mirror (BPF `KIDN` + loader `KCRYPTO_MAPS` pin 256;
-/// F02 keeps it — no silent identity-capacity reduction).
-const KIDN_CAP: usize = 256;
+/// `KIDN` capacity (BPF `KIDN` + loader `KCRYPTO_MAPS`).
+const KIDN_CAP: usize = KAGG_MAX_ENTRIES as usize;
 /// `KWHO` capacity mirror (BPF `KWHO` + loader pin 2048; F02 keeps it).
 const KWHO_CAP: usize = 2048;
 
-/// Finite-capacity `KIDN` gate model: 256-entry `u64 -> u8` with
+/// Finite-capacity `KIDN` gate model: `u64 -> u8` with
 /// `BPF_NOEXIST` insert discipline (an insert into a full map fails
 /// and the key stays absent — the kernel premise BPF2 turns on).
 #[derive(Default)]
@@ -733,10 +775,10 @@ impl SimKwho {
     }
 }
 
-/// `KERR` capacity mirror (BPF `KERR` + loader pin 256).
-const KERR_CAP: usize = 256;
-/// `KPARAMS` capacity mirror (BPF `KPARAMS` + loader pin 256).
-const KPARAMS_CAP: usize = 256;
+/// `KERR` capacity (BPF `KERR` + loader).
+const KERR_CAP: usize = KAGG_MAX_ENTRIES as usize;
+/// `KPARAMS` capacity (BPF `KPARAMS` + loader).
+const KPARAMS_CAP: usize = KAGG_MAX_ENTRIES as usize;
 
 /// `KATTRLOSS` producer/reader oracle: `ncpu` lanes x per-program
 /// slots (slot-major: `slots[prog * ncpu + cpu]`, the host lookup
@@ -787,8 +829,8 @@ fn attribution_is_partial(who_drops: u64) -> bool {
 
 #[test]
 fn who_loss_survives_full_identity_map() {
-    // BPF2 flagship: 256 identity-gate entries (no reserved key
-    // consumed — all 256 stay identity-usable), then 2048 WHO keys
+    // BPF2 flagship: a full identity gate (no reserved key
+    // consumed — all entries stay identity-usable), then 2048 WHO keys
     // for one retained KAGG identity, then one more WHO key. The WHO
     // insert fails; the `KATTRLOSS` indication must survive the full
     // gate (nonzero `who_drops` + Partial attribution) while the
@@ -801,7 +843,7 @@ fn who_loss_survives_full_identity_map() {
         kidn.entries.insert(gate, 0);
     }
     assert_eq!(kidn.entries.len(), KIDN_CAP, "gate is exactly full");
-    // One retained KAGG identity (fixed crypto identity — the 256
+    // One retained KAGG identity (fixed crypto identity — that many
     // natural algorithms are a fixture problem, solved by preloading
     // the gate directly instead).
     let kh = 0x0123_4567_89ab_cdefu64;
@@ -962,8 +1004,8 @@ fn who_loss_cross_program_failures_fold() {
 #[test]
 fn who_loss_kerr_site_routes_to_flag() {
     // `KERR` loss site (`record_kerr`): a zero return records nothing
-    // (no row, no loss), while a nonzero return past the full 256
-    // rows flags the loss channel.
+    // (no row, no loss), while a nonzero return past the full
+    // table flags the loss channel.
     let mut kerr: HashSet<u64> = HashSet::new();
     let mut loss = SimAttrLoss::new(2);
     // Zero return: no row, no loss (BPF `kerr != 0` guard).
@@ -996,7 +1038,7 @@ fn who_loss_kerr_site_routes_to_flag() {
 fn who_loss_kparams_site_routes_to_flag() {
     // `KPARAMS` loss site (`record_params`): no `alg` means no row
     // (never zero-filled, no loss), while a chased `alg` past the
-    // full 256 rows flags the loss channel.
+    // full table flags the loss channel.
     let mut kparams: HashSet<u64> = HashSet::new();
     let mut loss = SimAttrLoss::new(2);
     // Failed alloc (`alg == 0`): no row, no loss.

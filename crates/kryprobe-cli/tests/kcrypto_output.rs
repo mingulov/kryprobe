@@ -17,7 +17,7 @@ use kryprobe_privilege::host::SIGINT_SEEN;
 use kryprobe_privilege::kcrypto_lifecycle::async_adapter::AdapterStats;
 use kryprobe_privilege::kcrypto_lifecycle::backend::LifecycleBackend;
 use kryprobe_privilege::kcrypto_lifecycle::decode::DecodeStats;
-use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, manifest, max_programs};
+use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, expected_points, manifest};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     DrainOutcome, EnrichmentStatus, LifecycleLedger, QuietOutcome,
 };
@@ -730,7 +730,10 @@ fn output_config() -> LiveConfig {
 }
 
 fn attached_points() -> usize {
-    max_programs(&manifest(LifecycleProfile::RequestLifecycle))
+    expected_points(
+        &manifest(LifecycleProfile::RequestLifecycle),
+        &kryprobe_privilege::kallsyms::read_kallsyms(),
+    )
 }
 
 fn drive_scripted(sensor: &mut ScriptedOutputSensor<'_>, stop: &AtomicBool) -> LiveOutcome {

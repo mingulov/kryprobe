@@ -431,6 +431,25 @@ pub fn max_programs(manifest: &ProfileManifest) -> usize {
     manifest.required.len() + manifest.callbacks.len()
 }
 
+/// Programs that can attach on this machine, from `/proc/kallsyms`: the
+/// callback functions are in modules or built in, and without them no
+/// request completes there. Ask at the end of a capture too: a module
+/// loaded in between is a gap.
+#[must_use]
+pub fn expected_points(manifest: &ProfileManifest, kallsyms: &str) -> usize {
+    let present = |symbol| {
+        kallsyms.is_empty()
+            || kallsyms
+                .lines()
+                .any(|line| line.split_ascii_whitespace().nth(2) == Some(symbol))
+    };
+    let absent = manifest
+        .callbacks
+        .iter()
+        .filter(|site| !present(site.symbol));
+    max_programs(manifest) - absent.count()
+}
+
 /// Section allowlist for a profile: `fsession/X` (nonempty target)
 /// plus the two EXACT `fentry/` callback sections for lifecycle (no
 /// open `fentry/` prefix — a new attach class admits named sections

@@ -36,8 +36,8 @@ use crate::workload::{
 };
 use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, kh_of};
 use kryprobe_core::backend::{
-    Backend, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext, DetectContext,
-    DriverReport, FinalizeContext, PlanContext, RawEvent,
+    Backend, BackendPlan, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext,
+    DetectContext, DriverReport, FinalizeContext, PlanContext, RawEvent,
 };
 use kryprobe_core::budget::BudgetManager;
 use kryprobe_core::capability::RuntimeCapabilities;
@@ -54,8 +54,8 @@ use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_core::workload::SnapshotConsistency;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::{
-    ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points_for,
-    resolve_hook_coverage,
+    AttachGaps, ConfiguredPoint, HookCoverage, drift_reason_for_program,
+    expected_attach_points_for, resolve_hook_coverage,
 };
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
@@ -67,7 +67,7 @@ use kryprobe_privilege::kcrypto_fence::CloseOutcome;
 use kryprobe_privilege::kcrypto_lifecycle::backend::{
     LifecycleBackend, lifecycle_event_paired, pairing_context_for_record,
 };
-use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, manifest, max_programs};
+use kryprobe_privilege::kcrypto_lifecycle::profile::{LifecycleProfile, expected_points, manifest};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     DrainOutcome, EnrichmentStatus, LifecycleLedger, QuietOutcome,
 };
@@ -126,7 +126,7 @@ pub type TickProgress = dyn Fn(u64, u64, u64);
 /// (4B-M4: stderr stays human-only outside JSON mode).
 fn emit_audit(json_audit: bool, line: &str) {
     if json_audit {
-        eprintln!("{line}");
+        kryprobe_privilege::note!("{line}");
     }
 }
 
@@ -146,7 +146,7 @@ fn emit_audit(json_audit: bool, line: &str) {
 /// and passes the pieces down; the end-of-session note re-reads
 /// deliberately — freshness after capture costs one parse
 /// against a minutes-long session.
-fn hook_coverage() -> (usize, HookCoverage) {
+pub(crate) fn hook_coverage() -> (usize, HookCoverage) {
     let coverage = resolve_hook_coverage().unwrap_or_default();
     let expected =
         expected_attach_points_for(&coverage, kryprobe_privilege::perf_fields::active_config());
@@ -285,7 +285,7 @@ fn note_setup_without_ops(observations: &[NativeObservation]) {
         } else {
             drift.join(", ")
         };
-        eprintln!(
+        kryprobe_privilege::note!(
             "kryprobe: note: transform setup captured but zero operation rows — \
              idle transforms, or traffic on unhookable paths \
              (hooks missing here: {missing}; incompatible here: {drift})"
@@ -298,9 +298,9 @@ fn note_setup_without_ops(observations: &[NativeObservation]) {
 pub struct LiveConfig {
     /// Capture source; only [`LIVE_SOURCE`] is supported.
     pub source: String,
-    /// Window length; `None` runs until SIGINT or closed stdin. SIGINT
-    /// is caught (4B-M5): the session finalizes, renders the partial
-    /// window, and exits 3. Closed stdin stops gracefully through a
+    /// Window length; `None` runs until SIGINT, SIGTERM or closed stdin.
+    /// The signals are caught (4B-M5): the session finalizes, renders the
+    /// partial window, and exits 3. Closed stdin stops gracefully through a
     /// watcher thread sharing the session stop flag. A finite window
     /// must be nonzero and representable by the monotonic clock.
     pub duration_secs: Option<u64>,
@@ -1233,7 +1233,7 @@ pub fn emit_stdout_text(
 /// Gate check: every required capability must have probed present, else
 /// `Unusable` naming each missing gate (1B-H1: the gate vocabulary is
 /// core's [`RuntimeCapabilities::missing_gates`] — no CLI copy).
-fn gate_check(
+pub(crate) fn gate_check(
     stage: &str,
     required: &CapabilityRequirements,
     runtime: &RuntimeCapabilities,
@@ -1249,6 +1249,143 @@ fn gate_check(
     }
 }
 
+/// Finds the kernel crypto instance and plans its capture.
+pub(crate) fn plan_capture(
+    backend: &dyn Backend,
+    session: SessionId,
+    runtime: &RuntimeCapabilities,
+) -> Result<BackendPlan, LiveError> {
+    let instances = backend
+        .detect(&DetectContext { session, runtime })
+        .map_err(|err| backend_err("kcrypto detect", err))?;
+    let Some(instance) = instances.into_iter().next() else {
+        return Err(LiveError::Unusable(
+            "kcrypto detect found no instances".to_owned(),
+        ));
+    };
+    let plan = backend
+        .plan(
+            &PlanContext { session, runtime },
+            &instance,
+            CaptureMode::Trace,
+        )
+        .map_err(|err| backend_err("kcrypto plan", err))?;
+    gate_check("plan", &plan.required, runtime)?;
+    Ok(plan)
+}
+
+/// The BPF object of the profile and the authority to load it.
+pub(crate) fn load_inputs(cfg: &LiveConfig) -> Result<(Vec<u8>, Option<std::fs::File>), LiveError> {
+    let (object_path, object_bytes) = match cfg.profile {
+        LifecycleProfile::ApiReturns => kryprobe_privilege::resolve_kcrypto_object()
+            .map_err(|err| LiveError::Unusable(format!("kcrypto object: {err}"))),
+        LifecycleProfile::RequestLifecycle => kryprobe_privilege::resolve_lifecycle_object()
+            .map_err(|err| LiveError::Unusable(format!("lifecycle object: {err}"))),
+    }?;
+    // 4B-M4: the object load is a privileged operation — in JSON mode
+    // it leaves one structured stderr line (path + sha256). The hash
+    // runs only when the line will print.
+    if cfg.json_audit {
+        let digest = kryprobe_privilege::sha256_hex(&object_bytes);
+        emit_audit(true, &audit_object_line(&object_path, &digest));
+    }
+    // Resolve authority after the object, before `configure` loads
+    // anything. An explicit unqualified token never falls back to caps;
+    // without one, a usable file-capability grant may supply authority.
+    let token = capture_token_authority(
+        cfg.token.as_deref(),
+        crate::runtime_facts::process_has_bpf_caps(),
+    )?;
+    Ok((object_bytes, token))
+}
+
+/// Writes the attach audit line and one note for each hook that is not
+/// observed on this kernel.
+pub(crate) fn report_attach(
+    json_audit: bool,
+    points: Result<&[ConfiguredPoint], &BackendError>,
+    attached_points: usize,
+    expected_points: usize,
+    coverage: &HookCoverage,
+) {
+    let audit = match points {
+        Ok(points) => audit_attach_line_hooks(
+            attached_points,
+            expected_points,
+            &audit_hook_words(points, coverage),
+        ),
+        Err(err) => {
+            audit_attach_line_unavailable(attached_points, expected_points, &err.to_string())
+        }
+    };
+    emit_audit(json_audit, &audit);
+    // Hook coverage rides the human stderr channel (never
+    // the frozen envelopes): a kernel without some hook BTF is
+    // ordinary variation, but a silent zero must name it — a
+    // drifted hook must name its reason (never attached), and
+    // a layout-darkened family must name its family + reason.
+    for name in coverage
+        .core
+        .missing
+        .iter()
+        .chain(coverage.route.missing.iter())
+    {
+        kryprobe_privilege::note!(
+            "kryprobe: note: hook {name} unavailable on this kernel (no BTF)"
+        );
+    }
+    for drift in coverage
+        .core
+        .incompatible
+        .iter()
+        .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
+        .chain(
+            coverage
+                .route
+                .incompatible
+                .iter()
+                .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
+        )
+    {
+        kryprobe_privilege::note!(
+            "kryprobe: note: hook {} present but incompatible (not attached): {}",
+            drift.0,
+            drift.1
+        );
+    }
+    for darken in &coverage.darkened {
+        kryprobe_privilege::note!(
+            "kryprobe: note: {} family darkened by layout (hooks validated, not attached): {}",
+            darken.family.display(),
+            darken.reason
+        );
+    }
+}
+
+/// Kernel functions that KryProbe knows and cannot observe on this kernel.
+pub(crate) fn unavailable_hooks(coverage: &HookCoverage) -> Vec<String> {
+    let (core, route) = (&coverage.core, &coverage.route);
+    let mut names: Vec<String> = Vec::new();
+    names.extend(
+        core.missing
+            .iter()
+            .chain(&route.missing)
+            .map(ToString::to_string),
+    );
+    names.extend(
+        core.incompatible
+            .iter()
+            .map(|drift| drift.symbol.to_string()),
+    );
+    names.extend(
+        route
+            .incompatible
+            .iter()
+            .map(|drift| drift.symbol.to_string()),
+    );
+    names
+}
+
 fn capture_token_authority(
     explicit: Option<&std::path::Path>,
     has_caps: bool,
@@ -1261,7 +1398,7 @@ fn capture_token_authority(
 /// instability, fired safety rules, ambiguous identity, corrupt input
 /// — stays `Unusable` (exit 4: retry/fix env). Only
 /// `BackendError::Internal` is a kryprobe defect (`Internal`, exit 1).
-fn backend_err(stage: &str, err: BackendError) -> LiveError {
+pub(crate) fn backend_err(stage: &str, err: BackendError) -> LiveError {
     match err {
         BackendError::Internal(_) => LiveError::Internal(format!("{stage}: {err}")),
         _ => LiveError::Unusable(format!("{stage}: {err}")),
@@ -1296,10 +1433,8 @@ fn ktot_gap_from_calls(agg_calls: &[u64], totals_calls: Option<u64>) -> Option<u
 struct SessionMeasurements {
     attached_points: usize,
     expected_points: usize,
-    /// Families layout-darkened at bring-up (D4.2: validated
-    /// hooks the session could not attach — explicit partial
-    /// coverage, distinct from hooks never validated here).
-    families_darkened: u64,
+    /// Core hooks and families that this kernel does not offer.
+    gaps: AttachGaps,
     totals_present: bool,
     ktot_gap: Option<u64>,
     agg_calls: Option<u64>,
@@ -1352,14 +1487,14 @@ fn counter(name: &str, value: u64) -> DimensionCounter {
 /// absence claims stay inconclusive.
 fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     let dim = |status| DimensionCoverage::new(status, m.interval);
-    // Attach: counted at bring-up (always measured). Darkened
-    // families force Partial (D4.2): their hooks validated but
-    // the session could not attach them — explicit partial
-    // coverage (missing/drifted hooks were never attachable
-    // here, so they stay out of `expected` without forcing
-    // Partial — named on stderr, in the audit, and by doctor).
+    // Attach: counted at bring-up (always measured). A family or
+    // core hook that this kernel does not offer is not in
+    // `expected`, but forces Partial: no rows of its algorithms
+    // must not read as "not used". Missing route hooks do not:
+    // they differ between kernels, and stderr, the audit and
+    // doctor name them.
     let mut attachment = dim(
-        if m.attached_points == m.expected_points && m.families_darkened == 0 {
+        if m.attached_points == m.expected_points && m.gaps.is_empty() {
             CoverageStatus::CompleteForDeclaredBoundary
         } else {
             CoverageStatus::Partial
@@ -1371,19 +1506,26 @@ fn session_coverage(m: &SessionMeasurements) -> CoverageSummary {
     attachment
         .counters
         .push(counter("probes_expected", m.expected_points as u64));
-    if m.families_darkened > 0 {
-        attachment
-            .counters
-            .push(counter("uncovered:families_darkened", m.families_darkened));
+    for (name, value) in [
+        ("uncovered:families_darkened", m.gaps.families_darkened),
+        ("uncovered:core_hooks_unavailable", m.gaps.core_unavailable),
+    ] {
+        if value > 0 {
+            attachment.counters.push(counter(name, value));
+        }
     }
     // Only measured pre-KTOT skips or identity overflows establish loss.
     // Non-atomic map skew remains Unknown even when the difference is zero.
+    // After a quiescent close there is no skew: calls in the totals but in
+    // no row, other than the counted queued ones, found the table full.
     let measured_misses = m.kernel_misses.unwrap_or(0);
+    let table_full = m.snapshot_quiescent && m.ktot_gap.unwrap_or(0) > m.queued_omissions;
     let mut aggregate_counts = dim(
         if unexpected_drops(&m.drops) > 0
             || m.overflow_identities > 0
             || m.ctx_overflow_identities > 0
             || measured_misses > 0
+            || table_full
         {
             CoverageStatus::Partial
         } else {
@@ -2275,7 +2417,10 @@ pub fn drive_session(
         stop,
         attached_points,
         expected_points,
-        families_darkened,
+        AttachGaps {
+            families_darkened,
+            core_unavailable: 0,
+        },
         session,
         generation,
         issuer,
@@ -2294,7 +2439,7 @@ fn drive_session_after_gate(
     stop: &AtomicBool,
     attached_points: usize,
     expected_points: usize,
-    families_darkened: u64,
+    gaps: AttachGaps,
     session: SessionId,
     generation: PlanGeneration,
     issuer: &IdIssuer,
@@ -2312,7 +2457,7 @@ fn drive_session_after_gate(
             stop,
             attached_points,
             expected_points,
-            families_darkened,
+            gaps,
             session,
             generation,
             issuer,
@@ -2487,7 +2632,7 @@ fn ingest_who_rows(
 /// Context-table sizes for one capture. A workload report holds at
 /// most 1,024 rows and is refused above that, so workload captures keep
 /// the object's sizes: there the excess is counted as unknown instead.
-fn context_capacity(workload: bool, cpus: Option<u32>) -> ContextCapacity {
+pub(crate) fn context_capacity(workload: bool, cpus: Option<u32>) -> ContextCapacity {
     match cpus {
         Some(cpus) if !workload => ContextCapacity::for_cpus(cpus),
         _ => ContextCapacity::OBJECT,
@@ -2649,7 +2794,7 @@ fn drive_session_inner(
     stop: &AtomicBool,
     attached_points: usize,
     expected_points: usize,
-    families_darkened: u64,
+    gaps: AttachGaps,
     session: SessionId,
     generation: PlanGeneration,
     issuer: &IdIssuer,
@@ -2706,7 +2851,7 @@ fn drive_session_inner(
                 u64::from(snap.drops),
             );
         }
-        eprintln!(
+        kryprobe_privilege::note!(
             "{}",
             telemetry_tick_line(barrier_id, snap.lagmax_ns.map(|ns| ns / 1000))
         );
@@ -2821,7 +2966,7 @@ fn drive_session_inner(
         concrete.and_then(|c| c.session_miss_terminal(generation).ok())
     };
     if let Some(misses) = &api_misses {
-        eprintln!("{}", telemetry_miss_line(misses));
+        kryprobe_privilege::note!("{}", telemetry_miss_line(misses));
     }
     let kernel_misses = api_misses.as_ref().and_then(measured_misses);
     let reconcile = reconcile_terminal_sample(
@@ -2837,11 +2982,10 @@ fn drive_session_inner(
     let coverage = session_coverage(&SessionMeasurements {
         attached_points,
         expected_points,
-        // Start-of-session count threaded through (tier-1 MN-2):
-        // families darkened at bring-up force Partial attach,
-        // and a fresh end-of-session BTF re-read could fail soft
-        // to 0 and silently upgrade the attachment to Complete.
-        families_darkened,
+        // Taken at the start and passed down (tier-1 MN-2): a new BTF
+        // read at the end could fail soft to no gaps, and so upgrade
+        // the attachment to Complete.
+        gaps,
         totals_present: terminal.snapshot.totals.is_some(),
         ktot_gap: gap,
         agg_calls: closing_agg_calls
@@ -3192,7 +3336,7 @@ fn drive_lifecycle_session_inner(
             }
             // R1 drain-lag telemetry (machine-readable; the progress
             // line above stays human-only by contract).
-            eprintln!(
+            kryprobe_privilege::note!(
                 "{}",
                 telemetry_tick_line(barrier_id, display_lagmax_ns.map(|ns| ns / 1000))
             );
@@ -3313,7 +3457,10 @@ fn drive_lifecycle_session_inner(
     let coverage = lifecycle_coverage(
         &ledger,
         attached_points,
-        max_programs(&manifest(LifecycleProfile::RequestLifecycle)),
+        expected_points(
+            &manifest(LifecycleProfile::RequestLifecycle),
+            &read_kallsyms(),
+        ),
         report.observations().len() as u64,
         &close,
         ValidityInterval {
@@ -3345,7 +3492,7 @@ fn drive_lifecycle_session_inner(
     // R1 occupancy telemetry (machine-readable): the ledger
     // equation + close backlog. Emitted after the span closes
     // (telemetry never measures itself).
-    eprintln!(
+    kryprobe_privilege::note!(
         "{}",
         telemetry_detail_occupancy_line(
             lifecycle_totals.admitted,
@@ -3567,6 +3714,28 @@ pub fn run_live_capture_with_registry(
     }
 }
 
+/// Loading and attaching takes seconds on some hosts, and nothing else is
+/// printed until it is done: silence reads as a program that hangs.
+pub(crate) fn note_attaching() {
+    kryprobe_privilege::note!("kryprobe: attaching to the kernel, this can take several seconds");
+}
+
+/// Makes Ctrl-C and, with `sigterm`, a plain `kill`, `timeout` or
+/// `systemctl stop` end the window with its evidence. Without this the
+/// signal kills the process and everything captured so far is lost.
+fn arm_stop_signals(sigterm: bool) -> Result<(), LiveError> {
+    use kryprobe_privilege::host::{install_sigint_flag, install_sigterm_flag};
+    install_sigint_flag()
+        .and_then(|()| {
+            if sigterm {
+                install_sigterm_flag()
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|err| LiveError::Internal(format!("live stop-signal handler: {err}")))
+}
+
 /// Lifecycle orchestrator (T06 item 4 twin of [`run_live_session`]):
 /// the same bring-up machine (`Created -> Qualified -> Discovering
 /// -> Attaching`) over the lifecycle object + concrete backend, then
@@ -3624,47 +3793,19 @@ fn run_lifecycle_session_inner(
     let issuer = IdIssuer::default();
     // Qualified -> Discovering: targets and objects resolve now.
     hop(controller, SessionState::Discovering, "session discover")?;
-    let instances = backend
-        .detect(&DetectContext { session, runtime })
-        .map_err(|err| backend_err("kcrypto detect", err))?;
-    let Some(instance) = instances.into_iter().next() else {
-        return Err(LiveError::Unusable(
-            "kcrypto detect found no instances".to_owned(),
-        ));
-    };
-    let plan = backend
-        .plan(
-            &PlanContext { session, runtime },
-            &instance,
-            CaptureMode::Trace,
-        )
-        .map_err(|err| backend_err("kcrypto plan", err))?;
-    gate_check("plan", &plan.required, runtime)?;
+    let plan = plan_capture(backend, session, runtime)?;
     // Object bytes resolve once here (H1(b)/M2 twin): staged into the
     // backend below so `configure` loads the single sensor from them
     // instead of locating + reading a second time. The lifecycle
     // object (`kcrypto-lifecycle.bpf.o`), never the aggregate one —
     // the profile selects the object exactly as it selects the
     // decoder.
-    let (object_path, object_bytes) = kryprobe_privilege::resolve_lifecycle_object()
-        .map_err(|err| LiveError::Unusable(format!("lifecycle object: {err}")))?;
-    // 4B-M4: the object load is a privileged operation — in JSON mode
-    // it leaves one structured stderr line (path + sha256). The hash
-    // runs only when the line will print.
-    if cfg.json_audit {
-        let digest = kryprobe_privilege::sha256_hex(&object_bytes);
-        emit_audit(true, &audit_object_line(&object_path, &digest));
-    }
-    // Resolve authority after the object, before `configure` loads
-    // anything. An explicit unqualified token never falls back to caps.
-    let token = capture_token_authority(
-        cfg.token.as_deref(),
-        crate::runtime_facts::process_has_bpf_caps(),
-    )?;
+    let (object_bytes, token) = load_inputs(cfg)?;
     concrete.stage_session_inputs(object_bytes, token);
     // Discovering -> Attaching: the plan is validated and inputs are
     // staged; `configure` loads and attaches the single sensor.
     hop(controller, SessionState::Attaching, "session attach")?;
+    note_attaching();
     backend
         .configure(
             &mut ConfigureContext {
@@ -3679,22 +3820,24 @@ fn run_lifecycle_session_inner(
     // drains the backend's own sensor in place (no handle
     // duplication — the sensor is `!Clone` by design), and `finalize`
     // assesses that same sensor. Attached points count the live links
-    // (links exist only for attached points); expected points derive
-    // from the lifecycle manifest (one program per required edge).
+    // (links exist only for attached points); expected points are the
+    // hooks of the lifecycle manifest that this kernel has now.
     let attached_points = concrete
         .attached_points()
         .map_err(|err| backend_err("lifecycle attach count", err))?;
-    let expected_points = max_programs(&manifest(LifecycleProfile::RequestLifecycle));
+    let expected_points = expected_points(
+        &manifest(LifecycleProfile::RequestLifecycle),
+        &read_kallsyms(),
+    );
     // 4B-M4: the attach outcome is the second audit line.
     emit_audit(
         cfg.json_audit,
         &audit_attach_line(attached_points, expected_points),
     );
     // Stop machinery: a session-local flag; the stdin watcher feeds it
-    // for unbounded runs, and the SIGINT recorder (4B-M5) ends any run
-    // with finalize + partial render + exit 3 instead of dying.
-    kryprobe_privilege::host::install_sigint_flag()
-        .map_err(|err| LiveError::Internal(format!("live SIGINT handler: {err}")))?;
+    // for unbounded runs, and a stop signal (4B-M5) ends any run with
+    // finalize + partial render + exit 3 instead of dying.
+    arm_stop_signals(true)?;
     let stop = Arc::new(AtomicBool::new(false));
     if cfg.duration_secs.is_none() {
         let _watcher = spawn_stdin_watcher(std::io::stdin(), Arc::clone(&stop))?;
@@ -3705,7 +3848,7 @@ fn run_lifecycle_session_inner(
     let mut production = RealLifecycleSensor::new(concrete);
     // 4B-M5 liveness line (stderr, human-only/unstable — never script on it).
     let progress = |tick: u64, rows: u64, records: u64| {
-        eprintln!("kryprobe: progress tick={tick} rows={rows} records={records}");
+        kryprobe_privilege::note!("kryprobe: progress tick={tick} rows={rows} records={records}");
     };
     drive_lifecycle_session(
         cfg,
@@ -4223,44 +4366,14 @@ fn run_live_session_inner(
     if gated {
         readiness.enter(canary::STAGE_RESOLVING, stamp()?);
     }
-    let instances = backend
-        .detect(&DetectContext { session, runtime })
-        .map_err(|err| backend_err("kcrypto detect", err))?;
-    let Some(instance) = instances.into_iter().next() else {
-        return Err(LiveError::Unusable(
-            "kcrypto detect found no instances".to_owned(),
-        ));
-    };
-    let plan = backend
-        .plan(
-            &PlanContext { session, runtime },
-            &instance,
-            CaptureMode::Trace,
-        )
-        .map_err(|err| backend_err("kcrypto plan", err))?;
-    gate_check("plan", &plan.required, runtime)?;
+    let plan = plan_capture(backend, session, runtime)?;
     // Object bytes resolve once here (H1(b)/M2): staged into the
     // backend below so `configure` loads the single sensor from them
     // instead of locating + reading a second time.
     if gated {
         readiness.enter(canary::STAGE_LOADING, stamp()?);
     }
-    let (object_path, object_bytes) = kryprobe_privilege::resolve_kcrypto_object()
-        .map_err(|err| LiveError::Unusable(format!("kcrypto object: {err}")))?;
-    // 4B-M4: the object load is a privileged operation — in JSON mode
-    // it leaves one structured stderr line (path + sha256). The hash
-    // runs only when the line will print.
-    if cfg.json_audit {
-        let digest = kryprobe_privilege::sha256_hex(&object_bytes);
-        emit_audit(true, &audit_object_line(&object_path, &digest));
-    }
-    // Resolve authority after the object, before `configure` loads
-    // anything. An explicit unqualified token never falls back to caps;
-    // without one, a usable file-capability grant may supply authority.
-    let token = capture_token_authority(
-        cfg.token.as_deref(),
-        crate::runtime_facts::process_has_bpf_caps(),
-    )?;
+    let (object_bytes, token) = load_inputs(cfg)?;
     if let Some(concrete) = concrete {
         concrete.stage_session_inputs(object_bytes, token);
         concrete.stage_context_capacity(context_capacity(
@@ -4278,6 +4391,7 @@ fn run_live_session_inner(
     if gated {
         readiness.enter(canary::STAGE_ATTACHING, attach_start_ns);
     }
+    note_attaching();
     backend
         .configure(
             &mut ConfigureContext {
@@ -4308,57 +4422,21 @@ fn run_live_session_inner(
         // Retained once: the audit renders it, and the P2A gate (below)
         // reuses the same verdicts for its R7 link check (no second fetch).
         let points = concrete.session_points(generation);
-        let audit = match points.as_ref() {
-            Ok(points) => audit_attach_line_hooks(
-                attached_points,
-                expected_points,
-                &audit_hook_words(points, &coverage),
-            ),
-            Err(err) => {
-                audit_attach_line_unavailable(attached_points, expected_points, &err.to_string())
-            }
-        };
-        emit_audit(cfg.json_audit, &audit);
-        // Hook coverage rides the human stderr channel (never
-        // the frozen envelopes): a kernel without some hook BTF is
-        // ordinary variation, but a silent zero must name it — a
-        // drifted hook must name its reason (never attached), and
-        // a layout-darkened family must name its family + reason.
-        for name in coverage
-            .core
-            .missing
-            .iter()
-            .chain(coverage.route.missing.iter())
-        {
-            eprintln!("kryprobe: note: hook {name} unavailable on this kernel (no BTF)");
-        }
-        for drift in coverage
-            .core
-            .incompatible
-            .iter()
-            .map(|drift| (drift.symbol.as_str(), drift.reason.as_str()))
-            .chain(
-                coverage
-                    .route
-                    .incompatible
-                    .iter()
-                    .map(|drift| (drift.symbol.as_str(), drift.reason.as_str())),
-            )
-        {
-            eprintln!(
-                "kryprobe: note: hook {} present but incompatible (not attached): {}",
-                drift.0, drift.1
+        report_attach(
+            cfg.json_audit,
+            points.as_deref(),
+            attached_points,
+            expected_points,
+            &coverage,
+        );
+        // A readiness hook arms SIGTERM itself once the capture is live
+        // (see `boot::production_capture`).
+        arm_stop_signals(hook.is_none())?;
+        if !gated {
+            kryprobe_privilege::note!(
+                "kryprobe: attached; Ctrl-C ends the capture and keeps its result"
             );
         }
-        for darken in &coverage.darkened {
-            eprintln!(
-                "kryprobe: note: {} family darkened by layout (hooks validated, not attached): {}",
-                darken.family.display(),
-                darken.reason
-            );
-        }
-        kryprobe_privilege::host::install_sigint_flag()
-            .map_err(|err| LiveError::Internal(format!("live SIGINT handler: {err}")))?;
         let stop = Arc::new(AtomicBool::new(false));
         if cfg.duration_secs.is_none() {
             let _watcher = spawn_stdin_watcher(std::io::stdin(), Arc::clone(&stop))?;
@@ -4368,7 +4446,7 @@ fn run_live_session_inner(
         if gated {
             let attach_ms = stamp()?.saturating_sub(attach_start_ns) / 1_000_000;
             if attach_ms > canary::ATTACH_WAIT_SECS * 1000 {
-                eprintln!(
+                kryprobe_privilege::note!(
                     "kryprobe: note: attach took {attach_ms}ms (budget {}s)",
                     canary::ATTACH_WAIT_SECS
                 );
@@ -4382,7 +4460,7 @@ fn run_live_session_inner(
         // implies complete).
         let attach_coverage = match &points {
             Err(_) => AttachCoverage::Unavailable,
-            Ok(_) if coverage.darkened.is_empty() && attached_points == expected_points => {
+            Ok(_) if coverage.gaps().is_empty() && attached_points == expected_points => {
                 AttachCoverage::Complete
             }
             Ok(_) => AttachCoverage::Partial,
@@ -4466,7 +4544,7 @@ fn run_live_session_inner(
                     }) {
                         Ok(session) => Some(Box::new(session)),
                         Err(assembly_err) => {
-                            eprintln!(
+                            kryprobe_privilege::note!(
                                 "kryprobe: note: refused-session retention failed ({assembly_err}); receipt rides the error"
                             );
                             None
@@ -4491,7 +4569,7 @@ fn run_live_session_inner(
             }
         }
         let progress = |tick: u64, rows: u64, drops: u64| {
-            eprintln!("kryprobe: progress tick={tick} rows={rows} drops={drops}");
+            kryprobe_privilege::note!("kryprobe: progress tick={tick} rows={rows} drops={drops}");
         };
         let mut outcome = drive_session_after_gate(
             cfg,
@@ -4500,7 +4578,7 @@ fn run_live_session_inner(
             &stop,
             attached_points,
             expected_points,
-            coverage.darkened.len() as u64,
+            coverage.gaps(),
             session,
             generation,
             &issuer,
@@ -4510,13 +4588,13 @@ fn run_live_session_inner(
             canary::CompletionRoute::for_receipt(canary_receipt.as_ref())?,
         )?;
         if let Ok(occupancy) = concrete.session_occupancy(generation) {
-            eprintln!("{}", telemetry_occupancy_line(&occupancy));
+            kryprobe_privilege::note!("{}", telemetry_occupancy_line(&occupancy));
         }
         // M1 terminal ctx account (same frozen maps, next line): a
         // session-state failure omits the line and the M1 judge fails
         // the leg closed (no attribution evidence, no validity).
         if let Ok(ctx) = concrete.session_ctx_terminal(generation) {
-            eprintln!("{}", telemetry_ctx_line(&ctx));
+            kryprobe_privilege::note!("{}", telemetry_ctx_line(&ctx));
         }
         outcome.workload_preflight = workload_preflight;
         // M1 workload join: the post-finish `KCTX` walk (same frozen
@@ -4541,7 +4619,7 @@ fn run_live_session_inner(
                     reason: "miss terminal read refused (fence unproven)".to_owned(),
                 },
             };
-            eprintln!("{}", telemetry_miss_line(&misses));
+            kryprobe_privilege::note!("{}", telemetry_miss_line(&misses));
             if let Some(reconcile) = outcome.terminal_reconcile.as_mut() {
                 reconcile.kernel_misses = measured_misses(&misses);
             }
@@ -4561,7 +4639,7 @@ fn run_live_session_inner(
             let retain_session = gated && canary_receipt.is_some();
             match join_workload_capture(outcome.workload_terminal.as_ref(), walk, retain_session)? {
                 WorkloadJoinOutcome::AttributionUnavailable(detail) => {
-                    eprintln!(
+                    kryprobe_privilege::note!(
                         "kryprobe: note: workload attribution unavailable ({detail}); session retained"
                     );
                     outcome.workload_attribution_error = Some(detail);
@@ -4580,7 +4658,7 @@ fn run_live_session_inner(
                             capture.len_join = Some(LenJoin::from_snapshots(&ctx_rows, snap));
                         }
                         Err(err) => {
-                            eprintln!(
+                            kryprobe_privilege::note!(
                                 "kryprobe: note: length evidence unavailable ({err}); workload report omits P2/P3 fields"
                             );
                         }
@@ -5272,7 +5350,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             foreign_error_rows: 0,
             driven_agg_calls: 0,
             driven_who_calls: 0,
@@ -5360,7 +5438,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             foreign_error_rows: 0,
             driven_agg_calls: 31,
             driven_who_calls: 31,
@@ -5436,7 +5514,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             foreign_error_rows: 0,
             driven_agg_calls: 0,
             driven_who_calls: 0,
@@ -5522,7 +5600,7 @@ mod tests {
             attached_points: 9,
             expected_points: 9,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             live_since_ns,
             failure_reason,
             foreign_error_rows: 0,
@@ -5633,7 +5711,7 @@ mod tests {
         SessionMeasurements {
             attached_points: 9,
             expected_points: 9,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             totals_present: true,
             ktot_gap: Some(0),
             agg_calls: Some(30),
@@ -5763,7 +5841,7 @@ mod tests {
         // attached (9 == 9 here); zero darkened stays Complete
         // per the healthy test.
         let mut m = measurements();
-        m.families_darkened = 2;
+        m.gaps.families_darkened = 2;
         let coverage = session_coverage(&m);
         let attach = &coverage.attachment;
         assert_eq!(attach.status, CoverageStatus::Partial);
@@ -5773,6 +5851,21 @@ mod tests {
             .find(|c| c.name == "uncovered:families_darkened")
             .expect("darkened counter kept");
         assert_eq!(darkened.value, 2);
+    }
+
+    #[test]
+    fn coverage_missing_core_hooks_mark_attach_partial() {
+        // RHEL 8 has no function to hook for ciphers. All hooks that it
+        // has are attached, but a report without cipher rows must not
+        // look as if there had been no such calls.
+        let mut m = measurements();
+        m.gaps.core_unavailable = 5;
+        let attach = session_coverage(&m).attachment;
+        assert_eq!(attach.status, CoverageStatus::Partial);
+        let gap = |c: &&DimensionCounter| c.name == "uncovered:core_hooks_unavailable";
+        assert_eq!(attach.counters.iter().find(gap).expect("counter").value, 5);
+        let healthy = session_coverage(&measurements()).attachment;
+        assert!(!healthy.counters.iter().any(|c| gap(&c)));
     }
 
     #[test]
@@ -5916,6 +6009,27 @@ mod tests {
             None,
             "reverse sample cannot become a clean zero"
         );
+    }
+
+    #[test]
+    fn calls_without_a_row_after_a_quiescent_close_are_measured_loss() {
+        // The kernel side sends no event for an algorithm that finds the
+        // table full, so only the totals show those calls.
+        let status = |quiescent, queued_omissions| {
+            let mut m = measurements();
+            m.agg_calls = Some(1408);
+            m.totals_calls = Some(4400);
+            m.ktot_gap = Some(2992);
+            m.snapshot_quiescent = quiescent;
+            m.queued_omissions = queued_omissions;
+            session_coverage(&m).aggregate_counts.status
+        };
+        assert_eq!(status(true, 0), CoverageStatus::Partial);
+        assert_eq!(status(true, 2991), CoverageStatus::Partial);
+        // Queued calls without a name have their own counter, and a write
+        // still in flight can explain any difference.
+        assert_eq!(status(true, 2992), CoverageStatus::Unknown);
+        assert_eq!(status(false, 0), CoverageStatus::Unknown);
     }
 
     #[test]

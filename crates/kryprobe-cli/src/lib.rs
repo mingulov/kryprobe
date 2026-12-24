@@ -7,6 +7,9 @@
 //! artifacts, uninstalled backends); 10 confirmed policy violation
 //! (`check` only).
 
+// A write error on stderr must not end a capture: use `note!`.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 pub mod args;
 mod args_sub;
 pub mod boot;
@@ -20,6 +23,7 @@ pub mod cmd_selftest;
 pub mod cmd_stub;
 pub mod cmd_token;
 pub mod cmd_watch;
+mod interval;
 mod library_counts;
 pub mod live;
 mod object_origin;
@@ -61,13 +65,17 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             }
         },
         Err(ArgsError::Usage(reason)) => {
-            let _ = writeln!(stderr, "{reason}\n{USAGE}");
+            let _ = writeln!(stderr, "{reason}\n{}", args::usage_after_error(argv));
             return 2;
         }
     };
     match command {
         Command::Doctor { json, versions } => cmd_doctor::run(json, versions, stdout),
-        Command::LibraryCounts { duration } => library_counts::run(duration, stdout, stderr),
+        Command::LibraryCounts {
+            duration,
+            set,
+            text,
+        } => library_counts::run(set, duration, text, stdout, stderr),
         Command::Backends { json } => cmd_backends::run(json, stdout, stderr),
         Command::Inspect { pid, json } => cmd_inspect::run(pid, json, stdout, stderr),
         Command::SelftestSynthetic { out } => selftest_synth::run(out.as_deref(), stdout, stderr),
@@ -134,6 +142,23 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             group_by,
             filter_cgroup_id,
             workload_metadata.as_deref(),
+            stdout,
+            stderr,
+        ),
+        Command::ReportIntervals {
+            interval,
+            duration,
+            jsonl,
+            out,
+            token,
+        } => interval::run(
+            &interval::Request {
+                interval_seconds: interval,
+                duration_seconds: duration,
+                human: !jsonl,
+                out: out.as_deref(),
+                token: token.as_deref(),
+            },
             stdout,
             stderr,
         ),

@@ -685,6 +685,28 @@ fn filtered_tables_carry_exact_filter_line() {
 }
 
 #[test]
+fn skipped_probe_runs_are_named_above_the_trailer() {
+    // Without this line the table looks exact although calls are missing.
+    let with = |name: &str, value| {
+        let mut coverage = healthy_coverage();
+        let counter = kryprobe_core::evidence::DimensionCounter {
+            name: name.to_owned(),
+            value,
+        };
+        coverage.aggregate_counts.counters.push(counter);
+        render_watch_tables(&[], &coverage, None, name == "prog_miss_delta")
+    };
+    for (name, lifecycle) in [("kernel_misses", false), ("prog_miss_delta", true)] {
+        let plain = render_watch_tables(&[], &healthy_coverage(), None, lifecycle);
+        assert_eq!(with(name, 0), plain, "nothing skipped, nothing to say");
+        let line = "MISSED: the kernel skipped 1234 probe runs; the counts are too low\n";
+        let text = with(name, 1234);
+        assert!(text.contains(line), "{name}: {text}");
+        assert_eq!(text.replace(line, ""), plain);
+    }
+}
+
+#[test]
 fn watch_tables_carry_exact_fence_line() {
     // D4.3: the terminal kernel-fence outcome renders as its own
     // evidence line after TOTAL; None (no kcrypto fence closed)

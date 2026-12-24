@@ -57,30 +57,51 @@ fn json_outcome(outcome: &ProbeOutcome) -> serde_json::Value {
 /// The kcrypto symbols validate post-darken (unprivileged) or the
 /// BTF read fails; `Denied` never (resolution needs no privilege).
 fn kcrypto_symbols_row() -> ProbeRow {
-    // D4.1: validated fractions (post-darken), not presence —
-    // ready needs ≥1 validated hook (zero validated refuses the
-    // session, so the verdict must not claim symbols).
+    // D4.1: validated fractions (post-darken), not presence.
     let outcome = match resolve_hook_coverage() {
-        Ok(coverage) => {
-            let validated = coverage.core.ids.len() + coverage.route.ids.len();
-            if validated == 0 {
-                ProbeOutcome::skipped(String::from("no hook validated on this kernel"))
-            } else {
-                ProbeOutcome::pass(format!(
-                    "{}/{} core + {}/{} route",
-                    coverage.core.ids.len(),
-                    KCRYPTO_SYMBOLS.len(),
-                    coverage.route.ids.len(),
-                    KCRYPTO_ROUTE_SYMBOLS.len(),
-                ))
-            }
-        }
+        Ok(coverage) => symbols_outcome(coverage.core.ids.len(), coverage.route.ids.len()),
         Err(err) => ProbeOutcome::skipped(format!("bpf_btf_unreadable: {err}")),
     };
     ProbeRow {
         name: "kcrypto_symbols",
         outcome,
     }
+}
+
+/// Every core hook must be usable: 6.0 had one of nine, and with that
+/// `ready` promised a report that misses nearly all calls. The route
+/// hooks do not count: many kernels do not have all of them.
+fn symbols_outcome(core: usize, route: usize) -> ProbeOutcome {
+    let detail = format!(
+        "{core}/{} core + {route}/{} route",
+        KCRYPTO_SYMBOLS.len(),
+        KCRYPTO_ROUTE_SYMBOLS.len(),
+    );
+    if core == KCRYPTO_SYMBOLS.len() {
+        ProbeOutcome::pass(detail)
+    } else if core + route == 0 {
+        ProbeOutcome::skipped(String::from("no hook validated on this kernel"))
+    } else {
+        ProbeOutcome::failed(detail)
+    }
+}
+
+/// What to do about the first missing part. The parts are listed in the
+/// order in which they have to be solved.
+fn next_step(missing: &str) -> Option<&'static str> {
+    Some(match missing {
+        "symbols" => {
+            "this kernel lacks functions that KryProbe observes; see 'probe kcrypto_core' above"
+        }
+        "caps" => {
+            "a live capture needs privileges: run it as root, or run \
+             'sudo kryprobe token mint' once. Saved files can be read without them"
+        }
+        "btf" => "this kernel has no readable type information (/sys/kernel/btf/vmlinux)",
+        "attach" => "the kernel refused the probes; see 'probe kcrypto_attach' above",
+        "object" => "a sensor file is missing or damaged: install KryProbe again",
+        _ => return None,
+    })
 }
 
 /// Attach privilege: tracing links need CAP_BPF (or CAP_SYS_ADMIN).
@@ -124,9 +145,10 @@ fn token_delegated_outcome_at(
         PinState::PresentUnverified { reason } => {
             ProbeOutcome::failed(format!("token pin {} unverified: {reason}", path.display()))
         }
-        PinState::Unknown { reason } => {
-            ProbeOutcome::failed(format!("token pin {} unknown: {reason}", path.display()))
-        }
+        PinState::Unknown { reason } => ProbeOutcome::skipped(format!(
+            "cannot see whether a token is pinned at {}: {reason}",
+            path.display()
+        )),
         PinState::Usable | PinState::Absent => ProbeOutcome::skipped(format!(
             "no token pin at {}; no effective BPF capability",
             path.display()
@@ -147,18 +169,11 @@ fn token_delegated_row_at(pin_path: &std::path::Path, caps: &[String]) -> ProbeR
 /// Core-hook coverage row (D4.2): how many of the
 /// [`KCRYPTO_SYMBOLS`] validate on this kernel, with the missing
 /// names, any drifted (incompatible) ones, and any layout-darkened
-/// families spelled out. Informational (`pass`) while ≥1 core hook
-/// validates — core hooks are attach-if-validated by design (D4.1),
-/// a missing one is ordinary per-kernel variation, and
-/// drifted/darkened ones skip loudly (named with reasons) rather
-/// than attaching. At 0/9 the row is `skipped` (tier-1 MN-1,
-/// matching the symbols row): zero validated core hooks is a
-/// refusal condition for core capture, not a passing state.
-/// Partial coverage says so in the detail (`partial coverage; …`,
-/// tier-1 MINOR — the `pass` word alone must not read as health
-/// for a nearly-dark kernel). A BTF I/O/parse/shared-layout
-/// failure skips (tier-1 MINOR: one root cause carries one
-/// severity — the symbols row skips it too).
+/// families spelled out. Core hooks are attach-if-validated by
+/// design (D4.1): a capture runs without a missing one, but the row
+/// passes only with all of them, like the symbols row. A BTF I/O/parse/shared-layout failure skips (tier-1
+/// MINOR: one root cause carries one severity — the symbols row skips
+/// it too).
 fn kcrypto_core_row() -> ProbeRow {
     let outcome = match resolve_hook_coverage() {
         Ok(coverage) => {
@@ -185,6 +200,8 @@ fn kcrypto_core_row() -> ProbeRow {
             }
             if coverage.core.ids.is_empty() {
                 ProbeOutcome::skipped(format!("no core hook validated: {detail}"))
+            } else if coverage.core.ids.len() < KCRYPTO_SYMBOLS.len() {
+                ProbeOutcome::failed(detail)
             } else {
                 ProbeOutcome::pass(detail)
             }
@@ -714,7 +731,7 @@ fn fips_row() -> ProbeRow {
     }
 }
 
-/// Ready rule (D11): symbols ≥1 validated ∧ btf ∧ (CAP_BPF ∨ CAP_SYS_ADMIN) ∧
+/// Ready rule (D11): all core symbols validated ∧ btf ∧ (CAP_BPF ∨ CAP_SYS_ADMIN) ∧
 /// (priv → attach proven). Lockdown never blocks. Missing pieces in
 /// brief order: symbols, caps, btf, attach, object.
 fn coverage_verdict(
@@ -826,6 +843,9 @@ pub fn run(json: bool, versions: bool, stdout: &mut dyn Write) -> i32 {
         let _ = writeln!(stdout, "verdict: ready");
     } else {
         let _ = writeln!(stdout, "verdict: degraded: {}", missing.join(","));
+        if let Some(step) = missing.first().and_then(|first| next_step(first)) {
+            let _ = writeln!(stdout, "next: {step}");
+        }
     }
     if status == "ready" { 0 } else { 3 }
 }
@@ -1243,6 +1263,17 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_without_every_core_hook_is_not_ready() {
+        let all = KCRYPTO_SYMBOLS.len();
+        let passes =
+            |core, route| matches!(symbols_outcome(core, route), ProbeOutcome::Pass { .. });
+        assert!(passes(all, 0), "many kernels lack some route hooks");
+        assert!(!passes(all - 1, KCRYPTO_ROUTE_SYMBOLS.len()));
+        assert!(!passes(1, 0));
+        assert!(!passes(0, 0));
+    }
+
+    #[test]
     fn verdict_truth_table_pins_ready_and_missing_set() {
         // (symbols, btf, priv, object, attach) → (status, missing).
         let cases = [
@@ -1404,6 +1435,14 @@ mod tests {
         assert!(
             matches!(row.outcome, ProbeOutcome::Denied { .. }),
             "regular file denies: {}",
+            human_outcome(&row.outcome)
+        );
+        // The place cannot be looked at, as `/sys/fs/bpf` for an ordinary
+        // user: nothing was tested, so nothing failed.
+        let row = token_delegated_row_at(&file.join("token"), &[]);
+        assert!(
+            matches!(row.outcome, ProbeOutcome::Skipped { .. }),
+            "uninspectable place skips: {}",
             human_outcome(&row.outcome)
         );
         // Caps rescue either shape (the pass arm is pin-independent).

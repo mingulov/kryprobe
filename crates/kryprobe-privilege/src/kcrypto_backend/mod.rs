@@ -21,6 +21,8 @@
 //! attachment and map access reuse the existing privileged authority paths.
 
 pub(crate) mod integrity;
+mod interval;
+pub use interval::{CallIdentity, CumulativeReading, FinalReading, LossTotals, RetireCandidate};
 pub(crate) mod object;
 pub(crate) mod observe;
 mod session;
@@ -78,8 +80,8 @@ use crate::bpfloader::KCRYPTO_MAPS;
 use crate::bpfloader::PointStatus;
 use crate::btf_resolve::{
     AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, HookCoverage,
-    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, StagedKcrypto, attach_kcrypto_staged,
-    drift_reason_for_program, load_kcrypto_staged_sized, resolve_hook_coverage,
+    KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, attach_kcrypto_staged, drift_reason_for_program,
+    load_kcrypto_staged_sized, resolve_hook_coverage, start_counting,
 };
 use crate::kcrypto_lifecycle::profile::{LifecycleProfile, SessionGuard, acquire_kcrypto_session};
 #[cfg(test)]
@@ -625,17 +627,14 @@ impl Backend for KCryptoBackend {
             None => kcrypto_object_bytes()?,
         };
         let token_fd = staged.token.as_ref().map(File::as_raw_fd);
-        let started_ns = crate::host::monotonic_ns()
-            .map_err(|err| session::protocol("kcrypto_attach_clock", &err.to_string()))?;
         // Miss-telemetry labels (M1 Stage 1): sections come from
         // the actually loaded bytes (single parse, no
         // loader-knowledge duplication).
         let miss_sections = miss_sections_for_object(&bytes).unwrap_or_default();
         // Staged bring-up through the F03 sequencing seam (BPF1):
-        // load (unattached) → baseline-read → attach. The baseline
-        // reads the loaded-but-unattached programs — before
-        // fence-open and the first attach, so no admitted execution
-        // precedes it and bring-up misses share the capture's start.
+        // load → attach behind the closed fence → baseline-read →
+        // fence-open. No admitted execution precedes the baseline, and
+        // a probe skipped while hooks attach is not reported as loss.
         // Fail-soft — an unreadable counter yields unavailable
         // telemetry, never a failed configure.
         // (`loader`, not `staged`: the `StagedBringup` inputs above
@@ -649,8 +648,9 @@ impl Backend for KCryptoBackend {
         .map_err(configured_error_to_backend)?;
         let (sensor, miss_baseline) = run_bringup_with_baseline(
             loader,
-            |loader: &StagedKcrypto| snapshot_agg_misses(&loader.loaded.progs, &miss_sections).ok(),
             attach_kcrypto_staged,
+            |held: &ConfiguredKcrypto| snapshot_agg_misses(&held.loaded.progs, &miss_sections).ok(),
+            start_counting,
         )
         .map_err(configured_error_to_backend)?;
         // Charge only after the load succeeds (a failed configure charges
@@ -658,6 +658,7 @@ impl Backend for KCryptoBackend {
         // refused charge drops the fresh sensor and leaves state unconfigured.
         charge(ctx, BudgetKind::Links, sensor.links.len() as u64)?;
         charge(ctx, BudgetKind::StateEntries, kcrypto_map_count())?;
+        let started_ns = sensor.counting_since_ns;
         *state = Some(ConfiguredSession::new(
             ctx.generation,
             sensor,
@@ -1557,6 +1558,7 @@ mod tests {
             },
             links: Vec::new(),
             points: Vec::new(),
+            counting_since_ns: 0,
         }
     }
 
@@ -1642,6 +1644,48 @@ mod tests {
                 .to_string()
                 .contains("kcrypto_session_failed")
         );
+    }
+
+    #[test]
+    fn failed_fence_close_ends_the_session() {
+        // The links are gone once `finish_session` starts, so a fence
+        // that cannot close must leave nothing admissible behind: a
+        // later tick would read a detached sensor as live, and a second
+        // finish would retry a close that was already refused.
+        let backend = KCryptoBackend::new();
+        let generation = PlanGeneration::new(4);
+        *backend.state.lock().unwrap() = Some(ConfiguredSession::new(
+            generation,
+            configured_with_non_map_fds(),
+            10,
+            std::collections::HashMap::new(),
+            None,
+        ));
+        let first = backend.finish_session(generation).unwrap_err().to_string();
+        assert!(first.contains("kcrypto_fence_close"), "{first}");
+        for (what, err) in [
+            (
+                "tick",
+                backend.session_tick(generation, 0).unwrap_err().to_string(),
+            ),
+            (
+                "who",
+                backend.session_who(generation).unwrap_err().to_string(),
+            ),
+            (
+                "finish",
+                backend.finish_session(generation).unwrap_err().to_string(),
+            ),
+        ] {
+            assert!(err.contains("kcrypto_session_closed"), "{what}: {err}");
+        }
+        let ctx = FinalizeContext {
+            session: SessionId::new(1),
+            coverage: &kryprobe_core::evidence::CoverageSummary::not_run(),
+            integrity: &IntegritySummary::default(),
+        };
+        let refused = backend.finalize(&ctx).unwrap_err().to_string();
+        assert!(refused.contains("kcrypto_session_failed"), "{refused}");
     }
 
     #[test]
@@ -1804,7 +1848,7 @@ mod tests {
     fn finish_session_quiescent_under_hammer_freezes_terminal() {
         // F1 (M1 review): the adversarial close — 4 threads hammering
         // AF_ALG roundtrips while `finish_session` runs the
-        // detach-first + CLOSED + polls + grace/rescan sequence. The
+        // CLOSED + detach + polls + grace/rescan sequence. The
         // close must still return `Quiescent` (fast, no deadline
         // slog: detach stops new invocations at the source), and the
         // terminal ctx read must be contradiction-free (all-Some — a
@@ -1816,11 +1860,11 @@ mod tests {
         // red-green pair (the old race window is microseconds per
         // close — see the old-order control outcome in the freeze
         // record). The order itself is proven by construction (see
-        // `detach_and_close_fence` + ADR-0009/ADR-0010/ADR-0011):
+        // `end_counting` + ADR-0009/ADR-0010/ADR-0011):
         // CLOSED refuses laggards (refused entrants touch nothing —
         // the admit gate is top-of-path in every hook), the polls
         // drain stragglers, the grace+rescan closes the
-        // increment-visibility race; detach-first bounds the wait.
+        // increment-visibility race; the detach before them bounds the wait.
         // N1 strengthening: a per-thread ready barrier PROVES the
         // hammers overlapped the close (no probabilistic overlap),
         // and the first terminal read happens BEFORE stop/join —
@@ -1860,16 +1904,6 @@ mod tests {
         // (`Resolve`) — so the hammer skips, never fails.
         // `Configure` (production `Internal`), `SessionBusy`, and
         // structural `Load` variants still fail loudly below.
-        // Lower bound BEFORE the first possible attach (the
-        // `started_ns` contract in `session.rs`; production
-        // `configure` records it pre-load likewise): the load
-        // attaches points one by one, and any kernel-crypto event
-        // in that window stamps a row's `first_ns` — reading the
-        // bound after the load made those stamps precede it and
-        // `validate_interval` refused the terminal sample (the L6
-        // el9 `kcrypto_terminal_interval` failure; the 5.14 attach
-        // window measured ~30 s of exposure in-guest).
-        let started = crate::host::monotonic_ns().expect("monotonic clock");
         let sensor = match crate::btf_resolve::load_kcrypto_configured(&object, None) {
             Ok(sensor) => sensor,
             Err(crate::btf_resolve::ConfiguredError::NoPointAttached { points }) => {
@@ -1904,10 +1938,11 @@ mod tests {
         assert!(!sensor.links.is_empty(), "test needs attached links");
         let backend = KCryptoBackend::new();
         let generation = PlanGeneration::new(7);
+        let started_ns = sensor.counting_since_ns;
         *backend.state.lock().unwrap() = Some(ConfiguredSession::new(
             generation,
             sensor,
-            started,
+            started_ns,
             std::collections::HashMap::new(),
             None,
         ));
@@ -1957,10 +1992,15 @@ mod tests {
         }
 
         let t0 = Instant::now();
+        let stop_ns = crate::host::monotonic_ns().expect("clock");
         let sample = backend
             .finish_session(generation)
             .expect("finish under hammer");
         let close_dt = t0.elapsed();
+        // All hooks stop counting together, before the first is detached.
+        let tail = Duration::from_nanos(sample.snapshot.monotonic_ns - stop_ns);
+        println!("counting ended after {tail:?}, the close after {close_dt:?}");
+        assert!(tail * 3 < close_dt, "late end: {tail:?} of {close_dt:?}");
 
         assert!(
             sample.fence.is_quiescent_receipt(),

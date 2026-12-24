@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `report`: validate a stream, then render its summary (exit 0 or 2);
+//! `report`: validate a stream, then render its summary (exit 0, 2, or
+//! 3 when the stored session is partial or cut short);
 //! plus `report --system`: one live capture rendered human or JSON
 //! (exit 0 complete, 3 partial, 4 unusable, 1 internal).
 //!
@@ -48,8 +49,8 @@ const SNIFF_BUDGET: usize = kryprobe_report::MAX_VALIDATE_LINE_BYTES + 2;
 
 /// Saved-human interruption marker (v0.4.0 B3): a cmd_report-owned
 /// suffix for saved human surfaces (live `--out` human text and
-/// replayed interrupted reports) — never in the shared renderers, so
-/// `watch` and `render_text` stay byte-identical.
+/// replayed interrupted reports) — never in the shared workload
+/// renderers, whose bytes do not depend on the interruption.
 const INTERRUPTED_WINDOW_LINE: &str = "window: interrupted (partial window)\n";
 
 /// `report FILE` dispatch: the first non-blank line's exact
@@ -71,6 +72,8 @@ enum SniffClass {
     WorkloadV4,
     /// Native final-route readiness workload.
     WorkloadV5,
+    /// `kryprobe.intervals/v1`: interval capture.
+    Intervals,
     /// `kryprobe.api-return-session/v1`: declared session doc.
     ApiSession(&'static str),
     /// No marker (unparsable line, missing schema, unknown id, EOF
@@ -138,6 +141,9 @@ fn workload_schema_of(value: &serde_json::Value) -> Option<SniffClass> {
 /// Classifies one raw first-non-blank line (terminator included or
 /// not): an exact schema-id match routes, anything else defers.
 fn classify_first_line(line: &[u8]) -> SniffClass {
+    if kryprobe_report::intervals::starts_stream(line) {
+        return SniffClass::Intervals;
+    }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
         return SniffClass::Other;
     };
@@ -292,8 +298,40 @@ pub fn run(file: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         SniffClass::ApiSession(tag) => {
             run_report_file_declared_session(prefix, reader, Some(tag), file, stdout, stderr)
         }
+        SniffClass::Intervals => run_report_file_intervals(
+            std::io::Cursor::new(prefix).chain(reader),
+            file,
+            stdout,
+            stderr,
+        ),
         SniffClass::Other => run_report_file_undecided(prefix, reader, file, stdout, stderr),
     }
+}
+
+/// Checks an interval capture and adds up its finished intervals. Exit 3
+/// when something is known to be missing or the capture has no end.
+fn run_report_file_intervals(
+    reader: impl BufRead,
+    file: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let summary = match kryprobe_report::intervals::IntervalSummary::read(reader) {
+        Ok(summary) => summary,
+        Err(invalid) => {
+            let _ = writeln!(stderr, "report: 1 finding(s) in {}:", file.display());
+            let _ = writeln!(stderr, "  {invalid}");
+            return 2;
+        }
+    };
+    let written = stdout
+        .write_all(summary.render().as_bytes())
+        .and_then(|()| stdout.flush());
+    if let Err(err) = written {
+        let _ = writeln!(stderr, "report: cannot write standard output: {err}");
+        return 1;
+    }
+    if summary.is_complete() { 0 } else { 3 }
 }
 
 /// Replays a declared workload doc (first-line marker): past its
@@ -326,7 +364,7 @@ fn run_report_file_declared_workload(
         }
         return 2;
     }
-    match serde_json::from_slice::<serde_json::Value>(&buf) {
+    match kryprobe_report::strict_json::from_slice(&buf) {
         Ok(value) => match workload_schema_of(&value) {
             Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
             Some(found) => {
@@ -390,7 +428,7 @@ fn run_report_file_declared_session(
         return 2;
     }
     // Drop the sniff value before the typed codec re-validates the document.
-    let version = serde_json::from_slice::<serde_json::Value>(&buf)
+    let version = kryprobe_report::strict_json::from_slice(&buf)
         .ok()
         .and_then(|value| api_session_schema_of(&value));
     match version {
@@ -477,7 +515,7 @@ fn live_validated(outcome: &LiveOutcome) -> bool {
 /// `complete` even when coverage is partial — validation rides the
 /// verdict/exit, not the state), durations and stop reason ride the capture facts (an
 /// absent window renders `unknown`/`none` — never fabricated).
-fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
+pub(crate) fn live_window_of(outcome: &LiveOutcome) -> WorkloadWindow {
     let window = outcome.capture_window.as_ref();
     WorkloadWindow {
         state: if outcome.interrupted || outcome.closing_failure().is_some() {
@@ -541,7 +579,7 @@ fn run_report_file_undecided(
             stderr,
         );
     }
-    match serde_json::from_slice::<serde_json::Value>(&buf) {
+    match kryprobe_report::strict_json::from_slice(&buf) {
         Ok(value) => match workload_schema_of(&value) {
             Some(SniffClass::WorkloadV1) => run_report_file_v1(&value, stdout, stderr),
             Some(found) => {
@@ -549,10 +587,38 @@ fn run_report_file_undecided(
             }
             None => match api_session_schema_of(&value) {
                 Some(tag) => run_report_file_api_session(&buf, tag, stdout, stderr),
-                None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+                None => match finished_output(&value) {
+                    Some(what) => {
+                        let _ = writeln!(
+                            stderr,
+                            "report: {} is the output of {what}. It is already a finished \
+                             report and cannot be read back; use a JSON tool such as jq",
+                            file.display()
+                        );
+                        2
+                    }
+                    None => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+                },
             },
         },
         Err(_) => run_report_file_legacy(std::io::Cursor::new(buf), file, stdout, stderr),
+    }
+}
+
+/// KryProbe's own JSON documents that are results, not captures. Without
+/// this, the reader is told that keys of an unrelated format are missing.
+fn finished_output(value: &serde_json::Value) -> Option<&'static str> {
+    match value.get("schema").and_then(serde_json::Value::as_str) {
+        Some(schema) if schema.starts_with("kryprobe/library-entry-counts/") => {
+            Some("library-counts")
+        }
+        Some(schema) if schema.starts_with("kryprobe.rng-reference/") => {
+            Some("report --compare-rng-reference")
+        }
+        None if value.get("observations").is_some() && value.get("capture_window").is_some() => {
+            Some("report --format json")
+        }
+        _ => None,
     }
 }
 
@@ -718,9 +784,9 @@ fn run_report_file_lifecycle(
     }
 }
 
-/// The historical streaming JSONL path over an open reader,
-/// byte-identical (same findings, same render gate, same drift
-/// checks — the file form only ever opened, then read).
+/// The streaming JSONL path over an open reader: findings refuse (2), a
+/// session that ended weaker than `OBSERVED` or never ended is partial
+/// (3), like the live command that wrote it.
 fn run_report_file_legacy(
     reader: impl BufRead,
     file: &Path,
@@ -741,7 +807,16 @@ fn run_report_file_legacy(
         return 2;
     }
     match summary {
-        Some(summary) => emit_stdout_text(stdout, stderr, "report", &summary, 0),
+        Some(summary) => {
+            let code = match summary.shortfall {
+                Some(shortfall) => {
+                    let _ = writeln!(stderr, "report: partial evidence: {shortfall}");
+                    3
+                }
+                None => 0,
+            };
+            emit_stdout_text(stdout, stderr, "report", &summary.text, code)
+        }
         // Unreachable in practice (`None` always rides an `Unreadable`
         // finding, handled above); fail closed without rendering.
         None => {
@@ -1383,6 +1458,14 @@ pub(crate) fn write_plain_report(
     )
 }
 
+/// Whether the governed session, when there is one, reached a clean end.
+fn session_completed(outcome: &LiveOutcome) -> bool {
+    outcome
+        .api_session
+        .as_ref()
+        .is_none_or(|session| session.terminal.state == ApiTerminalState::Complete)
+}
+
 /// Renders an outcome that is already filtered, and writes it.
 #[allow(clippy::too_many_arguments)]
 fn write_live_report(
@@ -1416,11 +1499,7 @@ fn write_live_report(
             if outcome.interrupted {
                 extra_trailer.push("interrupted");
             }
-            if outcome
-                .api_session
-                .as_ref()
-                .is_some_and(|session| session.terminal.state != ApiTerminalState::Complete)
-            {
+            if !session_completed(outcome) {
                 extra_trailer.push("session");
             }
             let mut text = kryprobe_report::live_render::render_watch_tables_filtered_trailer_extra(
@@ -1498,10 +1577,12 @@ fn write_live_report(
                     envelope_filter,
                 )
             } else {
+                // The same terminal the exit code and the other formats
+                // join: a failed session is never exported as OBSERVED.
                 kryprobe_report::live_render::render_live_jsonl(
                     &outcome.observations,
                     &outcome.coverage,
-                    outcome.interrupted,
+                    outcome.interrupted || !session_completed(outcome),
                 )
             };
             match text {
@@ -1546,10 +1627,12 @@ fn write_live_report(
 /// `symlink_metadata` (never following): a symlink to a directory
 /// PASSES (the atomic rename replaces the link itself), as do a
 /// missing destination and a broken symlink; only an ACTUAL
-/// directory refuses. Parent links resolve: a parent symlinking to
-/// a directory passes (the seam would succeed), anything else
-/// refuses. Returns the refusal detail, if any.
-fn preflight_out_writable(out: &Path) -> Option<String> {
+/// directory refuses. A FIFO, socket or device refuses too, also
+/// through a link or as `/dev/stdout`: the rename would replace the
+/// node and its reader would get nothing. Parent links resolve: a
+/// parent symlinking to a directory passes (the seam would succeed),
+/// anything else refuses. Returns the refusal detail, if any.
+pub(crate) fn preflight_out_writable(out: &Path) -> Option<String> {
     match out.file_name() {
         Some(name) if !name.is_empty() => {}
         _ => {
@@ -1567,6 +1650,13 @@ fn preflight_out_writable(out: &Path) -> Option<String> {
             ));
         }
         Ok(_) | Err(_) => {}
+    }
+    let special = std::fs::metadata(out).is_ok_and(|meta| !meta.is_file() && !meta.is_dir());
+    if special || std::fs::read_link(out).is_ok_and(|target| target.starts_with("/proc")) {
+        return Some(format!(
+            "cannot write {}: destination is not a regular file",
+            out.display()
+        ));
     }
     let parent = out
         .parent()
@@ -1705,6 +1795,14 @@ fn finish_gated_capture(
                 "a decided refusal withholds live_since"
             );
             let _ = writeln!(stderr, "report: live session unusable: {reason}");
+            if reason.starts_with("canary_alg_refused") {
+                let _ = writeln!(
+                    stderr,
+                    "report: the kernel refused the test digests. Since Linux 7.3 SHA-256 \
+                     through AF_ALG needs privileges (/proc/sys/crypto/af_alg_restrict): \
+                     run this command as root"
+                );
+            }
             if let Some(cleanup) = cleanup_error.as_deref() {
                 let _ = writeln!(stderr, "report: cleanup also failed: {cleanup}");
             }
@@ -1927,6 +2025,40 @@ mod tests {
     }
 
     #[test]
+    fn saved_interval_captures_are_replayed() {
+        let scratch = kryprobe_testkit::TempDir::named("report-intervals").expect("temp dir");
+        let file = scratch.path().join("crypto.jsonl");
+        let start = concat!(
+            r#"{"record":"start","schema":"kryprobe.intervals/v1","session":"s","part":1,"#,
+            r#""next_seq":1,"version":"0.7.0","kernel":"6.12","boot_id":"b","time":"T0","#,
+            r#""monotonic_ns":1,"interval_seconds":60,"duration_seconds":null,"#,
+            r#""hooks_expected":1,"hooks_attached":1,"hooks_unavailable":[],"#,
+            r#""caller_rows_max":1024,"removes_ended_processes":true,"calls_before_start":0}"#,
+            "\n"
+        );
+        let end = concat!(
+            r#"{"record":"end","schema":"kryprobe.intervals/v1","session":"s","reason":"sigint","#,
+            r#""time":"T1","intervals":0,"incomplete_intervals":0,"calls":0,"#,
+            r#""unexplained_calls":0}"#,
+            "\n"
+        );
+        let cases = [
+            (format!("{start}{end}"), 0),
+            (start.to_owned(), 3),
+            (format!("{start}{end}{end}"), 2),
+            // The capture before this one died in its very first write.
+            (format!("{}\n{start}{end}", &start[..40]), 3),
+        ];
+        for (text, expected) in cases {
+            std::fs::write(&file, &text).expect("write");
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            assert_eq!(run(&file, &mut stdout, &mut stderr), expected, "{text}");
+            assert_eq!(stdout.is_empty(), expected == 2);
+            assert_eq!(stderr.is_empty(), expected != 2);
+        }
+    }
+
+    #[test]
     fn sniff_classification_table() {
         // First-non-blank-line marker → route class. Exact schema ids
         // route; every misshapen or foreign marker defers (Other).
@@ -1957,6 +2089,10 @@ mod tests {
                 SniffClass::Other,
             ),
             ("{\"schema\":\"KRYPROBE.EVENT/V0\"}\n", SniffClass::Other),
+            (
+                "{\"record\":\"start\",\"schema\":\"kryprobe.intervals/v1\"}\n",
+                SniffClass::Intervals,
+            ),
             ("{\"kind\":\"session_start\"}\n", SniffClass::Other),
             ("{\"schema\":42}\n", SniffClass::Other),
             ("{\"schema\":null}\n", SniffClass::Other),
@@ -2864,6 +3000,37 @@ mod tests {
         );
     }
 
+    /// Boot capture stores the event stream of a session that failed while
+    /// closing: it must not read as fully observed.
+    #[test]
+    fn a_failed_session_is_never_exported_as_observed() {
+        let mut outcome = json_fixture();
+        outcome.api_session = Some(gated_session(
+            ApiTerminalState::Failed,
+            Some("terminal reconcile failed"),
+        ));
+        let mut stdout = Vec::new();
+        let code = write_live_report(
+            &outcome,
+            ReportFormat::Jsonl,
+            None,
+            false,
+            None,
+            None,
+            None,
+            &mut stdout,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, 3);
+        let text = String::from_utf8(stdout).expect("utf-8");
+        assert!(text.contains("\"verdict\":\"PARTIAL\""), "{text}");
+        assert!(
+            text.contains("\"reason\":\"observer_interrupted\""),
+            "{text}"
+        );
+        assert!(!text.contains("OBSERVED"), "{text}");
+    }
+
     #[test]
     fn finish_jsonl_emits_validated_stream() {
         const KINDS: &[(&str, &[&str])] = &[
@@ -3207,6 +3374,49 @@ mod tests {
             !std::fs::symlink_metadata(&link).unwrap().is_symlink(),
             "the link itself was replaced"
         );
+    }
+
+    /// The atomic rename would replace a FIFO, socket or device node
+    /// (as root even `/dev/null`) and its reader would get nothing,
+    /// yet the command would say `wrote`. Links to such a node, and
+    /// procfs links like `/dev/stdout`, are the same request.
+    #[test]
+    #[cfg(unix)]
+    fn special_file_destinations_refuse_and_stay_in_place() {
+        use std::os::unix::fs::{FileTypeExt, symlink};
+        let tmp = kryprobe_testkit::TempDir::named("output-special").unwrap();
+        let socket = tmp.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let to_socket = tmp.path().join("to-socket");
+        symlink(&socket, &to_socket).unwrap();
+        // `/dev/stdout` with stdout redirected to a regular file.
+        let regular = std::fs::File::create(tmp.path().join("redirected")).unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&regular);
+        let to_fd = tmp.path().join("to-fd");
+        symlink(format!("/proc/self/fd/{fd}"), &to_fd).unwrap();
+        assert!(std::fs::metadata(&to_fd).unwrap().is_file());
+        for out in [&socket, &to_socket, &to_fd, Path::new("/dev/null")] {
+            assert!(
+                preflight_out_writable(out)
+                    .is_some_and(|detail| detail.contains("not a regular file")),
+                "{} refuses",
+                out.display()
+            );
+        }
+        let mut stderr = Vec::new();
+        let code = crate::selftest_synth::run(Some(&socket), &mut Vec::new(), &mut stderr);
+        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&stderr));
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "the node survives"
+        );
+        // A link to an ordinary file is still replaced, not followed.
+        let to_file = tmp.path().join("to-file");
+        symlink(tmp.path().join("redirected"), &to_file).unwrap();
+        assert_eq!(preflight_out_writable(&to_file), None);
     }
 
     #[test]
@@ -3804,6 +4014,15 @@ mod tests {
         let text = String::from_utf8(stdout).expect("utf-8");
         assert!(text.contains("workload-report v1 (legacy)"), "{text}");
         assert!(text.contains("limitations"), "{text}");
+
+        // A repeated key has no single meaning, also in this old format.
+        let twice = serde_json::to_string(&unscoped).expect("json").replacen(
+            "\"matched\":\"10\"",
+            "\"matched\":\"10\",\"matched\":\"0\"",
+            1,
+        );
+        let path = write_file(scratch.path(), "twice.json", twice.as_bytes());
+        assert_eq!(run(&path, &mut Vec::new(), &mut Vec::new()), 2);
 
         let mut scoped = unscoped.clone();
         scoped["selectors"] = serde_json::json!({"kind": "cgroup-id"});
@@ -4605,7 +4824,7 @@ mod tests {
             attached_points: 12,
             expected_points: 12,
             digest_link: true,
-            families_darkened: 0,
+            gaps: Default::default(),
             live_since_ns: None,
             failure_reason: Some(reason.to_owned()),
             foreign_error_rows: 0,
@@ -4616,6 +4835,36 @@ mod tests {
             progress: Vec::new(),
             exec_to_live_ms: None,
         }
+    }
+
+    /// Linux 7.3 keeps SHA-256 over `AF_ALG` for privileged processes, so
+    /// the test digests fail for a user who relies on file capabilities.
+    #[test]
+    fn a_refused_test_algorithm_says_what_to_do() {
+        let reason = "canary_alg_refused:alg=sha256";
+        let scratch = kryprobe_testkit::TempDir::named("alg-refused").expect("scratch dir");
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = finish_gated_capture(
+            Err(LiveError::CanaryRefused {
+                reason: reason.to_owned(),
+                receipt: Box::new(refused_receipt(reason)),
+                cleanup_error: None,
+                api_session: Some(Box::new(refused_session(reason))),
+            }),
+            &scratch.path().join("raw.json"),
+            ReportFormat::Human,
+            None,
+            &FilterArgs::default(),
+            None,
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(code, 4);
+        let errors = String::from_utf8(stderr).expect("utf-8");
+        assert!(errors.contains("af_alg_restrict"), "{errors}");
+        assert!(errors.contains("as root"), "{errors}");
     }
 
     /// P2W: a decided refusal through the gated finish — typed
@@ -5772,7 +6021,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: Default::default(),
             live_since_ns: Some(2_000),
             failure_reason: None,
             foreign_error_rows: 0,

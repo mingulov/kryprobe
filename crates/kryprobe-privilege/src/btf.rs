@@ -123,8 +123,12 @@ impl<'a> Btf<'a> {
             let name_off = read_u32(bytes, pos, "type name_off")?;
             let info = read_u32(bytes, pos + 4, "type info")?;
             let size_or_type = read_u32(bytes, pos + 8, "type size/type")?;
-            let (kind, vlen, kind_flag) =
-                (((info >> 24) & 0x1f) as u8, info & 0xffff, info >> 31 == 1);
+            // `linux/btf.h`: vlen 0-23, kind 24-30, kind_flag 31.
+            let (kind, vlen, kind_flag) = (
+                ((info >> 24) & 0x7f) as u8,
+                info & 0x00ff_ffff,
+                info >> 31 == 1,
+            );
             let aux_len = aux_len(kind, vlen)?;
             let aux_at = pos + 12;
             if aux_at + aux_len > type_end {
@@ -1050,6 +1054,7 @@ impl<'a> Btf<'a> {
                 via: format!("{name}.arg0"),
             });
         }
+        self.single_word_fexit_args(id, name)?;
         Ok(id)
     }
 
@@ -1120,7 +1125,37 @@ impl<'a> Btf<'a> {
                 });
             }
         }
+        if name != "crypto_destroy_tfm" {
+            self.single_word_fexit_args(id, name)?;
+        }
         Ok(id)
+    }
+
+    /// The aggregate fexit result follows the traced arguments in the kernel
+    /// trampoline context. A count of arguments alone is not a count of ABI
+    /// slots: a by-value aggregate can occupy multiple words. All selected
+    /// production prototypes have only pointers and small integer words. Refuse
+    /// an unproved prototype rather than interpreting an argument as a return.
+    /// This also checks tail parameters that the sensor otherwise never reads.
+    fn single_word_fexit_args(&self, id: u32, name: &str) -> Result<(), BtfError> {
+        let proto = self.rec(self.rec(id)?.size_or_type)?;
+        for i in 0..proto.vlen as usize {
+            let ty = read_u32(self.bytes, proto.aux_at + i * 8 + 4, "fexit argument type")?;
+            if ty != 0 {
+                let rec = self.rec(self.chase_wrappers(ty)?)?;
+                if rec.kind == KIND_PTR
+                    || (matches!(rec.kind, KIND_INT | KIND_ENUM | KIND_ENUM64)
+                        && matches!(rec.size_or_type, 1 | 2 | 4 | 8))
+                {
+                    continue;
+                }
+            }
+            return Err(BtfError::BadPrototype {
+                name: name.to_owned(),
+                reason: format!("argument {i} has no proven single-word fexit slot"),
+            });
+        }
+        Ok(())
     }
 
     /// Prove the FUNC_PROTO return at `ret` is EXACTLY a SIGNED
@@ -2331,15 +2366,27 @@ impl SplitBtf<'_, '_, '_, '_> {
     /// pointee is NEVER validated — opaque to the adapter, mirroring
     /// setkey's key-buffer discipline), and a VOID return.
     pub(crate) fn cryptd_proto_id(&self, name: &str, sreq_entry: u32) -> Result<u32, BtfError> {
-        let bad_proto = |reason: String| BtfError::BadPrototype {
-            name: name.to_owned(),
-            reason,
-        };
         let id = self
             .module_func_id(name)?
             .ok_or_else(|| BtfError::MissingFunc {
                 name: name.to_owned(),
             })?;
+        self.cryptd_shape(id, name, sreq_entry)
+    }
+
+    /// The prototype proof of [`Self::cryptd_proto_id`] for the FUNC
+    /// `id` of either image: a cryptd built into the kernel has its
+    /// function in the base.
+    pub(crate) fn cryptd_shape(
+        &self,
+        id: u32,
+        name: &str,
+        sreq_entry: u32,
+    ) -> Result<u32, BtfError> {
+        let bad_proto = |reason: String| BtfError::BadPrototype {
+            name: name.to_owned(),
+            reason,
+        };
         let target = match self.rec(id)? {
             Routed::Base(rec) | Routed::Module(rec) => rec.size_or_type,
         };
@@ -2573,7 +2620,7 @@ fn aux_len(kind: u8, vlen: u32) -> Result<usize, BtfError> {
         KIND_FUNC => linkage(0),
         KIND_VAR => linkage(4),
         KIND_ARRAY => fixed(12),
-        // `vlen` is 16 bits: `vlen * 12` (max 786,420) cannot
+        // `vlen` is 24 bits: `vlen * 12` (under 2^28) cannot
         // overflow `usize` on any supported target.
         KIND_STRUCT | KIND_UNION | KIND_DATASEC | KIND_ENUM64 => Ok(vlen as usize * 12),
         KIND_ENUM | KIND_FUNC_PROTO => Ok(vlen as usize * 8),
@@ -2639,7 +2686,7 @@ mod tests {
         ) -> u32 {
             let id = self.next_id;
             self.next_id += 1;
-            let info = ((kind as u32) << 24) | (vlen & 0xffff);
+            let info = ((kind as u32) << 24) | (vlen & 0x00ff_ffff);
             self.types.extend_from_slice(&name_off.to_le_bytes());
             self.types.extend_from_slice(&info.to_le_bytes());
             self.types.extend_from_slice(&size_or_type.to_le_bytes());
@@ -2702,11 +2749,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn info_word_uses_the_whole_vlen_and_kind_fields() {
+        // `linux/btf.h`: vlen is bits 0-23 and kind bits 24-30. They
+        // were 16 and 5 bits before; the bits in between were always
+        // zero, so the wide masks read older images the same way.
+        let mut img = Img::new();
+        let entries = 0x1_0000u32;
+        img.rec(0, KIND_ENUM, entries, 4, &vec![0u8; entries as usize * 8]);
+        let after = img.int("after", 4);
+        let bytes = img.image();
+        let btf = Btf::parse(&bytes).expect("a large type does not end the walk");
+        assert_eq!(btf.type_count(), after);
+
+        // A kind this build does not know must be refused by its real
+        // number, not read as the known kind sharing its low bits.
+        let mut img = Img::new();
+        let name = img.str("not_a_func");
+        img.rec(name, 0x20 | KIND_FUNC, 0, 0, &[]);
+        let bytes = img.image();
+        let Err(BtfError::BadBtf { reason }) = Btf::parse(&bytes) else {
+            panic!("an unknown kind must refuse");
+        };
+        assert!(reason.contains("unknown BTF kind 44"), "{reason}");
+    }
+
     /// Bind `name` the way the resolver does (T07-R3-09: one
     /// [`Btf::find_struct`] bind per entry name, ids threaded — these
     /// fixtures carry a single def per name, so the bind is trivial).
     fn bind(btf: &Btf, name: &str) -> u32 {
         btf.find_struct(name).expect("fixture binds")
+    }
+
+    #[test]
+    fn aggregate_return_slot_rejects_unread_multislot_argument() {
+        // The fourth shash argument is not otherwise consumed by the sensor;
+        // the return slot nevertheless follows its entire ABI footprint.
+        fn prototype(wide: bool) -> Vec<u8> {
+            let mut img = Img::new();
+            let n = img.str("shash_desc");
+            let desc = img.rec(n, KIND_STRUCT, 0, 8, b"");
+            let descptr = img.rec(0, KIND_PTR, 0, desc, b"");
+            let byte = img.int("unsigned char", 1);
+            let buf = img.rec(0, KIND_PTR, 0, byte, b"");
+            let uint = img.int("unsigned int", 4);
+            let ret = img.int("int", 4);
+            let n = img.str("two_words");
+            let big = img.rec(n, KIND_STRUCT, 0, 16, b"");
+            let fourth = if wide { big } else { buf };
+            let mut params = Vec::new();
+            for t in [descptr, buf, uint, fourth] {
+                params.extend_from_slice(&0_u32.to_le_bytes());
+                params.extend_from_slice(&t.to_le_bytes());
+            }
+            let proto = img.rec(0, KIND_FUNC_PROTO, 4, ret, &params);
+            let n = img.str("crypto_shash_digest");
+            img.rec(n, KIND_FUNC, 1, proto, b"");
+            img.image()
+        }
+        let ordinary = prototype(false);
+        assert!(
+            Btf::parse(&ordinary)
+                .unwrap()
+                .core_proto_id("crypto_shash_digest")
+                .is_ok()
+        );
+        let drifted = prototype(true);
+        assert!(matches!(
+            Btf::parse(&drifted)
+                .unwrap()
+                .core_proto_id("crypto_shash_digest"),
+            Err(BtfError::BadPrototype { .. })
+        ));
     }
 
     /// FUNC `name` with the exact shash-route shape
@@ -4663,6 +4777,51 @@ mod tests {
                 .expect("cryptd shape"),
             6
         );
+    }
+
+    /// Kernel image with a built-in cryptd whose arg0 has type `arg0`:
+    /// the split fixture's records, all in one image.
+    fn built_in_cryptd(arg0: u32) -> Vec<u8> {
+        let mut img = Img::new();
+        let sreq = img.str("skcipher_request");
+        img.rec(sreq, KIND_STRUCT, 0, 64, &[]);
+        img.int("int", 4);
+        let anon = img.anon();
+        let ptr = img.rec(anon, KIND_PTR, 0, 1, &[]);
+        assert_eq!(ptr, 3);
+        let aux = proto_aux(&[(0, arg0), (0, 2), (0, 3)]);
+        img.rec(anon, KIND_FUNC_PROTO, 3, 0, &aux);
+        let func = img.str("cryptd_skcipher_complete");
+        img.rec(func, KIND_FUNC, 0, 4, &[]);
+        let func = img.str("kxc_complete");
+        img.rec(func, KIND_FUNC, 0, 4, &[]);
+        img.image()
+    }
+
+    #[test]
+    fn a_built_in_cryptd_resolves_in_the_kernel_image() {
+        use crate::btf_resolve::built_in_callback;
+        use crate::kcrypto_lifecycle::profile::{LifecycleProfile, manifest};
+        let sites = manifest(LifecycleProfile::RequestLifecycle).callbacks;
+        let [cryptd, fixture] = sites else {
+            panic!("two callback sites: {sites:?}");
+        };
+        let image = built_in_cryptd(3);
+        let kernel = Btf::parse(&image).expect("kernel parses");
+        assert_eq!(built_in_callback(&kernel, cryptd, 1), Ok(Some(5)));
+        // The fixture is never part of a kernel, whatever carries its name.
+        assert_eq!(built_in_callback(&kernel, fixture, 1), Ok(None));
+        // Another prototype is refused, not attached and not "absent".
+        let image = built_in_cryptd(2);
+        let kernel = Btf::parse(&image).expect("kernel parses");
+        assert!(matches!(
+            built_in_callback(&kernel, cryptd, 1),
+            Err(BtfError::BadPrototype { .. })
+        ));
+        // cryptd is a module that is not loaded.
+        let image = split_base();
+        let kernel = Btf::parse(&image).expect("kernel parses");
+        assert_eq!(built_in_callback(&kernel, cryptd, 1), Ok(None));
     }
 
     #[test]

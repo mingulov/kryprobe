@@ -217,6 +217,19 @@ fn totals_export_carrier_without_outcome_or_latency() {
 /// F02: unknown delivery/completion export as gap records and the end
 /// record references exactly those records by id; the stream is
 /// valid event-v0.
+fn complete_coverage() -> CoverageSummary {
+    CoverageSummary {
+        target_population: dim_complete(),
+        object_discovery: dim_complete(),
+        attachment: dim_complete(),
+        aggregate_counts: dim_complete(),
+        detailed_events: dim_complete(),
+        attribution: dim_complete(),
+        correlation: dim_complete(),
+        completion: dim_complete(),
+    }
+}
+
 #[test]
 fn unknown_coverage_exports_gaps_and_references() {
     let obs = decode_agg(agg_spec(KRES_ERR, 5, 0, 5));
@@ -291,10 +304,15 @@ fn replay_never_strengthens_coverage() {
         .args(["report", file.to_str().expect("utf-8")])
         .output()
         .expect("spawn kryprobe");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "a stored PARTIAL session is not success: {stderr}"
+    );
     assert!(
-        output.status.success(),
-        "report exits 0: {}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("the stored session ended PARTIAL"),
+        "{stderr}"
     );
     let summary = String::from_utf8(output.stdout).expect("utf-8");
     // Unknown in, unknown out: replay must reproduce the input
@@ -320,16 +338,7 @@ fn replay_never_strengthens_coverage() {
 #[test]
 fn interrupted_window_exports_continuity_gap_and_partial() {
     let obs = decode_agg(agg_spec(KRES_OK, 4, 4, 0));
-    let complete = CoverageSummary {
-        target_population: dim_complete(),
-        object_discovery: dim_complete(),
-        attachment: dim_complete(),
-        aggregate_counts: dim_complete(),
-        detailed_events: dim_complete(),
-        attribution: dim_complete(),
-        correlation: dim_complete(),
-        completion: dim_complete(),
-    };
+    let complete = complete_coverage();
     let text =
         kryprobe_report::live_render::render_live_jsonl(&[obs], &complete, true).expect("renders");
     assert_stream_valid(&text);
@@ -377,6 +386,59 @@ fn complete_stream_replays_complete() {
         summary.contains("aggregate_counts: complete;"),
         "complete stays complete:\n{summary}"
     );
+}
+
+/// Gap records and the verdict close the stream, so a capture cut at a
+/// line boundary (`| head`, full disk) must not replay as complete.
+#[test]
+fn stream_without_session_end_is_not_complete() {
+    let obs = decode_agg(agg_spec(KRES_ERR, 5, 0, 5));
+    let text =
+        kryprobe_report::live_render::render_live_jsonl(&[obs], &live_like_coverage(), false)
+            .expect("renders");
+    let cut: String = text.split_inclusive('\n').take(2).collect();
+    let dir = kryprobe_testkit::TempDir::named("replay-cut").expect("scratch");
+    let file = dir.path().join("cut.jsonl");
+    // With and without the newline of its last record.
+    for content in [cut.as_str(), cut.trim_end()] {
+        std::fs::write(&file, content).expect("write");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kryprobe"))
+            .args(["report", file.to_str().expect("utf-8")])
+            .output()
+            .expect("spawn kryprobe");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("session_end missing"), "{stderr}");
+    }
+}
+
+/// A stream that lost a record in the middle still has its end record;
+/// the exit code must not call it a complete session.
+#[test]
+fn stream_that_lost_a_record_is_not_complete() {
+    let rows = [
+        decode_agg(agg_spec(KRES_ERR, 5, 0, 5)),
+        decode_agg(agg_spec(KRES_ERR, 5, 0, 5)),
+    ];
+    let text = kryprobe_report::live_render::render_live_jsonl(&rows, &complete_coverage(), false)
+        .expect("renders");
+    let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+    let dir = kryprobe_testkit::TempDir::named("replay-lost").expect("scratch");
+    let file = dir.path().join("lost.jsonl");
+    let replay = |lines: &[&str]| {
+        std::fs::write(&file, lines.concat()).expect("write");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kryprobe"))
+            .args(["report", file.to_str().expect("utf-8")])
+            .output()
+            .expect("spawn kryprobe");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stderr)
+    };
+    assert_eq!(replay(&lines).0, Some(0));
+    lines.remove(1);
+    let (code, stderr) = replay(&lines);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stderr.contains("damaged: record numbers"), "{stderr}");
 }
 
 /// A real base-emitted import shell (retired `import` output, kept

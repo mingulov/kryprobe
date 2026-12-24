@@ -26,9 +26,10 @@ pub use session_v1::{
     validate_lifecycle_session, validate_lifecycle_session_reader,
 };
 
-use self::kinds::KIND_TABLE;
+pub(crate) use self::kinds::KIND_TABLE;
 use crate::EVENT_SCHEMA_V0;
-use crate::checker::{DEFAULT_MAX_FINDINGS, StreamChecker, StreamFinding};
+use crate::checker::{DEFAULT_MAX_FINDINGS, StreamChecker, StreamFinding, shorten};
+use crate::render::Summary;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -258,7 +259,7 @@ impl LineValidator<'_> {
             return;
         }
         self.seen_record = true;
-        if let Ok(record) = serde_json::from_str::<Value>(line)
+        if let Ok(record) = crate::strict_json::from_slice(line.as_bytes())
             && let Some(found) = record.get("schema").and_then(Value::as_str)
             && found != EVENT_SCHEMA_V0
         {
@@ -269,7 +270,7 @@ impl LineValidator<'_> {
             }
             self.mismatches.push(ValidationFinding::SchemaMismatch {
                 line: line_no,
-                found: found.to_owned(),
+                found: shorten(found),
             });
         }
     }
@@ -368,9 +369,25 @@ fn validate_and_render_file_with_schema(
 /// then replays the consumed prefix through this seam.
 pub fn validate_and_render_reader_resolved(
     reader: impl BufRead,
-) -> (Vec<ValidationFinding>, Option<String>) {
+) -> (Vec<ValidationFinding>, Option<ReplaySummary>) {
     let resolved = resolve_schema();
-    validate_and_render_reader_with_resolved(reader, resolved, DEFAULT_MAX_FINDINGS)
+    let (findings, summary) =
+        validate_and_summarize_resolved(reader, resolved, DEFAULT_MAX_FINDINGS);
+    let summary = summary.map(|summary| ReplaySummary {
+        text: summary.finish(),
+        shortfall: summary.shortfall(),
+    });
+    (findings, summary)
+}
+
+/// A replayed stream, see [`validate_and_render_reader_resolved`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaySummary {
+    /// The human summary.
+    pub text: String,
+    /// Why the stream proves less than a session that ran to its end with
+    /// full coverage: cut short, damaged, or a weaker stored verdict.
+    pub shortfall: Option<String>,
 }
 
 /// Shared [`validate_and_render_file`] tail over an open reader: the
@@ -381,15 +398,21 @@ fn validate_and_render_reader_with_resolved(
     resolved: ResolvedSchema,
     max_findings: usize,
 ) -> (Vec<ValidationFinding>, Option<String>) {
+    let (findings, summary) = validate_and_summarize_resolved(reader, resolved, max_findings);
+    (findings, summary.map(|summary| summary.finish()))
+}
+
+fn validate_and_summarize_resolved(
+    reader: impl BufRead,
+    resolved: ResolvedSchema,
+    max_findings: usize,
+) -> (Vec<ValidationFinding>, Option<Summary>) {
     match resolved.bytes() {
-        Some(bytes) => validate_and_render_reader_with_max_findings(reader, bytes, max_findings),
+        Some(bytes) => validate_and_summarize(reader, bytes, max_findings),
         None => {
             // Fail-closed: a present-but-unreadable file cannot prove no drift.
-            let (mut findings, summary) = validate_and_render_reader_with_max_findings(
-                reader,
-                EMBEDDED_SCHEMA.as_bytes(),
-                max_findings,
-            );
+            let (mut findings, summary) =
+                validate_and_summarize(reader, EMBEDDED_SCHEMA.as_bytes(), max_findings);
             if !findings
                 .iter()
                 .any(|finding| matches!(finding, ValidationFinding::Unreadable { .. }))
@@ -409,9 +432,9 @@ fn validate_and_render_reader_with_resolved(
 pub const MAX_VALIDATE_LINE_BYTES: usize = 1 << 20;
 
 /// Outcome of one bounded line read.
-pub(crate) enum CappedLine {
-    /// A line (newline/`\r\n` stripped, UTF-8 checked).
-    Line(String),
+pub(crate) enum CappedLine<T = String> {
+    /// A line (newline/`\r\n` stripped, UTF-8 checked when a `String`).
+    Line(T),
     /// Clean EOF (no bytes).
     Eof,
     /// I/O error, invalid UTF-8, or overlong line (fail-closed detail).
@@ -423,6 +446,19 @@ pub(crate) enum CappedLine {
 /// hostile overlong line refuses instead of OOMing (M-SEC-02).
 /// Otherwise identical to `BufRead::lines` (`\n`/`\r\n` stripped).
 pub(crate) fn next_line_capped(reader: &mut impl BufRead) -> CappedLine {
+    match next_bytes_capped(reader) {
+        CappedLine::Line(buf) => match String::from_utf8(buf) {
+            Ok(line) => CappedLine::Line(line),
+            Err(err) => CappedLine::Unreadable(err.to_string()),
+        },
+        CappedLine::Eof => CappedLine::Eof,
+        CappedLine::Unreadable(detail) => CappedLine::Unreadable(detail),
+    }
+}
+
+/// [`next_line_capped`] without the UTF-8 check: a line that was cut off
+/// can end inside a character.
+pub(crate) fn next_bytes_capped(reader: &mut impl BufRead) -> CappedLine<Vec<u8>> {
     let mut buf = Vec::new();
     match reader
         .by_ref()
@@ -444,10 +480,7 @@ pub(crate) fn next_line_capped(reader: &mut impl BufRead) -> CappedLine {
             "line too large (over {MAX_VALIDATE_LINE_BYTES} bytes)"
         ));
     }
-    match String::from_utf8(buf) {
-        Ok(line) => CappedLine::Line(line),
-        Err(err) => CappedLine::Unreadable(err.to_string()),
-    }
+    CappedLine::Line(buf)
 }
 
 /// Streaming [`validate_str`]: same findings, O(1) records in memory.
@@ -495,12 +528,21 @@ pub fn validate_and_render_reader(
 
 /// [`validate_and_render_reader`] with an explicit retained-findings cap.
 pub fn validate_and_render_reader_with_max_findings(
-    mut reader: impl BufRead,
+    reader: impl BufRead,
     schema_disk_bytes: &[u8],
     max_findings: usize,
 ) -> (Vec<ValidationFinding>, Option<String>) {
+    let (findings, summary) = validate_and_summarize(reader, schema_disk_bytes, max_findings);
+    (findings, summary.map(|summary| summary.finish()))
+}
+
+fn validate_and_summarize(
+    mut reader: impl BufRead,
+    schema_disk_bytes: &[u8],
+    max_findings: usize,
+) -> (Vec<ValidationFinding>, Option<Summary>) {
     let mut validator = LineValidator::with_max_findings(max_findings);
-    let mut summary = crate::render::Summary::default();
+    let mut summary = Summary::default();
     let mut index = 0usize;
     loop {
         match next_line_capped(&mut reader) {
@@ -515,7 +557,7 @@ pub fn validate_and_render_reader_with_max_findings(
             }
         }
     }
-    (validator.finish(schema_disk_bytes), Some(summary.finish()))
+    (validator.finish(schema_disk_bytes), Some(summary))
 }
 
 #[cfg(test)]

@@ -360,7 +360,7 @@ fn assert_live_receipt(receipt: &kryprobe_cli::live::canary::CanaryReceipt) {
     assert!(matches!(receipt.op, "digest" | "final"));
     assert_eq!(receipt.alg, "sha256");
     assert!(receipt.digest_link);
-    assert_eq!(receipt.families_darkened, 0);
+    assert_eq!(receipt.gaps.families_darkened, 0);
     assert_eq!(receipt.attached_points, receipt.expected_points);
     assert!(receipt.live_since_ns.is_some());
     assert_eq!(receipt.failure_reason, None);
@@ -726,7 +726,7 @@ fn canary_gate_overcount() {
                     assert!(receipt.seen > 32, "overcount seen: {}", receipt.seen);
                     assert_eq!(receipt.expected, 32);
                     assert!(receipt.digest_link);
-                    assert_eq!(receipt.families_darkened, 0);
+                    assert_eq!(receipt.gaps.families_darkened, 0);
                     assert_eq!(receipt.attached_points, receipt.expected_points);
                     assert_eq!(
                         cleanup_error, None,

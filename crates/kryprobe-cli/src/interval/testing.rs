@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Readings, a kernel side and a clock for tests.
+
+use super::{Clock, Counters};
+use crate::live::LiveError;
+use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCtx};
+use kryprobe_privilege::kcrypto_backend::{
+    CallIdentity, CtxSnapshot, CumulativeReading, FinalReading, LossTotals, RetireCandidate,
+};
+use std::collections::HashMap;
+
+pub(super) const NANOS: u64 = 1_000_000_000;
+
+/// A caller row of process `tgid` with 16 bytes for each call.
+pub(super) fn caller(tgid: u32, calls: u64) -> CtxSnapshot {
+    CtxSnapshot {
+        key: KCtxKey {
+            kh: 1,
+            cgroup: 7,
+            tgid,
+            uid: 1000,
+            start_ns: 100 + u64::from(tgid),
+        },
+        val: VCtx {
+            calls,
+            bytes: calls * 16,
+            last_ns: calls,
+            ..VCtx::default()
+        },
+    }
+}
+
+/// A reading without loss; its total matches its rows.
+pub(super) fn reading(callers: &[CtxSnapshot]) -> CumulativeReading {
+    CumulativeReading {
+        read_start_ns: 0,
+        read_end_ns: 0,
+        callers: callers.to_vec(),
+        identities: HashMap::from([(
+            1,
+            CallIdentity {
+                family: "skcipher",
+                operation: "encrypt",
+                result: "ok",
+                context: "process",
+                algorithm: "cbc(aes)".to_owned(),
+                driver: Some("cbc-aes-aesni".to_owned()),
+            },
+        )]),
+        identity_table_full: false,
+        identity_overflows: 0,
+        total_calls: callers.iter().map(|row| row.val.calls).sum(),
+        losses: LossTotals {
+            skipped_runs: Some(0),
+            ..LossTotals::default()
+        },
+    }
+}
+
+/// Plays back readings. The clock is shared through `now`.
+pub(super) struct Script<'a> {
+    pub(super) readings: std::vec::IntoIter<CumulativeReading>,
+    pub(super) quiescent: bool,
+    pub(super) now: &'a std::cell::Cell<u64>,
+    /// Rows whose name is not known (any more).
+    pub(super) nameless: Vec<KCtxKey>,
+    /// How long each reading takes.
+    pub(super) read_time_ns: u64,
+    /// How long it takes to detach the hooks.
+    pub(super) detach_time_ns: u64,
+    pub(super) retired: Vec<KCtxKey>,
+    pub(super) finished: bool,
+}
+
+impl<'a> Script<'a> {
+    pub(super) fn new(now: &'a std::cell::Cell<u64>, readings: Vec<CumulativeReading>) -> Self {
+        Self {
+            readings: readings.into_iter(),
+            quiescent: true,
+            now,
+            nameless: Vec::new(),
+            read_time_ns: 5,
+            detach_time_ns: 0,
+            retired: Vec::new(),
+            finished: false,
+        }
+    }
+
+    fn next(&mut self) -> Result<CumulativeReading, LiveError> {
+        let mut reading = self
+            .readings
+            .next()
+            .ok_or_else(|| LiveError::Internal("no more readings".to_owned()))?;
+        reading.read_start_ns = self.now.get();
+        self.now.set(self.now.get() + self.read_time_ns);
+        reading.read_end_ns = self.now.get();
+        Ok(reading)
+    }
+}
+
+impl Counters for Script<'_> {
+    fn read(&mut self) -> Result<CumulativeReading, LiveError> {
+        assert!(!self.finished, "read after finish");
+        self.next()
+    }
+
+    fn commands(&mut self, callers: &[KCtxKey]) -> Result<Vec<Option<String>>, LiveError> {
+        Ok(callers
+            .iter()
+            .map(|key| (!self.nameless.contains(key)).then(|| format!("cmd{}", key.tgid)))
+            .collect())
+    }
+
+    fn retire(&mut self, rows: &[RetireCandidate]) -> Result<Vec<KCtxKey>, LiveError> {
+        let keys: Vec<_> = rows.iter().map(|row| row.key).collect();
+        self.retired.extend(&keys);
+        Ok(keys)
+    }
+
+    fn finish(&mut self) -> Result<FinalReading, LiveError> {
+        self.finished = true;
+        self.now.set(self.now.get() + self.detach_time_ns);
+        Ok(FinalReading {
+            reading: self.next()?,
+            quiescent: self.quiescent,
+        })
+    }
+}
+
+/// Time passes only while waiting and reading.
+pub(super) struct FakeClock<'a> {
+    pub(super) now: &'a std::cell::Cell<u64>,
+    /// When the stop signal arrives.
+    pub(super) signal_at_ns: Option<u64>,
+}
+
+impl Clock for FakeClock<'_> {
+    fn wait_until(&mut self, deadline_ns: u64) -> Result<Option<&'static str>, LiveError> {
+        // Like the real clock: a signal that came during a reading counts.
+        let until = deadline_ns.max(self.now.get());
+        if let Some(signal) = self.signal_at_ns.filter(|at| *at < until) {
+            self.now.set(self.now.get().max(signal));
+            return Ok(Some("sigterm"));
+        }
+        self.now.set(until);
+        Ok(None)
+    }
+
+    fn now(&self) -> Result<u64, LiveError> {
+        Ok(self.now.get())
+    }
+
+    fn utc(&self) -> String {
+        crate::token::format_unix_utc(self.now.get() / NANOS)
+    }
+}

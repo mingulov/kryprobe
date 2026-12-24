@@ -2,7 +2,7 @@
 //! Hand argument parser: globals, subcommands, usage errors (exit 2).
 
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
-use kryprobe_privilege::library_counts::CountSeconds;
+use kryprobe_privilege::library_counts::{CountSeconds, LibrarySet};
 use std::path::PathBuf;
 
 /// Full usage text (also the `--help` output).
@@ -22,10 +22,12 @@ commands:
   token status [--bin PATH]     file caps + token-pin usability (never privileged)
   watch --system [--source S] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                continuous system-wide observe (live kcrypto)
-  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
+  report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source S] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out F] [--filter-* ...] [--group-by G] [--filter-cgroup-id ID] [--workload-metadata F]
                                bounded system-wide capture + render (live kcrypto)
-  library-counts --system --duration N
-                               separate count-only kernel-library entries (JSON, 1..300s)
+  report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
+                               long capture that reports every N seconds
+  library-counts --system --duration N [--all] [--format json|text]
+                               separate count-only kernel-library entries (1..300s)
   report FILE                  validate + render a JSONL stream or workload report
   report --compare-rng-reference FILE
                                compare saved counts with one historical field reference
@@ -41,7 +43,8 @@ globals:
   --json                       JSON output (commands that support it)
 
 exit codes: 0 clean/ok; 1 internal failure; 2 usage/invalid input;
-  3 inconclusive/PARTIAL; 4 environment-unusable; 10 policy violation.
+  3 inconclusive/PARTIAL; 4 environment-unusable; 5 same-boot retry
+  refusal (boot capture); 10 policy violation.
 
 `<command> --help` prints per-command help with examples (exit 0).
 ";
@@ -110,6 +113,10 @@ pub enum Command {
     LibraryCounts {
         /// Requested sample duration in seconds (1..=300).
         duration: CountSeconds,
+        /// Which compiled-in functions to count.
+        set: LibrarySet,
+        /// Print a table instead of the JSON document.
+        text: bool,
     },
     /// Probe matrix + backend rows.
     Doctor {
@@ -231,6 +238,19 @@ pub enum Command {
         /// Optional workload metadata file feeding the helper.
         workload_metadata: Option<PathBuf>,
     },
+    /// Live capture that reports every `interval` seconds (ADR-0017).
+    ReportIntervals {
+        /// Length of one interval in seconds.
+        interval: u64,
+        /// Capture window in seconds; `None` runs until it is stopped.
+        duration: Option<u64>,
+        /// JSON lines instead of text.
+        jsonl: bool,
+        /// File to append to (JSON lines only), or stdout when `None`.
+        out: Option<PathBuf>,
+        /// Explicit BPF token path (overrides env + default pin).
+        token: Option<PathBuf>,
+    },
     /// System-wide policy check (live kcrypto capture evaluated
     /// against the policy; exit 10 on confirmed violation).
     Check {
@@ -323,7 +343,7 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
     let mut json = false;
     while let Some((flag, tail)) = rest.split_first() {
         match flag.as_str() {
-            "--help" => return Err(ArgsError::Help),
+            "--help" | "-h" => return Err(ArgsError::Help),
             "--version" => return Err(ArgsError::Version),
             "--json" => {
                 json = true;
@@ -338,7 +358,7 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
     // P6 discovery path: `<command> --help` wins anywhere in the tail
     // (early exit, no capture, exit 0) — uniformly, one site, so no
     // subcommand grammar can strand it as "unexpected".
-    if args.iter().any(|arg| arg == "--help") {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         return Err(ArgsError::SubHelp {
             command: sub.clone(),
         });
@@ -347,34 +367,7 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
     // it; anywhere else it is a usage error (exit 2), never silently
     // discarded.
     let command = match sub.as_str() {
-        "library-counts" => {
-            let mut system = false;
-            let mut duration = None;
-            let mut it = args.iter();
-            while let Some(word) = it.next() {
-                match word.as_str() {
-                    "--system" if !system => system = true,
-                    "--duration" if duration.is_none() => {
-                        duration = Some(
-                            it.next()
-                                .and_then(|s| s.parse::<u16>().ok())
-                                .and_then(CountSeconds::new)
-                                .ok_or_else(|| {
-                                    usage("library-counts: duration must be 1..=300 seconds")
-                                })?,
-                        );
-                    }
-                    _ => return Err(usage("library-counts: expected --system --duration N")),
-                }
-            }
-            if !system {
-                return Err(usage("library-counts: explicit --system required"));
-            }
-            Command::LibraryCounts {
-                duration: duration
-                    .ok_or_else(|| usage("library-counts: explicit --duration required"))?,
-            }
-        }
+        "library-counts" => parse_library_counts(args, json)?,
         "doctor" => parse_doctor(args, json)?,
         "backends" => parse_simple(args, json, "backends", |json| Command::Backends { json })?,
         "inspect" => crate::args_sub::parse_inspect(args, json)?,
@@ -455,13 +448,95 @@ fn parse_simple(
     Ok(build(json))
 }
 
+fn parse_library_counts(args: &[String], json: bool) -> Result<Command, ArgsError> {
+    let usage = |text: &str| usage(format!("library-counts: {text}"));
+    let mut system = false;
+    let mut all = false;
+    let mut duration = None;
+    let mut text = None;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--system" if !system => system = true,
+            "--all" if !all => all = true,
+            "--duration" if duration.is_none() => {
+                duration = Some(
+                    words
+                        .next()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .and_then(CountSeconds::new)
+                        .ok_or_else(|| usage("duration must be 1..=300 seconds"))?,
+                );
+            }
+            "--format" if text.is_none() => {
+                text = Some(match words.next().map(String::as_str) {
+                    Some("json") => false,
+                    Some("text") => true,
+                    _ => return Err(usage("format must be json or text")),
+                });
+            }
+            _ => {
+                return Err(usage(
+                    "expected --system --duration N [--all] [--format json|text]",
+                ));
+            }
+        }
+    }
+    if !system {
+        return Err(usage("explicit --system required"));
+    }
+    if json && text == Some(true) {
+        return Err(usage("--json and --format text contradict each other"));
+    }
+    Ok(Command::LibraryCounts {
+        duration: duration.ok_or_else(|| usage("explicit --duration required"))?,
+        set: if all {
+            LibrarySet::All
+        } else {
+            LibrarySet::Scatterlist
+        },
+        text: text.unwrap_or(false),
+    })
+}
+
+/// The usage that follows an error: that of the command in `argv`, or the
+/// list of commands when `argv` names none.
+#[must_use]
+pub fn usage_after_error(argv: &[String]) -> String {
+    let command = argv.iter().skip(1).find(|word| *word != "--json");
+    let Some((command, help)) =
+        command.and_then(|word| subcommand_help(word).map(|help| (word, help)))
+    else {
+        return USAGE.to_owned();
+    };
+    let synopsis = help.split("\n\n").next().unwrap_or(help);
+    format!("{synopsis}\n`kryprobe {command} --help` explains the options.")
+}
+
 /// Per-command help (`<command> --help`, exit 0). `None` for unknown
 /// names (the caller then reports unknown-subcommand, exit 2).
 #[must_use]
 pub fn subcommand_help(command: &str) -> Option<&'static str> {
     match command {
         "library-counts" => Some(
-            "usage: kryprobe library-counts --system --duration N\nCount observed entries at two fixed kernel-library functions; not API returns, packets, or caller attribution. JSON only; 1..300 seconds. Exit 3 on partial evidence; 4 if none.\n",
+            "usage: kryprobe library-counts --system --duration N [--all] [--format json|text]
+
+Count observed entries to kernel crypto library functions, which callers such
+as WireGuard use without the Crypto API. The entries are not API returns,
+packets or callers, and rows overlap: never add them.
+
+  --system       count for the whole system (required)
+  --duration N   1..300 seconds (required)
+  --all          count every function KryProbe knows (ChaCha20-Poly1305,
+                 Curve25519, BLAKE2s, MD5, SHA-1, SHA-2, HMAC, ARC4, DES, AES
+                 key setup); without it only the two ChaCha20-Poly1305
+                 scatterlist functions
+  --format F     json (default) or text
+
+It needs root; the capabilities of `token mint` are not enough. A function is
+named with the reason when it was not counted. Exit 3 when something could not
+be counted, 4 when nothing could.
+",
         ),
         "doctor" => Some(DOCTOR_HELP),
         "backends" => Some(BACKENDS_HELP),
@@ -499,7 +574,8 @@ usage: kryprobe inspect --pid N [--json]
 
 Snapshot one process (--pid exactly once).
 
-exits: 0 ok; 1 internal failure; 2 usage/invalid input.
+exits: 0 ok; 1 internal failure or no such process; 2 usage/invalid
+  input; 4 denied (another user's process needs privilege).
 ";
 
 const SELFTEST_HELP: &str = "\
@@ -518,12 +594,15 @@ const TOKEN_HELP: &str = "\
 usage: kryprobe token mint [--bin PATH] [--receipt PATH] [--force]
        kryprobe token status [--bin PATH]
 
-Root one-shot file-cap grant + receipt (mint), or file caps +
-token-pin usability, never privileged (status).
+mint: run once as root. It gives the program file the capabilities CAP_BPF
+  and CAP_PERFMON, so that live captures need no root. Every user who may
+  start the program can then capture. The file and its directories must belong
+  to root. Repeat it after each update: a new file has no capabilities.
+status: show those capabilities. Needs no privileges.
 
-setup:
-  install:    sudo packaging/install.sh   # mint is a step inside
-  privilege:  kryprobe token status       # verify effective caps
+  --bin PATH      the program file (default: this one)
+  --receipt PATH  write the receipt there instead of stdout
+  --force         allow another program than this one, or replace a receipt
 
 exits: 0 ok; 1 internal failure; 2 usage/invalid input;
   3 status unavailable; 4 environment-unusable.
@@ -532,254 +611,205 @@ exits: 0 ok; 1 internal failure; 2 usage/invalid input;
 const WATCH_HELP: &str = "\
 usage: kryprobe watch --system [--source kernel-crypto] [--duration N] [--token PATH] [--kcrypto-profile P] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
-System-wide observe (live kcrypto capture) until stopped. Prints
-aggregated human tables once, when the capture ends. --system is required (system scope only).
+Observe the whole system until stopped (Ctrl-C, SIGTERM or end of standard
+input), then print the tables once. For results while a capture runs, use
+'kryprobe report --system --interval N'.
 
 flags:
-  --system               select-all scope (required)
-  --source S             only 'kernel-crypto' in v0.1
-  --duration N           capture window in seconds (1..=86400; default: until stdin closes)
-  --token PATH           explicit token pin (unqualified; fails closed)
+  --system               observe the whole system (required)
+  --source S             only 'kernel-crypto'
+  --duration N           stop after N seconds (1..=86400; default: until stopped)
+  --token PATH           BPF token pin (does not work on current kernels; omit it)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --filter-pid N         WHO display filter: only rows with submitter TGID N (post-ingestion)
-  --filter-uid N         WHO display filter: only rows with submitter uid N (post-ingestion)
-  --filter-comm S        WHO display filter: only rows with submitter comm S (post-ingestion)
-  --group-by G           workload grouping: none (default, historical tables) | cgroup | container
-  --filter-cgroup-id ID  exact cgroup-id view (selectors are views, never confinement)
-  --workload-metadata F  optional metadata file feeding the unprivileged helper
+  --filter-pid N         show only callers with process ID N
+  --filter-uid N         show only callers with user ID N
+  --filter-comm S        show only callers with thread name S (at most 15 bytes)
+  --group-by G           calls for each cgroup or container; none is the default
+  --filter-cgroup-id ID  report on one cgroup
+  --workload-metadata F  file that maps cgroups to container or service names
 
-filters (--filter-*): WHO display filters — they constrain the
-submitter identity AFTER capture ingestion, per request (capture
-is unfiltered, views filter). WHO rows failing a constraint hide
-(FILTERED OUT); rows the filter cannot evaluate stay visible and
-count UNKNOWN (lifecycle rows always: frozen edges carry no task
-identity). Aggregate rows and TOTAL stay system-wide under any
-filter — a filtered and an unfiltered capture of the same fixture
-render identical aggregate totals. Tallies ride the FILTER line
-plus coverage counters (filter_admitted/filter_filtered/
-filter_unknown); an admitted completion follows its request.
+filters (--filter-pid, --filter-uid, --filter-comm): they choose which caller
+  rows are shown; the capture itself is not filtered. The algorithm rows and
+  TOTAL always count the whole system. A caller that cannot be checked stays
+  visible and counts as unknown on the FILTER line.
 
-workload views (--group-by, --filter-cgroup-id): render the common
-typed workload report instead of the historical tables. Any workload
-flag selects workload mode (api-returns profile only). Selectors are
-post-ingestion views over the captured population: they partition
-rows into matched/nonmatched/unknown_match, never delete evidence.
-Context is observed execution (event-time cgroup, thread-group, and
-lifetime discriminator) — it does not establish workload origin.
-Coverage carries four independent dimensions: capture, attribution,
-metadata, correlation.
+workloads (--group-by, --filter-cgroup-id): each row has the cgroup, process
+  and start time of the caller at the time of the call (observed execution,
+  not proof of who asked for the work). Selectors are views: they never
+  change what is captured. The report rates four things separately: capture,
+  attribution, metadata and correlation.
 
-capture profiles (--kcrypto-profile):
-  api-returns        per-API return tallies + caller contexts (default;
-                     needs BTF, bpf(), ringbuf; release never gates)
-  request-lifecycle  per-request submit/terminal lifecycles (needs
-                     kernel 7.0+ fsession attach, type 58; pre-7.0
-                     kernels refuse it typed, never a silent no-op)
+profiles (--kcrypto-profile):
+  api-returns        counts calls of the kernel crypto API with their callers
+                     (default; needs BTF and ring buffers, no fixed version)
+  request-lifecycle  follows single requests from start to end, without
+                     callers (needs kernel 7.0 or newer)
 
-setup:
-  install:    sudo packaging/install.sh
-              (install -> token mint -> token status + doctor verify;
-              re-mint after every binary swap)
-  privilege:  kryprobe token status   # file caps + usability, unprivileged
-              kryprobe doctor         # probe matrix must pass first
+privileges: a live capture needs CAP_BPF and CAP_PERFMON. Run it as root, or
+  run 'sudo kryprobe token mint' once: then every user who may start this
+  program can capture. Repeat it after each update of the program.
+  'kryprobe doctor' tells whether this host can capture.
 
-streams: progress + telemetry go to stderr (human-only, unstable —
-  never script on them); the final tables go to stdout. Startup is
-  capability-based: after install + token mint the file-cap binary
-  captures as its owner, no sudo.
+output: tables go to stdout. Progress and diagnostics go to stderr and may
+  change at any time; do not use them in scripts.
 
 examples:
   kryprobe watch --system --duration 30
   kryprobe watch --system --duration 30 --kcrypto-profile request-lifecycle
   kryprobe watch --system --duration 30 --group-by cgroup
   kryprobe watch --system --duration 30 --group-by container --workload-metadata meta.json
-  kryprobe watch --system --kcrypto-profile frobnicate
-      # exit 2: unsupported profile (names api-returns|request-lifecycle)
+  kryprobe watch --system --kcrypto-profile other
+      # exit 2: unsupported profile
 
-exits: 0 complete coverage; 1 internal failure; 2 usage/invalid
-  input; 3 PARTIAL (coverage gaps or SIGINT-cut window - tables are
-  the preserved evidence); 4 environment-unusable.
+exits: 0 complete coverage; 1 internal failure; 2 usage/invalid input;
+  3 PARTIAL: something was not covered, or the capture was interrupted. The
+  tables are valid. This is the normal result of a live capture; 4
+  environment-unusable (privileges, kernel or a missing file).
 ";
 
 const REPORT_HELP: &str = "\
 usage: kryprobe report FILE
        kryprobe report --compare-rng-reference FILE
+       kryprobe report --system --interval N [--duration N] [--format human|jsonl] [--out F] [--token PATH]
        kryprobe report --system [--duration N] [--format human|json|jsonl|workload-json] [--out F] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--expose-stack-ips] [--exclude-selftest] [--require-ready --session-out FILE] [--filter-pid N] [--filter-uid N] [--filter-comm S] [--group-by none|cgroup|container] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
-Validate + render a stream or stored workload report (FILE), or
-bounded system-wide capture + render (live mode needs --system;
-default window 60s).
+With --system: capture the whole system for some time (default 60 s), then
+report. With FILE: check a saved file and show it; this needs no privileges.
 
-Offline --compare-rng-reference: compare measured return counts with the documented
-RHEL 10.3 field reference. JSON only; no inferred reseeds or random-byte estimate.
-Returns 3 when the session is incomplete.
+FILE is the output of --session-out, --format jsonl, --format workload-json
+or --interval with --format jsonl. The output of --format json is a final
+document and cannot be read back.
 
-flags (live mode):
-  --system               select-all scope (required for live capture)
-  --duration N           capture window in seconds (1..=86400)
+--interval N reports every N seconds (1..=86400) and runs until --duration is
+over or it is stopped (Ctrl-C, SIGTERM). Each call is in exactly one interval,
+and each interval says whether something is missing. JSON lines are appended to
+--out; renaming the file (log rotation) starts a new one.
+
+--compare-rng-reference compares the counts of a --session-out file with one
+known pattern of the kernel random number generator. It does not prove where
+calls came from. Exit 3 when the session is incomplete.
+
+flags (live capture):
+  --system               observe the whole system (required)
+  --duration N           capture time in seconds (1..=86400), without the time
+                         that attaching takes
   --format F             human (default) | json | jsonl | workload-json
   --out F                output file (default: stdout)
-  --source S             only 'kernel-crypto' in v0.1
-  --token PATH           explicit token pin (unqualified; fails closed)
+  --source S             only 'kernel-crypto'
+  --token PATH           BPF token pin (does not work on current kernels; omit it)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --expose-stack-ips    include numeric stack IPs (sensitive; requires --format json, api-returns)
-  --exclude-selftest    hide proven-selftest rows (requires the gate; raw kept, totals rendered; human/json only)
-  --require-ready       run the counted-canary readiness gate first (needs --session-out)
-  --session-out F       persist the raw API-return session (v1 digest / v2 final; pre-filter)
-  --filter-pid N         WHO display filter: only rows with submitter TGID N (post-ingestion)
-  --filter-uid N         WHO display filter: only rows with submitter uid N (post-ingestion)
-  --filter-comm S        WHO display filter: only rows with submitter comm S (post-ingestion)
-  --group-by G           workload grouping: none (default, historical render) | cgroup | container
-  --filter-cgroup-id ID  exact cgroup-id view (selectors are views, never confinement)
-  --workload-metadata F  optional metadata file feeding the unprivileged helper
+  --expose-stack-ips     include kernel addresses of call stacks (sensitive;
+                         with --format json only)
+  --require-ready        count 32 test digests first and print 'live' when they
+                         were all seen (needs --session-out)
+  --session-out F        save the raw session, before any filter
+  --exclude-selftest     hide those test digests (needs --require-ready)
+  --filter-pid N         show only callers with process ID N
+  --filter-uid N         show only callers with user ID N
+  --filter-comm S        show only callers with thread name S (at most 15 bytes)
+  --group-by G           calls for each cgroup or container; none is the default
+  --filter-cgroup-id ID  report on one cgroup
+  --workload-metadata F  file that maps cgroups to container or service names
 
-filters (--filter-*): WHO display filters — they constrain the
-submitter identity AFTER capture ingestion, per request (capture
-is unfiltered, views filter). WHO rows failing a constraint hide
-(FILTERED OUT); rows the filter cannot evaluate stay visible and
-count UNKNOWN (lifecycle rows always: frozen edges carry no task
-identity). Aggregate rows and TOTAL stay system-wide under any
-filter — a filtered and an unfiltered capture of the same fixture
-render identical aggregate totals. Tallies ride the FILTER line,
-coverage counters, and the session envelope; an admitted completion
-follows its request.
+filters (--filter-pid, --filter-uid, --filter-comm): they choose which caller
+  rows are shown; the capture itself is not filtered. The algorithm rows and
+  TOTAL always count the whole system. A caller that cannot be checked stays
+  visible and counts as unknown on the FILTER line.
 
-selftest (--exclude-selftest): hides WHO rows with proven canary
-provenance (gated session, capture tgid, fully pre-live key) from
-the live human/JSON render. Requires the readiness gate
-(--require-ready --session-out FILE) — without a gated session
-nothing is proven, so the pairing refuses loudly. Raw rows are
-preserved (stored evidence keeps everything), excluded totals
-render with the raw = visible + excluded identity, and uncertain
-rows — including a same-algorithm user workload — stay visible.
-Kernel-selftest traffic has no proven mark yet and stays
-visible. Human/json only (jsonl stays raw; workload reports
-split pre-live already).
+readiness (--require-ready --session-out FILE): start your workload after the
+  line 'kryprobe: live canary=32/32' on stderr. When the test digests are not
+  all seen, the command gives the reason and exits 4 without a report. Human
+  and JSON totals include the test digests; the session file separates them.
+  Since Linux 7.3 the test digests need root, file capabilities are not enough.
+  Not with --format jsonl or the request-lifecycle profile.
 
-readiness gate (--require-ready --session-out FILE): the
-measurement window opens only after the counted canary declares
-live (32/32). Ordinary capture stays ungated; the gate is
-opt-in per invocation and never falls back silently. Supported
-with api-returns human, json, and workload views only (the
-request-lifecycle profile and legacy jsonl refuse the pairing).
-The canonical raw session/v1 persists to --session-out before
-any render filtering, independently of --out (the two files must
-differ); the rendered report and the raw session share the
-session id. A decided refusal prints its typed reason, exits 4,
-withholds live_since, and omits the normal report (retained
-refusal evidence persists when available); gate-time or
-post-live SIGINT and terminal reconcile failure stay partial at
-exit 3. Gated human/JSON aggregates are all-session (pre-live
-included); measured claims exclude pre-live traffic — see the
-raw session's measured rows.
+workloads (--group-by, --filter-cgroup-id, --format workload-json): each row
+  has the cgroup, process and start time of the caller at the time of the
+  call (observed execution, not proof of who asked for the work).
+  Selectors are views: they never change what is captured. The report rates
+  four things separately: capture, attribution, metadata and correlation.
+  Not with --format json|jsonl or the request-lifecycle profile.
 
-workload views (--group-by, --filter-cgroup-id, --format
-workload-json): render the common typed workload report instead of
-the historical formats. Any workload flag selects workload mode
-(api-returns profile only; json/jsonl refuse workload flags).
-Selectors are post-ingestion views over the captured population:
-they partition rows into matched/nonmatched/unknown_match, never
-delete evidence. Context is observed execution (event-time cgroup,
-thread-group, and lifetime discriminator) — it does not establish
-workload origin. Coverage carries four independent dimensions:
-capture, attribution, metadata, correlation. `report FILE`
-replays stored `workload-report-v2` bytes identically with no host
-queries (replay works after workloads disappear); legacy v1 reports
-render their stored partition plus limitations.
+profiles (--kcrypto-profile):
+  api-returns        counts calls of the kernel crypto API with their callers
+                     (default; needs BTF and ring buffers, no fixed version)
+  request-lifecycle  follows single requests from start to end, without
+                     callers (needs kernel 7.0 or newer)
 
-privacy: live JSON api-returns who frames use ip:null by default.
-The explicit --expose-stack-ips option keeps numeric IPs for local
-diagnosis. Human, JSONL and workload reports carry no stack IPs.
-Historical JSON files remain unchanged and may contain raw IPs.
-`report FILE` continues to accept JSONL and workload reports.
+privileges: a live capture needs CAP_BPF and CAP_PERFMON. Run it as root, or
+  run 'sudo kryprobe token mint' once: then every user who may start this
+  program can capture. Repeat it after each update of the program.
+  'kryprobe doctor' tells whether this host can capture.
 
-capture profiles (--kcrypto-profile):
-  api-returns        per-API return tallies + caller contexts (default;
-                     needs BTF, bpf(), ringbuf; release never gates)
-  request-lifecycle  per-request submit/terminal lifecycles (needs
-                     kernel 7.0+ fsession attach, type 58; pre-7.0
-                     kernels refuse it typed, never a silent no-op)
-
-setup:
-  install:    sudo packaging/install.sh
-              (install -> token mint -> token status + doctor verify;
-              re-mint after every binary swap)
-  privilege:  kryprobe token status   # file caps + usability, unprivileged
-              kryprobe doctor         # probe matrix must pass first
-
-streams: progress + telemetry go to stderr (human-only, unstable —
-  never script on them); the final tables (or --format bytes) go to
-  stdout (or --out). Startup is capability-based: after install +
-  token mint the file-cap binary captures as its owner, no sudo.
+output: the report goes to stdout or --out. Progress and diagnostics go to
+  stderr and may change at any time; do not use them in scripts.
 
 examples:
-  kryprobe report session.jsonl
-  kryprobe report stored-workload.json
-  kryprobe report --system --duration 10 --format json
-  kryprobe report --system --duration 10 --format json --expose-stack-ips
-  kryprobe report --system --duration 10 --format workload-json --out stored-workload.json
+  kryprobe report --system --duration 10
+  kryprobe report --system --interval 60 --format jsonl --out crypto.jsonl
+  kryprobe report crypto.jsonl
+  kryprobe report --system --duration 10 --format workload-json --out workload.json
   kryprobe report --system --duration 10 --group-by cgroup --filter-cgroup-id 123
-  kryprobe report --system --duration 10 --format json --kcrypto-profile frobnicate
-      # exit 2: unsupported profile (names api-returns|request-lifecycle)
+  kryprobe report --system --duration 30 --require-ready --session-out session.json
+  kryprobe report --system --kcrypto-profile other
+      # exit 2: unsupported profile
 
-exits: 0 verdict clean/complete; 1 internal failure; 2 usage/invalid
-  input; 3 PARTIAL/inconclusive (coverage gaps - the report names
-  them); 4 environment-unusable.
+exits: 0 verdict clean/complete; 1 internal failure; 2 usage/invalid input;
+  3 PARTIAL: something was not covered, or the capture was interrupted; the
+  report names it. This is the normal result of a live capture without
+  --interval; 4 environment-unusable (privileges, kernel or a missing file).
 ";
 
 const CHECK_HELP: &str = "\
 usage: kryprobe check --system --policy F [--duration N] [--source kernel-crypto] [--token PATH] [--kcrypto-profile P] [--filter-cgroup-id ID] [--workload-metadata FILE]
 
-System-wide policy check: live kcrypto capture evaluated against
-the policy (--policy required: v0.1 has no default policy). The
-policy reads, parses, and preflights BEFORE capture: `executed`
-stages refuse (exit 2, completion unobserved in 0.3) without
-attaching anything.
+Capture the whole system for some time (default 60 s) and compare it with a
+policy: a YAML file that names forbidden algorithms, drivers or callers. See
+docs/policy.md. The policy is checked before the capture starts.
 
 flags:
-  --system               select-all scope (required)
+  --system               observe the whole system (required)
   --policy F             policy file (required)
-  --duration N           capture window in seconds (1..=86400)
-  --source S             only 'kernel-crypto' in v0.1
-  --token PATH           explicit token pin (unqualified; fails closed)
+  --duration N           capture time in seconds (1..=86400)
+  --source S             only 'kernel-crypto'
+  --token PATH           BPF token pin (does not work on current kernels; omit it)
   --kcrypto-profile P    api-returns (default) | request-lifecycle
-  --filter-cgroup-id ID  cgroup-scoped check: exact cgroup-id scope (selectors are views, never confinement)
-  --workload-metadata F  optional metadata file feeding the unprivileged helper (scoped checks only)
+  --filter-cgroup-id ID  check the calls of one cgroup
+  --workload-metadata F  file that maps cgroups to container or service names
+                         (with --filter-cgroup-id)
 
-workload scopes (--filter-cgroup-id): evaluate the policy over the
-common typed workload report restricted to one exact cgroup view
-(api-returns profile only). Selectors are post-ingestion views over
-the captured population: definitely matching violations exit 10
-(even with unrelated gaps), unknown scope or capture gaps void a
-clean verdict (exit 3). Context is observed execution (event-time
-cgroup, thread-group, and lifetime discriminator) — it does not
-establish workload origin. Coverage carries four independent
-dimensions: capture, attribution, metadata, correlation.
+one cgroup (--filter-cgroup-id): the cgroup is the one of the caller at the
+  time of the call (observed execution, not proof of who asked for the work).
+  Selectors are views: they never change what is captured. The report rates
+  four things separately: capture, attribution, metadata and correlation.
+  Not with the request-lifecycle profile.
 
-capture profiles (--kcrypto-profile):
-  api-returns        per-API return tallies + caller contexts (default;
-                     needs BTF, bpf(), ringbuf; release never gates)
-  request-lifecycle  per-request submit/terminal lifecycles (needs
-                     kernel 7.0+ fsession attach, type 58; pre-7.0
-                     kernels refuse it typed, never a silent no-op)
+profiles (--kcrypto-profile):
+  api-returns        counts calls of the kernel crypto API with their callers
+                     (default; needs BTF and ring buffers, no fixed version)
+  request-lifecycle  follows single requests from start to end, without
+                     callers (needs kernel 7.0 or newer)
 
-setup:
-  install:    sudo packaging/install.sh
-              (install -> token mint -> token status + doctor verify;
-              re-mint after every binary swap)
-  privilege:  kryprobe token status   # file caps + usability, unprivileged
-              kryprobe doctor         # probe matrix must pass first
+privileges: a live capture needs CAP_BPF and CAP_PERFMON. Run it as root, or
+  run 'sudo kryprobe token mint' once: then every user who may start this
+  program can capture. Repeat it after each update of the program.
+  'kryprobe doctor' tells whether this host can capture.
 
-streams: progress + verdict detail go to stderr (human-only,
-  unstable — never script on them); the verdict line goes to
-  stdout. Startup is capability-based: after install + token mint
-  the file-cap binary captures as its owner, no sudo.
+output: the verdict goes to stdout, its details to stderr.
+
+example policy.yaml:
+  version: 1
+  rules:
+    - id: no-md5
+      source: kernel-crypto
+      match: {stage: returned, algorithm: md5}
+      decision: deny
 
 examples:
-  kryprobe check --system --policy policy/kcrypto-baseline.yaml --duration 30
-  kryprobe check --system --policy policy/kcrypto-baseline.yaml --filter-cgroup-id 123 --duration 30
-  kryprobe check --system --policy policy/kcrypto-baseline.yaml --kcrypto-profile frobnicate
-      # exit 2: unsupported profile (names api-returns|request-lifecycle)
+  kryprobe check --system --policy policy.yaml --duration 30
+  kryprobe check --system --policy policy.yaml --filter-cgroup-id 123 --duration 30
+  kryprobe check --system --policy policy.yaml --kcrypto-profile other
+      # exit 2: unsupported profile
 
 exits: 10 policy violation; 3 inconclusive (none seen, but a live check
   cannot prove there was none, so it never returns 0); 1 internal
@@ -787,7 +817,7 @@ exits: 10 policy violation; 3 inconclusive (none seen, but a live check
 ";
 
 const STUB_HELP: &str = "\
-plan|observe|run are unsupported in the thin spine (exit 4).
+plan, observe and run are unsupported (exit 4). Use watch, report or check.
 ";
 
 const BOOT_HELP: &str = "\
@@ -1074,6 +1104,70 @@ mod tests {
                 assert_eq!(parsed_duration, Some(expected), "{command}");
             }
         }
+    }
+
+    #[test]
+    fn interval_report_takes_its_own_options_only() {
+        let base = ["report", "--system", "--interval", "60"];
+        let with = |extra: &[&str]| {
+            let args: Vec<_> = base.iter().chain(extra).copied().collect();
+            parse(&argv(&args)).map(|parsed| parsed.command)
+        };
+        assert_eq!(
+            with(&[
+                "--format",
+                "jsonl",
+                "--out",
+                "f",
+                "--duration",
+                "300",
+                "--token",
+                "t"
+            ])
+            .expect("valid"),
+            Command::ReportIntervals {
+                interval: 60,
+                duration: Some(300),
+                jsonl: true,
+                out: Some(PathBuf::from("f")),
+                token: Some(PathBuf::from("t")),
+            }
+        );
+        assert!(matches!(
+            with(&[]).expect("valid"),
+            Command::ReportIntervals {
+                duration: None,
+                jsonl: false,
+                out: None,
+                ..
+            }
+        ));
+        for refused in [
+            &["--out", "f"][..],
+            &["--format", "json"],
+            &["--format", "workload-json"],
+            &["--group-by", "cgroup"],
+            &["--filter-cgroup-id", "7"],
+            &["--workload-metadata", "f"],
+            &["--filter-pid", "1"],
+            &["--filter-comm", "curl"],
+            &["--expose-stack-ips"],
+            &["--exclude-selftest"],
+            &["--require-ready"],
+            &["--session-out", "f"],
+            &["--kcrypto-profile", "request-lifecycle"],
+            &["--interval", "5"],
+        ] {
+            assert!(
+                matches!(with(refused), Err(ArgsError::Usage(_))),
+                "{refused:?}"
+            );
+        }
+        for seconds in ["0", "86401", "-1", "1.5", "", "60s"] {
+            let args = ["report", "--system", "--interval", seconds];
+            assert!(parse(&argv(&args)).is_err(), "{seconds:?}");
+        }
+        assert!(parse(&argv(&["report", "--interval", "60"])).is_err());
     }
 
     #[test]

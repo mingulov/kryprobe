@@ -95,8 +95,9 @@ when several rows share the device — a same-device overmount hides the
 longest-prefix child) in the journal, so bytes landing on an underlying
 dir instead of the intended mount are visible evidence — and when no
 table mount matches the device, or ancestry cannot single one out, the
-note says so loudly instead of pairing a mismatched mount. Store paths must be
-symlink-free: persist
+note says so loudly instead of pairing a mismatched mount. On btrfs
+that note is normal, because a subvolume has its own device number.
+Store paths must be symlink-free: persist
 refuses any symlink component in the store path before resolving
 anything (a symlinked store root could redirect under an automount
 that no spelling names); run roots keep the operator-spelling rule.
@@ -173,11 +174,13 @@ copies (they name only the binary plus the leg).
 
 ## Receipt shapes
 
-- `session.json` is canonical session/v1: the readiness receipt
+- `session.json` is a canonical API-return session (v1, or v2 on kernels
+  that finish the test digests through `ahash/final`): the readiness receipt
   (`canary_seen`/`canary_expected=32`, `ahash`/`digest`/`sha256`,
   attach coverage, `live_since_ns` XOR `failure_reason`, F2/F10
   decision evidence), retained `pre_live` rows, measured rows, and
   the terminal receipt. Replays through `kryprobe report FILE`.
+  Calls made while the hooks are being attached are not in it.
 - `readiness.json` is the embedded `readiness` object, value-equal.
 - `timing.json` is
   `{"started_monotonic_ns":"…"|"unknown","live_since_ns":"…"|null,"exec_to_live_ms":"…"|null}`
@@ -219,7 +222,8 @@ bound may be a drop-in override, so no stock number stands in).
 journal instead. When `timing.json` is absent beside a retained live
 session, finalize's backstop recovers the session-declared
 `live_since` from that session; without a t0 the start renders
-`"unknown"` and the total stays null. On the retry verdict (capture
+`"unknown"` and the total stays null. An absent `readiness.json` is
+restored from the session the same way. On the retry verdict (capture
 exit 5) finalize preserves the prior invocation byte-identically —
 it writes nothing, so the old session is never rebound under the
 retry's verdict. A retry killed before returning exit 5 preserves the
@@ -228,7 +232,7 @@ proves the verdict belongs to the killed retry); a manual
 double-finalize likewise preserves idempotently.
 Persist validates bundle completeness from the rundir BEFORE copying
 and exits 1 on any gap, without writing a partial store: every bundle
-must carry `session.json` (valid session/v1, establishing the
+must carry `session.json` (a valid session, establishing the
 verdict), `readiness.json`, `timing.json`, and `service-result.txt`,
 plus the three renders iff the verdict is live. Companions bind to
 the verdict by content, not just name: `readiness.json` must equal
@@ -245,14 +249,16 @@ parity); `failure.txt` stays optional. A required file vanishing
 after the gate fails loudly, and a failed persist publishes no
 manifest at all (a subset manifest would certify a partial bundle).
 `SHA256SUMS` covers only this invocation's verified copies —
-destination leftovers are never hashed in. Persist exits 0 on a
-complete verdict-appropriate bundle and 1 on incompleteness or any
-I/O/verification/confinement failure.
+destination leftovers are never hashed in. Persist exits 0 once a
+complete verdict-appropriate bundle is synced to disk and 1 on
+incompleteness or any I/O/verification/confinement failure. Running it
+again keeps stored files that already hold the same bytes, so an
+interrupted repeat cannot damage them.
 A same-boot retry into a rundir holding a prior invocation's
 artifacts refuses loudly (exit 5, nothing written): retries must not
 mix invocations — clear the rundir first for an explicit retry. The
 refused chain is a clean no-op end-to-end: finalize preserves on the
-retry verdict and a later persist re-copies the unchanged bundle.
+retry verdict and a later persist finds the unchanged bundle stored.
 
 ## Overrides (tests and induction)
 

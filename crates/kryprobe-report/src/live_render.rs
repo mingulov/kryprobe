@@ -55,8 +55,8 @@ pub const WATCH_READ_KEYS: &[&str] = &[
 /// Exact table header (brief-exact column set).
 const HEADER: &str = "FAMILY OP ALGORITHM DRIVER CALLS BYTES OK QUEUED ERRORS";
 
-/// WHO block column header (spec §2.3: `KH TGID COMM UID CALLS`).
-pub const WHO_HEADER: &str = "KH TGID COMM UID CALLS";
+/// WHO block column header.
+pub const WHO_HEADER: &str = "KH TGID COMM UID CALLS OP ALGORITHM";
 
 /// Max WHO rows rendered; the rest collapse into the `+N more` trailer.
 pub const WHO_MAX_ROWS: usize = 32;
@@ -301,24 +301,27 @@ fn project_who(obs: &NativeObservation) -> WhoProj<'_> {
 /// observations feed it; latest wins per (key_hash, tgid) (cumulative
 /// per-tick snapshots, the agg-table idiom); rows sort by calls desc
 /// (ties by (kh, tgid) asc, deterministic); the top 32 render as
-/// `KH TGID COMM UID CALLS` (`KH` is 16-digit lowercase hex) and the
+/// [`WHO_HEADER`] says (`KH` is 16-digit lowercase hex; operation and
+/// algorithm come from the call row with the same `KH`) and the
 /// rest collapse into a `+N more` trailer. Empty renders `WHO: none`.
 #[must_use]
 pub fn render_who_block(obs: &[NativeObservation]) -> String {
     // M4: one projection pass (each row's JSON walks once), then
     // plain-struct dedup/sort/render — no per-comparison walks.
     let mut latest: BTreeMap<WhoKey, WhoProj<'_>> = BTreeMap::new();
+    let mut calls_of: BTreeMap<u64, RowKey<'_>> = BTreeMap::new();
     for ob in obs {
-        if ob
-            .backend_payload
-            .get(K::ROW)
-            .and_then(serde_json::Value::as_str)
-            != Some("who")
-        {
-            continue;
+        match raw(&ob.backend_payload, K::ROW) {
+            "who" => {
+                let proj = project_who(ob);
+                latest.insert(WhoKey::of(proj.kh, proj.tgid), proj);
+            }
+            "agg" => {
+                let key = row_key(ob);
+                calls_of.insert(key.key_hash, key);
+            }
+            _ => {}
         }
-        let proj = project_who(ob);
-        latest.insert(WhoKey::of(proj.kh, proj.tgid), proj);
     }
     if latest.is_empty() {
         return String::from("WHO: none\n");
@@ -334,8 +337,11 @@ pub fn render_who_block(obs: &[NativeObservation]) -> String {
     let mut text = String::from(WHO_HEADER);
     text.push('\n');
     for row in rows.iter().take(WHO_MAX_ROWS) {
+        let (op, algorithm) = calls_of
+            .get(&row.kh)
+            .map_or(("", ""), |key| (key.op, key.algorithm));
         text.push_str(&format!(
-            "{kh:016x} {tgid} {comm} {uid} {calls}\n",
+            "{kh:016x} {tgid} {comm} {uid} {calls} {op} {algorithm}\n",
             kh = row.kh,
             tgid = row
                 .tgid
@@ -346,7 +352,9 @@ pub fn render_who_block(obs: &[NativeObservation]) -> String {
                 .uid
                 .map(|value| value.to_string())
                 .unwrap_or_else(|| String::from("unknown")),
-            calls = row.calls
+            calls = row.calls,
+            op = show(op),
+            algorithm = show(algorithm),
         ));
     }
     if rows.len() > WHO_MAX_ROWS {
@@ -823,6 +831,15 @@ pub fn render_watch_tables_filtered_trailer_extra(
             counts.admitted, counts.filtered, counts.unknown
         ));
     }
+    // The second name is that of the lifecycle profile.
+    let is_skipped = |name: &str| matches!(name, "kernel_misses" | "prog_miss_delta");
+    let counters = coverage.aggregate_counts.counters.iter();
+    for skipped in counters.filter(|c| is_skipped(&c.name) && c.value > 0) {
+        text.push_str(&format!(
+            "MISSED: the kernel skipped {} probe runs; the counts are too low\n",
+            skipped.value
+        ));
+    }
     let mut dims: Vec<&str> = Vec::with_capacity(extra_trailer.len() + 8);
     dims.extend(trailer_dims(coverage));
     dims.extend(extra_trailer.iter().copied());
@@ -861,8 +878,9 @@ pub fn mint_live_session_id() -> String {
 
 /// Fixed qualification label for live JSONL export: a live capture
 /// carries no qualification stamp — a qualification harness stamps
-/// its own id when it adopts the stream.
-pub const LIVE_QUALIFICATION_ID: &str = "live";
+/// its own id when it adopts the stream. Releases before v0.7.0 wrote
+/// a bare `live`, which the schema's prefixed-id pattern rejects.
+pub const LIVE_QUALIFICATION_ID: &str = "qualification:live";
 
 /// Honest export boundary for one live observation:
 /// api-returns rows crossed the API boundary, never kernel
@@ -958,12 +976,13 @@ fn gap_ctx_for(dimension: CoverageDimension, dim: &DimensionCoverage) -> GapCtx 
 /// weaken coverage, never strengthen it. Native op/algorithm names
 /// come from the payload (`op` / `algorithm` keys); shapes without
 /// them (totals, who) report `unknown` rather than inventing names.
-/// `interrupted` (4B-M5: a SIGINT-cut window) forces `PARTIAL` and
-/// emits a continuity gap even when every measured dimension held.
+/// `cut_short` (4B-M5: a signal ended the window, or the session failed
+/// before its end) forces `PARTIAL` and emits a continuity gap even when
+/// every measured dimension held.
 pub fn render_live_jsonl(
     observations: &[NativeObservation],
     coverage: &CoverageSummary,
-    interrupted: bool,
+    cut_short: bool,
 ) -> Result<String, ReportError> {
     let mut writer = JsonlWriter::new(LIVE_SESSION_ID);
     writer.session_start(&SessionStart {
@@ -1020,7 +1039,7 @@ pub fn render_live_jsonl(
             gaps.push(gap);
         }
     }
-    if interrupted {
+    if cut_short {
         // A cut window is itself a continuity gap even when every
         // measured dimension held (4B-M5), so replay cannot complete it.
         gaps.push(CoverageGap {
@@ -1041,7 +1060,7 @@ pub fn render_live_jsonl(
     let unresolved_gap_ids: Vec<String> = (0..gaps.len() as u64)
         .map(|offset| format!("record:{}", first_gap_record + offset))
         .collect();
-    let verdict = if !interrupted && trailer_dims(coverage).is_empty() {
+    let verdict = if !cut_short && trailer_dims(coverage).is_empty() {
         SessionVerdict::Observed
     } else {
         SessionVerdict::Partial

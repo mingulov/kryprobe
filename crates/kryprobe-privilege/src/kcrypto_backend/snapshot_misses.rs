@@ -419,32 +419,31 @@ pub fn miss_terminal_from_join(joined: Result<Vec<AggProgMissDelta>, MissError>)
 /// unavailability, never measured zero).
 pub fn miss_terminal_no_baseline() -> MissTerminal {
     MissTerminal::Unavailable {
-        reason: "miss baseline unavailable (pre-attach read failed)".to_owned(),
+        reason: "miss baseline unavailable (read at the start failed)".to_owned(),
     }
 }
 
-/// Bring-up sequencing: load → baseline-read → attach (F03/BPF1).
+/// Bring-up sequencing: attach behind the closed fence → read the miss
+/// baseline → open the fence (F03/BPF1).
 ///
-/// The miss baseline reads the loaded-but-unattached `staged` state
-/// by shared borrow; `attach` then consumes it into the live sensor.
-/// The borrow-then-move boundary makes baseline-after-attach
-/// unrepresentable: no execution can precede the baseline because no
-/// link exists yet, so bring-up misses share the admitted capture's
-/// start — counted or unavailable, never subtracted into a measured
-/// zero (`bringup_misses_share_admission_interval` pins this; the
-/// pre-F03 attach-then-baseline order fails it).
+/// No call counts before `start_counting`, so a probe skipped while hooks
+/// attach is no loss, and one skipped from then on is — counted or
+/// unavailable, never subtracted into a measured zero
+/// (`bringup_misses_share_admission_interval` pins both sides).
 ///
 /// Generic over the staged (`S`) and attached (`T`) states so the
 /// production loader path and the scripted oracles run the same
 /// sequence: production passes the staged loader halves, tests pass
-/// scripted stages with injected bring-up-window activity.
+/// scripted stages with injected activity.
 pub fn run_bringup_with_baseline<S, T, E>(
     staged: S,
-    read_baseline: impl FnOnce(&S) -> Option<Vec<AggProgMissAbs>>,
     attach: impl FnOnce(S) -> Result<T, E>,
+    read_baseline: impl FnOnce(&T) -> Option<Vec<AggProgMissAbs>>,
+    start_counting: impl FnOnce(&mut T) -> Result<(), E>,
 ) -> Result<(T, Option<Vec<AggProgMissAbs>>), E> {
-    let baseline = read_baseline(&staged);
-    let sensor = attach(staged)?;
+    let mut sensor = attach(staged)?;
+    let baseline = read_baseline(&sensor);
+    start_counting(&mut sensor)?;
     Ok((sensor, baseline))
 }
 
@@ -632,28 +631,29 @@ mod tests {
 
     #[test]
     fn bringup_misses_share_admission_interval() {
-        // Five guard misses + seven known admitted calls injected
-        // between first attach and end of setup (the BPF1 window),
-        // with NO later misses (the finding's static model: early
-        // misses only). Terminal output must count the five or
-        // declare measurement unavailable — never measured zero.
-        // (The pre-F03 attach-then-baseline order fails this: the
-        // baseline read swallows the five and the join reports
-        // measured 0.)
+        // Three guard misses while hooks attach behind the closed
+        // fence: no call counts yet, so they are no loss. Five more
+        // with seven admitted calls from the moment the fence opens,
+        // and none later: terminal output must count exactly the five
+        // or declare measurement unavailable — never measured zero.
+        // (A baseline read before attaching reports 8, one read after
+        // opening reports 0.)
         let kernel = Scripted::new((0, 0, 0));
         let (sensor, baseline) = run_bringup_with_baseline(
             &kernel,
-            |staged: &&Scripted| Some(vec![scripted_abs(staged, 41)]),
             |staged: &Scripted| -> Result<&Scripted, std::convert::Infallible> {
-                // First attach: kernel crypto fires while remaining
-                // setup runs — 5 guard misses + 7 admitted calls land
-                // AFTER the pre-attach baseline, so the join counts
-                // them.
                 let mut got = staged.borrow_mut();
+                got.0 += 3;
+                got.1 += 9;
+                Ok(staged)
+            },
+            |held: &&Scripted| Some(vec![scripted_abs(held, 41)]),
+            |held: &mut &Scripted| {
+                let mut got = held.borrow_mut();
                 got.0 += 5;
                 got.1 += 7;
                 got.2 += 7;
-                Ok(staged)
+                Ok(())
             },
         )
         .expect("scripted bring-up");
@@ -685,11 +685,12 @@ mod tests {
         let kernel = Scripted::new((0, 0, 0));
         let (sensor, baseline) = run_bringup_with_baseline(
             &kernel,
-            |staged: &&Scripted| Some(vec![scripted_abs(staged, 41)]),
-            |staged: &Scripted| -> Result<&Scripted, std::convert::Infallible> {
-                staged.borrow_mut().2 += 7;
-                staged.borrow_mut().1 += 7;
-                Ok(staged)
+            |staged: &Scripted| -> Result<&Scripted, std::convert::Infallible> { Ok(staged) },
+            |held: &&Scripted| Some(vec![scripted_abs(held, 41)]),
+            |held: &mut &Scripted| {
+                held.borrow_mut().2 += 7;
+                held.borrow_mut().1 += 7;
+                Ok(())
             },
         )
         .expect("scripted bring-up");
@@ -737,12 +738,13 @@ mod tests {
         let kernel = Scripted::new((0, 0, 0));
         let (_sensor, baseline) = run_bringup_with_baseline(
             &kernel,
-            |_staged: &&Scripted| None,
-            |staged: &Scripted| -> Result<&Scripted, std::convert::Infallible> {
-                let mut got = staged.borrow_mut();
+            |staged: &Scripted| -> Result<&Scripted, std::convert::Infallible> { Ok(staged) },
+            |_held: &&Scripted| None,
+            |held: &mut &Scripted| {
+                let mut got = held.borrow_mut();
                 got.0 += 5;
                 got.2 += 7;
-                Ok(staged)
+                Ok(())
             },
         )
         .expect("scripted bring-up");

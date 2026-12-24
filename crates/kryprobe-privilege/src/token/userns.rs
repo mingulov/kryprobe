@@ -786,11 +786,12 @@ fn parent_protocol(sock: RawFd, pid: i32) -> Result<(OwnedFd, OwnedFd, u64), Tok
             errno: libc::EPROTO,
         });
     }
+    // Owned before anything below can fail.
+    // SAFETY: kernel-allocated fresh fd from the child, solely owned here.
+    let fs = unsafe { OwnedFd::from_raw_fd(dg.fd) };
     // Pin the mint ns NOW: the child is blocked awaiting `D`, so this
     // cannot race its exit; the fd outlives the child below.
     let ns = open_child_userns(pid)?;
-    // SAFETY: kernel-allocated fresh fd from the child, solely owned here.
-    let fs = unsafe { OwnedFd::from_raw_fd(dg.fd) };
     let dir = instantiate_bpffs(&fs)?;
     drop(fs);
     send_msg(sock, &[KIND_DIR], dir.as_raw_fd())?;

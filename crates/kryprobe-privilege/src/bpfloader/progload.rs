@@ -269,6 +269,16 @@ pub(crate) fn plain_fexit_attr(spec: &ProgSpec<'_>) -> FexitProgAttr {
     }
 }
 
+/// The three log fields of a load. An empty `log` asks for none; the kernel
+/// refuses a level without a buffer.
+fn log_request(log: &mut [u8], level: u32) -> (u32, u64, u32) {
+    if log.is_empty() {
+        (0, 0, 0)
+    } else {
+        (level, log.as_mut_ptr() as u64, log.len() as u32)
+    }
+}
+
 /// Raw `BPF_PROG_LOAD`; `log` receives the verifier log. Returns fd or -1.
 ///
 /// Crate-private: reached only via the load facet's instantiate path.
@@ -279,6 +289,7 @@ pub(crate) fn prog_load_raw(
     log: &mut [u8],
     token: Option<RawFd>,
 ) -> c_long {
+    let (log_level, log_ptr, log_len) = log_request(log, LOG_LEVEL);
     // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
     unsafe {
         if let Some(token_fd) = token {
@@ -288,9 +299,9 @@ pub(crate) fn prog_load_raw(
                     name,
                     insns_ptr: insn_bytes.as_ptr() as u64,
                     insn_cnt,
-                    log_level: LOG_LEVEL,
-                    log_ptr: log.as_mut_ptr() as u64,
-                    log_len: log.len() as u32,
+                    log_level,
+                    log_ptr,
+                    log_len,
                     expected_attach_type: BPF_TRACE_UPROBE_MULTI,
                     attach_btf_id: 0,
                     attach_union: 0,
@@ -308,9 +319,9 @@ pub(crate) fn prog_load_raw(
                 name,
                 insns_ptr: insn_bytes.as_ptr() as u64,
                 insn_cnt,
-                log_level: LOG_LEVEL,
-                log_ptr: log.as_mut_ptr() as u64,
-                log_len: log.len() as u32,
+                log_level,
+                log_ptr,
+                log_len,
                 expected_attach_type: BPF_TRACE_UPROBE_MULTI,
                 attach_btf_id: 0,
                 attach_union: 0,
@@ -340,6 +351,7 @@ pub(crate) fn prog_load_fexit_raw(
     log: &mut [u8],
     token: Option<RawFd>,
 ) -> c_long {
+    let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
     // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
     unsafe {
         if let Some(token_fd) = token {
@@ -349,9 +361,9 @@ pub(crate) fn prog_load_fexit_raw(
                     name,
                     insns_ptr: insn_bytes.as_ptr() as u64,
                     insn_cnt,
-                    log_level: KCRYPTO_LOG_LEVEL,
-                    log_ptr: log.as_mut_ptr() as u64,
-                    log_len: log.len() as u32,
+                    log_level,
+                    log_ptr,
+                    log_len,
                     expected_attach_type: BPF_TRACE_FEXIT,
                     attach_btf_id,
                     attach_union: 0,
@@ -369,9 +381,9 @@ pub(crate) fn prog_load_fexit_raw(
                 name,
                 insns_ptr: insn_bytes.as_ptr() as u64,
                 insn_cnt,
-                log_level: KCRYPTO_LOG_LEVEL,
-                log_ptr: log.as_mut_ptr() as u64,
-                log_len: log.len() as u32,
+                log_level,
+                log_ptr,
+                log_len,
                 expected_attach_type: BPF_TRACE_FEXIT,
                 attach_btf_id,
                 attach_union: 0,
@@ -401,6 +413,7 @@ pub(crate) fn prog_load_fentry_raw(
     log: &mut [u8],
     token: Option<RawFd>,
 ) -> c_long {
+    let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
     // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
     unsafe {
         if let Some(token_fd) = token {
@@ -410,9 +423,9 @@ pub(crate) fn prog_load_fentry_raw(
                     name,
                     insns_ptr: insn_bytes.as_ptr() as u64,
                     insn_cnt,
-                    log_level: KCRYPTO_LOG_LEVEL,
-                    log_ptr: log.as_mut_ptr() as u64,
-                    log_len: log.len() as u32,
+                    log_level,
+                    log_ptr,
+                    log_len,
                     expected_attach_type: BPF_TRACE_FENTRY,
                     attach_btf_id,
                     attach_union: attach_btf_obj_fd as u32,
@@ -430,9 +443,9 @@ pub(crate) fn prog_load_fentry_raw(
                 name,
                 insns_ptr: insn_bytes.as_ptr() as u64,
                 insn_cnt,
-                log_level: KCRYPTO_LOG_LEVEL,
-                log_ptr: log.as_mut_ptr() as u64,
-                log_len: log.len() as u32,
+                log_level,
+                log_ptr,
+                log_len,
                 expected_attach_type: BPF_TRACE_FENTRY,
                 attach_btf_id,
                 attach_union: attach_btf_obj_fd as u32,
@@ -460,6 +473,7 @@ pub(crate) fn prog_load_fsession_raw(
     log: &mut [u8],
     token: Option<RawFd>,
 ) -> c_long {
+    let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
     // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
     unsafe {
         if let Some(token_fd) = token {
@@ -469,9 +483,9 @@ pub(crate) fn prog_load_fsession_raw(
                     name,
                     insns_ptr: insn_bytes.as_ptr() as u64,
                     insn_cnt,
-                    log_level: KCRYPTO_LOG_LEVEL,
-                    log_ptr: log.as_mut_ptr() as u64,
-                    log_len: log.len() as u32,
+                    log_level,
+                    log_ptr,
+                    log_len,
                     expected_attach_type: BPF_TRACE_FSESSION,
                     attach_btf_id,
                     attach_union: 0,
@@ -489,9 +503,9 @@ pub(crate) fn prog_load_fsession_raw(
                 name,
                 insns_ptr: insn_bytes.as_ptr() as u64,
                 insn_cnt,
-                log_level: KCRYPTO_LOG_LEVEL,
-                log_ptr: log.as_mut_ptr() as u64,
-                log_len: log.len() as u32,
+                log_level,
+                log_ptr,
+                log_len,
                 expected_attach_type: BPF_TRACE_FSESSION,
                 attach_btf_id,
                 attach_union: 0,
@@ -541,6 +555,14 @@ mod tests {
             attach_btf_id: 4242,
             attach_union: 0,
         }
+    }
+
+    #[test]
+    fn a_load_without_a_buffer_asks_for_no_log() {
+        assert_eq!(log_request(&mut [], KCRYPTO_LOG_LEVEL), (0, 0, 0));
+        let mut log = [0u8; 8];
+        let at = log.as_mut_ptr() as u64;
+        assert_eq!(log_request(&mut log, LOG_LEVEL), (LOG_LEVEL, at, 8));
     }
 
     #[test]

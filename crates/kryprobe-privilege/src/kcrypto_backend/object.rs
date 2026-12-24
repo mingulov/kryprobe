@@ -269,7 +269,7 @@ pub(crate) fn locate_object_bytes_for(
     if let Some(warning) = pin_skip_warning(!pins_enforced() && (!elevated || allow_unpinned))
         && !PIN_SKIP_WARNED.swap(true, Ordering::Relaxed)
     {
-        eprintln!("{warning}");
+        crate::note!("{warning}");
     }
     let mut misses = Vec::new();
     for candidate in object_candidates_for(env_tier, exe_dir.as_deref(), elevated, file_name) {

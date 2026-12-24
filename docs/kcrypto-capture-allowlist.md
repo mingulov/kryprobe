@@ -197,11 +197,12 @@ as observed identity.
 `BPF_MAP_TYPE_STACK_TRACE`, 1024 entries: key u32 stack id → value
 127 × u64 kernel IPs. Written implicitly by `bpf_get_stackid`
 (first-seen per key only, never per event). Symbolized userspace-side
-against `/proc/kallsyms` (best-effort; unreadable → raw IPs kept).
+against `/proc/kallsyms` (best-effort; an IP without a certain name keeps
+`sym: null`).
 
 ## `KERR`: first ERR return per `kh` (K5)
 
-Plain hash `u64 → i32`, 256 entries, insert-if-absent only: the raw
+Plain hash `u64 → i32`, 1024 entries, insert-if-absent only: the raw
 `i32` return of the first ERR-verdict event for that `kh` (ERR-only
 gate — a positive return such as decrypt's output length, or a
 queued return, is not an errno and records 0, never consuming the
@@ -210,7 +211,7 @@ records). Return/error class (kp2 §9; kp2 §5).
 
 ## `KPARAMS`: per-`kh` crypto parameters (16B `VParams`, K5)
 
-Plain hash `u64 → VParams`, 256 entries, insert-if-absent only,
+Plain hash `u64 → VParams`, 1024 entries, insert-if-absent only,
 written iff `params_ok` and the `crypto_alg` address is known (failed
 allocs have no `alg`: no row, and userspace omits the keys — never
 zero-filled). Per-family BTF member reads, fail-soft zeros on probe
@@ -225,7 +226,7 @@ faults.
 
 ## `KKEYLEN`: per-identity setkey-length state (32B `VKeyLen`, v0.5.0 P2)
 
-Per-CPU hash `u64 → VKeyLen`, 256 entries, written by the
+Per-CPU hash `u64 → VKeyLen`, 1024 entries, written by the
 skcipher/AEAD setkey fexit legs only. The host folds the CPUs; lengths
 that differ between them read as mixed.
 The key is the setkey identity hash (family + canonical
@@ -260,7 +261,7 @@ here instead of vanishing; separate from `KIDN_DROPS` so ring loss
 and attribution loss stay distinguishable). The flag is independent
 of `KIDN` capacity (a full identity gate no longer hides caller-map
 insertion loss), and it is a flag, never an exact lost-call count —
-`KIDN` keeps all 256 entries for identity gating. A missing or
+`KIDN` keeps all its entries for identity gating. A missing or
 unreadable map refuses measurement (never healthy-zero).
 (Insert failures only — queued chase-skips ride `KQSKIP` below.)
 
@@ -327,7 +328,7 @@ AEAD legs are the only tail writers — non-AEAD rows hold zeros.
   closed). Control flag, not an observation.
 - `KCTLCOUNT`: per-CPU array, one `u64` slot per program (22): active-writer
   count for the fence drain-wait. Control count, not an observation.
-- `KCTXOVF`: hash map u64 → u8, 256 entries: first-per-`kh`
+- `KCTXOVF`: hash map u64 → u8, 1024 entries: first-per-`kh`
   `CTX_OVERFLOW` gate (key = `kh`, value = 1). Name-free gate (kp2 §7).
 
 ## `KDROPS`: pre-`KTOT` skip sites (8 per-CPU u64, fix wave)
@@ -335,29 +336,36 @@ AEAD legs are the only tail writers — non-AEAD rows hold zeros.
 Per-CPU array, 8 entries: one exact `u64` counter per pre-`KTOT` skip
 site (`cfg_fail` / `fret_fail` / `arg_null` / `chase_fail` /
 `name_fail` / `destroy_skip` / two spares, reserved). Every BPF
-`return 0` before the `KTOT` update bumps its site; userspace folds
+`return 0` before the `KTOT` update bumps its site (`fret_fail` stays 0 since
+0.7.0: reading the return value cannot fail any more); userspace folds
 lanes and surfaces per-site coverage counters. Scalar skip counts
 only — no identities, no names (kp2 §8 capture integrity, kp2 §9
 scalar counts). The configured destroy site always counts (C7: live
 transform identity is unavailable at the exit edge); it is separately keyed and excluded from loss
 verdicts, still counted (never silent).
 
-## Known-uncountable remainder: fexit guard-skips (fix wave, G-C1)
+## Calls the kernel skips: fexit guard-skips (fix wave, G-C1)
 
-`KDROPS` proves every in-program skip path reads zero — yet dual-
-observer (bpftrace oracle) comparisons show a small load-coupled
-shortfall (≤0.2% at flood scale under load, 0 when quiet/idle).
-Root cause, proven by experiment: the kernel's per-CPU
-`bpf_prog_active` recursion guard silently skips a same-program fexit
-re-entry when the outer task is preempted mid-program and the middle
-task's same-symbol fexit re-enters on that CPU. The skipped program
-never executes, and the kernel counts nothing — no in-product
-counter CAN exist for these (pre-existing since K1; RT-pinned
-traffic shows delta-0 under identical load, confirming preemption as
-the driver). The loss is therefore attributed externally (oracle
-differential, measured ceiling) rather than silently absorbed: every
-countable path is zero by `KDROPS`, and the remainder is bounded,
-characterized, and disclosed here — never unexamined.
+The kernel does not run a program on a CPU where a run of the same
+program has not ended. A task that is preempted inside a probe leaves
+such a run open for as long as it waits, and the calls that other tasks
+make through the same function on that CPU meanwhile are not observed.
+No path inside the programs can see this, so `KDROPS` stays zero.
+
+The kernel counts these skips for each program. Reports carry the sum as
+`kernel_misses` ([ADR-0013](decisions/ADR-0013.md)), and any skip makes
+`aggregate_counts` partial. It counts probe
+runs, not calls: some calls run two probes. For `cbc(aes)`, which runs one,
+calls seen plus `kernel_misses` equalled the calls made in every guest run
+below.
+
+How many calls are lost depends on how many busy tasks share a CPU, not
+on the call rate alone. On 7.3.9 with 2 CPUs, 200,000 64-byte
+`cbc(aes)` encryptions at full speed lost none with one process per CPU,
+26 % with two and 40 % with three; 600,000 from six unpinned processes
+lost 31 % to 48 %.
+Earlier versions of this page gave 0.2 % as the ceiling and called the
+loss uncountable. Neither holds.
 
 ## Attribution: `ctx` classifier, no raw IDs (v0.1; K5 supersedes)
 
@@ -420,7 +428,7 @@ submit-pinned evidence words below ride payload-v2 only
 | Field | Source | WHY (kp2 §9) |
 |---|---|---|
 | `tfm_flags` | allocation-time `crypto_tfm.crt_flags` word pinned at submit (the `tfm_flags_off` chase below), u32 or null | transform flags class |
-| `tfm_flags_state` | closed evidence word derived at submit from the flags read (`known`/`known_fips_true`/`known_fips_false`, else the unknown-reason word) or null | evidence-quality class |
+| `tfm_flags_state` | closed evidence word derived at submit from the flags read (`known`/`known_fips_true`/`known_fips_false`, else the unknown-reason word) or null. `known_fips_true`: the kernel itself marked this transform, which Red Hat kernels do for `seqiv(...)` AEADs only (AES-GCM for IPsec, where the kernel makes the nonce). Every other transform is `known`, also approved ones: a missing mark says nothing. `known_fips_false` was written by 0.6 and earlier when `KRYPROBE_FIPS_COMPLIANCE_BIT` was set, and means "not marked" | evidence-quality class |
 | `setkey_presence` | per-transform setkey state pinned at submit (host tracker join over the `KSETKEY` map + ring errno) or null | setkey state class |
 
 Semantics: all three are optional in v2 and absent reads as

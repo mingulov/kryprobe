@@ -433,7 +433,7 @@ mod tests {
                 })
                 .map(|line| {
                     line.split_whitespace()
-                        .last()
+                        .nth(4)
                         .expect("calls cell")
                         .parse::<u64>()
                         .expect("numeric")

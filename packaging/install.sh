@@ -331,7 +331,8 @@ SPINE_SRC=
 FIXTURE_DIGEST=
 SPINE_DIGEST=
 if [ -n "$STAGE" ]; then
-    STAGE_ABS=$(CDPATH='' cd "$STAGE" && pwd) || {
+    # Physical path: the staged binary reports its own location that way.
+    STAGE_ABS=$(CDPATH='' cd "$STAGE" && pwd -P) || {
         echo "install.sh: stage is not a directory: $STAGE" >&2
         exit 1
     }
@@ -534,66 +535,64 @@ mkdir -p "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"
 if [ "$STAGE_KIND" = v4 ]; then mkdir -p "$SPINE_OBJ_DIR"; fi
 for path in "$BIN_DIR" "$OBJ_DIR" "$RECEIPT_DIR"; do check_directory_chain "$path"; done
 if [ "$STAGE_KIND" = v4 ]; then check_directory_chain "$SPINE_OBJ_DIR"; fi
-# Replace destination inodes so an old hardlink or file capability is
-# not carried over into the new installation.
-cp --remove-destination "$BIN_SRC" "$BIN_DST"
-cp --remove-destination "$OBJ_SRC" "$OBJ_DST"
-cp --remove-destination "$LIFECYCLE_SRC" "$LIFECYCLE_DST"
-chmod 0755 "$BIN_DST"
-chmod 0644 "$OBJ_DST" "$LIFECYCLE_DST"
+# Copy every payload beside its destination and verify it there before
+# the first installed file changes: a failed copy (disk full) must not
+# leave a mix of versions where a working installation was. Siblings,
+# not a temporary directory, so each file gets its own directory's
+# security label. The renames replace destination inodes, so an old
+# hardlink or file capability is not carried over.
+NEW=".new.$$"
+discard_copies() {
+    rm -f -- "$BIN_DST$NEW" "$OBJ_DST$NEW" "$LIFECYCLE_DST$NEW" "$HELPER_DST$NEW" "$FIXTURE_DST$NEW" "$SPINE_DST$NEW"
+}
+# copy_payload SOURCE DESTINATION MODE DIGEST
+copy_payload() {
+    if [ -d "$2" ] && [ ! -L "$2" ]; then fail "destination is a directory: $2"; fi
+    cp --remove-destination "$1" "$2$NEW" || fail "cannot copy $1; the installed files are unchanged"
+    chmod "$3" "$2$NEW"
+    copied=$(sha256sum "$2$NEW")
+    [ "${copied%% *}" = "$4" ] || fail "copy differs from its measured source: $1"
+}
+trap discard_copies 0
+trap 'exit 1' 1 2 15
+copy_payload "$BIN_SRC" "$BIN_DST" 0755 "$BIN_DIGEST"
+copy_payload "$OBJ_SRC" "$OBJ_DST" 0644 "$OBJ_DIGEST"
+copy_payload "$LIFECYCLE_SRC" "$LIFECYCLE_DST" 0644 "$LIFECYCLE_DIGEST"
 # The helper ships WITHOUT file caps and is never `token mint`ed:
 # the launcher drops every capability in the child itself, so caps
 # here would only add ambient authority the helper must not have.
-cp --remove-destination "$HELPER_SRC" "$HELPER_DST"
-chmod 0755 "$HELPER_DST"
-echo "+ installed $BIN_DST"
-echo "+ installed $OBJ_DST"
-echo "+ installed $LIFECYCLE_DST"
-echo "+ installed $HELPER_DST (no caps)"
+copy_payload "$HELPER_SRC" "$HELPER_DST" 0755 "$HELPER_DIGEST"
 if [ "$STAGE_KIND" = v4 ]; then
     # The spine pair also ships without file caps: the fixture is a
     # plain selftest workload, and the object is loaded by the
     # (minted) kryprobe binary, never executed directly.
-    cp --remove-destination "$FIXTURE_SRC" "$FIXTURE_DST"
-    cp --remove-destination "$SPINE_SRC" "$SPINE_DST"
-    chmod 0755 "$FIXTURE_DST"
-    chmod 0644 "$SPINE_DST"
-    echo "+ installed $FIXTURE_DST (no caps)"
-    echo "+ installed $SPINE_DST"
+    copy_payload "$FIXTURE_SRC" "$FIXTURE_DST" 0755 "$FIXTURE_DIGEST"
+    copy_payload "$SPINE_SRC" "$SPINE_DST" 0644 "$SPINE_DIGEST"
 fi
-# Confirm copied bytes before recording ownership. On mismatch the
-# destination may be partial; the old receipt, if any, is retained.
-INST_BIN_DIGEST=$(sha256sum "$BIN_DST"); INST_BIN_DIGEST=${INST_BIN_DIGEST%% *}
-INST_HELPER_DIGEST=$(sha256sum "$HELPER_DST"); INST_HELPER_DIGEST=${INST_HELPER_DIGEST%% *}
-INST_OBJ_DIGEST=$(sha256sum "$OBJ_DST"); INST_OBJ_DIGEST=${INST_OBJ_DIGEST%% *}
-INST_LIFECYCLE_DIGEST=$(sha256sum "$LIFECYCLE_DST"); INST_LIFECYCLE_DIGEST=${INST_LIFECYCLE_DIGEST%% *}
-if [ "$INST_BIN_DIGEST" != "$BIN_DIGEST" ] || [ "$INST_OBJ_DIGEST" != "$OBJ_DIGEST" ] || [ "$INST_LIFECYCLE_DIGEST" != "$LIFECYCLE_DIGEST" ] || [ "$INST_HELPER_DIGEST" != "$HELPER_DIGEST" ]; then
-    fail "installed files do not match measured sources"
-fi
-echo "+ verified $BIN_DST"
-echo "+ verified $OBJ_DST"
-echo "+ verified $LIFECYCLE_DST"
-echo "+ verified $HELPER_DST"
+install_copy() {
+    mv -fT -- "$1$NEW" "$1"
+    echo "+ installed $1${2:-}"
+}
+install_copy "$BIN_DST"
+install_copy "$OBJ_DST"
+install_copy "$LIFECYCLE_DST"
+install_copy "$HELPER_DST" " (no caps)"
 if [ "$STAGE_KIND" = v4 ]; then
-    INST_FIXTURE_DIGEST=$(sha256sum "$FIXTURE_DST"); INST_FIXTURE_DIGEST=${INST_FIXTURE_DIGEST%% *}
-    INST_SPINE_DIGEST=$(sha256sum "$SPINE_DST"); INST_SPINE_DIGEST=${INST_SPINE_DIGEST%% *}
-    if [ "$INST_FIXTURE_DIGEST" != "$FIXTURE_DIGEST" ] || [ "$INST_SPINE_DIGEST" != "$SPINE_DIGEST" ]; then
-        fail "installed files do not match measured sources"
-    fi
-    echo "+ verified $FIXTURE_DST"
-    echo "+ verified $SPINE_DST"
+    install_copy "$FIXTURE_DST" " (no caps)"
+    install_copy "$SPINE_DST"
 fi
+trap - 0 1 2 15
 
 # A fixed-path, versioned receipt makes a later uninstall independent
 # of the source stage. Rename a private temporary file in the same
-# directory only after every payload has been rehashed. Six-payload
+# directory only after every verified payload is in place. Six-payload
 # installations record all six destinations in receipt v2; every
 # other flow keeps the frozen v1 format.
 if [ "$STAGE_KIND" = v4 ]; then
     RECEIPT_TMP=$(mktemp "$RECEIPT_DIR/.install-receipt.v2.XXXXXXXXXX")
     trap 'rm -f -- "$RECEIPT_TMP"' 0
     printf 'kryprobe-install-receipt-v2\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n%s  bin/spine_fixture\n%s  kryprobe-bpf/spine.bpf.o\n' \
-        "$PREFIX" "$INST_BIN_DIGEST" "$INST_OBJ_DIGEST" "$INST_LIFECYCLE_DIGEST" "$INST_HELPER_DIGEST" "$INST_FIXTURE_DIGEST" "$INST_SPINE_DIGEST" > "$RECEIPT_TMP"
+        "$PREFIX" "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" "$FIXTURE_DIGEST" "$SPINE_DIGEST" > "$RECEIPT_TMP"
     chmod 0644 "$RECEIPT_TMP"
     mv -T -- "$RECEIPT_TMP" "$RECEIPT_V2"
     trap - 0
@@ -602,7 +601,7 @@ else
     RECEIPT_TMP=$(mktemp "$RECEIPT_DIR/.install-receipt.v1.XXXXXXXXXX")
     trap 'rm -f -- "$RECEIPT_TMP"' 0
     printf 'kryprobe-install-receipt-v1\nprefix=%s\n%s  bin/kryprobe\n%s  bin/kryprobe-bpf/kcrypto.bpf.o\n%s  bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o\n%s  bin/kryprobe-workload-helper\n' \
-        "$PREFIX" "$INST_BIN_DIGEST" "$INST_OBJ_DIGEST" "$INST_LIFECYCLE_DIGEST" "$INST_HELPER_DIGEST" > "$RECEIPT_TMP"
+        "$PREFIX" "$BIN_DIGEST" "$OBJ_DIGEST" "$LIFECYCLE_DIGEST" "$HELPER_DIGEST" > "$RECEIPT_TMP"
     chmod 0644 "$RECEIPT_TMP"
     mv -T -- "$RECEIPT_TMP" "$RECEIPT"
     trap - 0
@@ -626,7 +625,12 @@ fi
 "$BIN_DST" token mint --bin "$BIN_DST" \
     || { echo "install.sh: token mint failed" >&2; exit 1; }
 echo "+ file caps granted; verifying"
-"$BIN_DST" token status --bin "$BIN_DST"
+TOKEN_STATUS=0
+"$BIN_DST" token status --bin "$BIN_DST" || TOKEN_STATUS=$?
+if [ "$TOKEN_STATUS" -ne 0 ]; then
+    echo "install.sh: token status verify failed (exit $TOKEN_STATUS)" >&2
+    exit "$TOKEN_STATUS"
+fi
 # Preserve doctor's process status, then require exactly one passing row per mandatory
 # aggregate predicate. Unselected probes (including lifecycle support) are
 # informational here. Keep stdout byte-exact until validation: a shell

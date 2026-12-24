@@ -1820,11 +1820,15 @@ fn config_run(
         let Some(now) = alloc_prologue(ret) else {
             return 0;
         };
+        let token = unsafe { *session_cookie(raw) };
         let Some(errno) = func_ret(raw) else {
             loss_inc(LLOSS_FRET, ret);
+            // The parked frontend goes too: nothing else removes it.
+            let _ = KTOK.remove(token);
             return 0;
         };
-        let token = unsafe { *session_cookie(raw) };
+        // The function returns an int; the upper half is not defined.
+        let errno = errno as i32;
         agg_inc(ret);
         let mut slot = MaybeUninit::<NameSlot>::uninit();
         // The pointer stays typed as *mut NameSlot, so word
@@ -1859,7 +1863,7 @@ fn config_run(
             LEDGE_RETURN,
             0,
             now,
-            errno as i32,
+            errno,
             0,
             0,
             token == 0,

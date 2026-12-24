@@ -85,8 +85,8 @@ pub fn install_sigint_flag() -> std::io::Result<()> {
 }
 
 /// Makes SIGTERM end the window like SIGINT does: the capture
-/// finalizes and keeps its evidence instead of dying with it. Opt-in
-/// for service-managed captures (`boot capture` arms it once live).
+/// finalizes and keeps its evidence instead of dying with it. Separate
+/// from SIGINT because `boot capture` arms it only once live.
 pub fn install_sigterm_flag() -> std::io::Result<()> {
     install_stop_flag(libc::SIGTERM)
 }
@@ -105,6 +105,25 @@ fn install_stop_flag(signal: libc::c_int) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Writes one diagnostic line to stderr. Unlike `eprintln!` it never
+/// panics: a closed pipe or a full disk behind stderr must not end a
+/// running capture, whose evidence goes somewhere else.
+pub fn note_line(line: std::fmt::Arguments<'_>) {
+    write_note(&mut std::io::stderr().lock(), line);
+}
+
+fn write_note(stderr: &mut dyn std::io::Write, line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(stderr, "{line}");
+}
+
+/// [`host::note_line`](crate::host::note_line) with `format!` arguments.
+#[macro_export]
+macro_rules! note {
+    ($($arg:tt)*) => {
+        $crate::host::note_line(::std::format_args!($($arg)*))
+    };
+}
+
 /// `CLOCK_MONOTONIC` now in nanoseconds (unprivileged; the ring-clock
 /// domain — lifecycle session walls and the `finish` stop stamp).
 /// The CLI owns no `libc` (ADR-0002 Rule B), so the syscall lives
@@ -121,6 +140,32 @@ pub fn monotonic_ns() -> std::io::Result<u64> {
         return Err(std::io::Error::last_os_error());
     }
     Ok((ts.tv_sec.max(0) as u64) * 1_000_000_000 + (ts.tv_nsec.max(0) as u64))
+}
+
+/// Whether no process or thread has this ID any more. `kill` with signal 0
+/// answers `EPERM` for a process of another user and works with `hidepid`,
+/// so a hidden process is never taken for a dead one. ID 0 is the idle task
+/// and always exists. Only meaningful in the initial PID namespace, see
+/// [`in_initial_pid_namespace`].
+#[must_use]
+pub fn process_is_gone(tgid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(tgid) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; it only checks that the ID exists.
+    let ret = unsafe { libc::kill(pid, 0) };
+    ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Whether this process sees the process IDs that BPF programs report. The
+/// inode number of the initial PID namespace is a kernel constant
+/// (`PROC_PID_INIT_INO`).
+#[must_use]
+pub fn in_initial_pid_namespace() -> bool {
+    std::fs::read_link("/proc/self/ns/pid").is_ok_and(|link| link.as_os_str() == "pid:[4026531836]")
 }
 
 /// Splits one `st_dev` device number into `(major, minor)` (the
@@ -377,6 +422,18 @@ mod tests {
     /// raisers would deliver SIGINT under another test's restored
     /// default and kill the test binary).
     static SIGINT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_note_survives_an_unwritable_stderr() {
+        let mut full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("opens");
+        super::write_note(&mut full, format_args!("lost"));
+        let mut kept = Vec::new();
+        super::write_note(&mut kept, format_args!("tick={}", 1));
+        assert_eq!(kept, b"tick=1\n");
+    }
 
     #[test]
     fn device_major_minor_splits_known_devices() {
@@ -850,5 +907,19 @@ mod tests {
             libc::signal(libc::SIGINT, libc::SIG_DFL);
         }
         super::SIGINT_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn only_an_unused_process_id_is_gone() {
+        assert!(!process_is_gone(std::process::id()));
+        assert!(!process_is_gone(1), "another user's process answers EPERM");
+        assert!(!process_is_gone(0), "the idle task always exists");
+        assert!(!process_is_gone(u32::MAX), "not a process ID");
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let id = child.id();
+        // Not reaped yet: even a zombie still has its ID.
+        assert!(!process_is_gone(id));
+        child.wait().expect("reap");
+        assert!(process_is_gone(id));
     }
 }

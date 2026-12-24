@@ -41,8 +41,7 @@ fn validate_mint_metadata(metadata: &std::fs::Metadata) -> Result<(), &'static s
 }
 
 fn try_lock_mint_file(file: &std::fs::File) -> std::io::Result<()> {
-    // SAFETY: the descriptor is live for the call; its lock is released
-    // automatically when the owned file is closed.
+    // SAFETY: the descriptor is live for the call.
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result == 0 {
         Ok(())
@@ -51,7 +50,31 @@ fn try_lock_mint_file(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
-fn open_private_mint_lock(path: &Path) -> std::io::Result<std::fs::File> {
+/// The held mint lock; dropping it unlocks.
+///
+/// The unlock is explicit because `flock` belongs to the open file
+/// description, not the descriptor: a child that another thread has
+/// forked but not yet `exec`ed shares it, and would otherwise keep the
+/// lock past the end of the mint.
+#[derive(Debug)]
+pub struct MintLock(std::fs::File);
+
+impl MintLock {
+    /// Metadata of the open lock file, for alias checks.
+    pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.0.metadata()
+    }
+}
+
+impl Drop for MintLock {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor is live until this drop returns.
+        // Nothing to do on failure: closing it is the fallback.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn open_private_mint_lock(path: &Path) -> std::io::Result<MintLock> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -72,7 +95,7 @@ fn open_private_mint_lock(path: &Path) -> std::io::Result<std::fs::File> {
     // to open the private lock on the next mint.
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     try_lock_mint_file(&file)?;
-    Ok(file)
+    Ok(MintLock(file))
 }
 
 /// A target opened and checked for a file-capability grant. Its fd is
@@ -145,15 +168,15 @@ pub fn open_mint_target(target: &Path) -> Result<MintTarget, MintTargetError> {
 }
 
 /// Serialize KryProbe mints using a private root-owned lock in `/run`.
-/// The returned descriptor holds the advisory lock until it is dropped.
-pub fn acquire_mint_lock() -> Result<std::fs::File, MintTargetError> {
+/// The returned guard holds the advisory lock until it is dropped.
+pub fn acquire_mint_lock() -> Result<MintLock, MintTargetError> {
     let root = checked_mint_directory(Path::new("/run"))?;
-    let file =
+    let lock =
         open_private_mint_lock(&root.join("kryprobe-mint.lock")).map_err(MintTargetError::Io)?;
-    if file.metadata().map_err(MintTargetError::Io)?.uid() != 0 {
+    if lock.metadata().map_err(MintTargetError::Io)?.uid() != 0 {
         return Err(MintTargetError::Unsafe("mint lock must be root-owned"));
     }
-    Ok(file)
+    Ok(lock)
 }
 
 impl MintTarget {
@@ -365,6 +388,25 @@ mod tests {
             open_private_mint_lock(&unsafe_lock).is_err(),
             "shared locks must be refused"
         );
+    }
+
+    #[test]
+    fn finished_mint_releases_the_lock_even_if_a_forked_child_holds_a_copy() {
+        // `flock` belongs to the open file description. A child forked
+        // by any other thread shares it until its `exec`, so closing
+        // our descriptor alone does not unlock. A duplicate is the same
+        // situation without the timing.
+        let scratch = kryprobe_testkit::TempDir::named("mint-lock-fork").unwrap();
+        let lock_path = scratch.path().join("mint.lock");
+        let first = open_private_mint_lock(&lock_path).expect("first mint gets the lock");
+        // SAFETY: the descriptor is live; the copy is owned below.
+        let copy = unsafe { libc::fcntl(first.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(copy >= 0);
+        // SAFETY: `copy` is a fresh descriptor nobody else owns.
+        let inherited = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(copy) };
+        drop(first);
+        open_private_mint_lock(&lock_path).expect("a finished mint leaves no lock behind");
+        drop(inherited);
     }
 
     #[test]

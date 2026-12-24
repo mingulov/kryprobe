@@ -30,9 +30,7 @@ use kryprobe_abi::kcrypto_lifecycle::{
     LTFM_SITE_ALLOC_AEAD, LTFM_SITE_ALLOC_SK, LTFM_SITE_DESTROY, LTFM_SITE_SETAUTHSIZE,
     LTFM_SITE_SETKEY_AEAD, LTFM_SITE_SETKEY_SK, LTFM_TFMFLAGS_OK, LTFM_TRUNCATED, LTFM_VERSION,
 };
-use kryprobe_core::kcrypto::{
-    FipsComplianceBit, SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason,
-};
+use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason};
 use std::collections::{HashMap, VecDeque};
 
 /// Record twin size: `LTfm` is 112 bytes on the ring.
@@ -202,7 +200,8 @@ pub struct TfmStats {
     /// Tainted edges refused quietly (BPF could not pair them —
     /// nothing disturbed).
     pub tainted_refused: u64,
-    /// Entries refused past the pending table bound.
+    /// Attempts lost to the pending table bound: the oldest are given up
+    /// for a new one.
     pub table_full: u64,
     /// Returns predating their entry (corruption or replay —
     /// refused with the attempt kept; ties join).
@@ -727,10 +726,6 @@ pub struct TransformTracker {
     /// never merge). Indices shift on tombstone eviction (fixed up
     /// there — eviction is rare, lookups are per-op).
     live: HashMap<u64, usize>,
-    /// Target-validated FIPS-compliance bit (arm-supplied; `None`
-    /// keeps the compliance interpretation unknown — never an
-    /// assumed bit). Raw flags words are captured regardless.
-    fips_bit: Option<FipsComplianceBit>,
     /// Canonical base → retired-history state (P1/P4 evidence for
     /// binds after a lifetime ended): bounded at 2× capacity
     /// entries, FIFO with Retired→Evicted flipping (see
@@ -777,7 +772,6 @@ impl TransformTracker {
             pending: HashMap::new(),
             generations: Vec::new(),
             live: HashMap::new(),
-            fips_bit: None,
             base_history: HashMap::new(),
             base_history_order: VecDeque::new(),
             stats: TfmStats::default(),
@@ -1016,21 +1010,50 @@ impl TransformTracker {
     pub fn finish(&mut self) {
         for (_, attempt) in std::mem::take(&mut self.pending) {
             self.stats.unfinished += 1;
-            let PendingAttempt::Destroy {
-                mem,
-                bound_id: Some(bound),
-                ..
-            } = attempt
-            else {
-                continue;
-            };
-            // Destroy keys are canonical bases (T07-03 — direct
-            // lookup, never normalized).
-            if let Some(&idx) = self.live.get(&mem)
-                && self.generations[idx].info.id == bound
-            {
-                self.generations[idx].info.ambiguous = true;
-                self.stats.ambiguous_releases += 1;
+            self.give_up(&attempt);
+        }
+    }
+
+    /// An attempt that will not be joined: a destroy leaves the end of
+    /// its generation unknown.
+    fn give_up(&mut self, attempt: &PendingAttempt) {
+        let PendingAttempt::Destroy {
+            mem,
+            bound_id: Some(bound),
+            ..
+        } = attempt
+        else {
+            return;
+        };
+        // Destroy keys are canonical bases (T07-03 — direct
+        // lookup, never normalized).
+        if let Some(&idx) = self.live.get(mem)
+            && self.generations[idx].info.id == *bound
+        {
+            self.generations[idx].info.ambiguous = true;
+            self.stats.ambiguous_releases += 1;
+        }
+    }
+
+    /// Give up the oldest 1/64 of a full pending table (at least one
+    /// attempt). An attempt whose return was lost never completes; to
+    /// refuse new ones instead would end transform tracking for the rest
+    /// of the capture.
+    fn make_room(&mut self) {
+        if self.pending.len() < self.capacity {
+            return;
+        }
+        let mut oldest: Vec<(u64, u64)> = self
+            .pending
+            .iter()
+            .map(|(token, attempt)| (attempt.ts_ns(), *token))
+            .collect();
+        oldest.sort_unstable();
+        oldest.truncate((self.capacity / 64).max(1));
+        for (_, token) in oldest {
+            if let Some(attempt) = self.pending.remove(&token) {
+                self.stats.table_full += 1;
+                self.give_up(&attempt);
             }
         }
     }
@@ -1038,13 +1061,15 @@ impl TransformTracker {
     /// Park an entry under a fresh pending attempt, keyed by its
     /// token. A same-token resubmit (BPF tokens are unique — this
     /// is twin drift or a replay) refuses with the FIRST entry
-    /// standing (fail closed: first-seen wins). A full table or an
-    /// exhausted id space refuses (counted, no phantom).
+    /// standing (fail closed: first-seen wins). A full table gives up its
+    /// oldest attempts; an exhausted id space refuses (counted, no
+    /// phantom).
     fn submit(&mut self, raw: RawTfm) {
         if self.pending.contains_key(&raw.token) {
             self.stats.submit_refused += 1;
             return;
         }
+        self.make_room();
         if self.pending.len() >= self.capacity {
             self.stats.table_full += 1;
             return;
@@ -1434,15 +1459,6 @@ impl TransformTracker {
         }
     }
 
-    /// Supply (or clear) the target-validated FIPS-compliance
-    /// bit for op-evidence derivation. The bit definition is
-    /// per-target-kernel evidence supplied by the arm path —
-    /// never assumed here; `None` keeps every compliance
-    /// interpretation unknown while raw words stay known.
-    pub fn set_fips_compliance_bit(&mut self, bit: Option<FipsComplianceBit>) {
-        self.fips_bit = bit;
-    }
-
     /// Record one retired canonical base in the bounded history
     /// (P1/P4): fresh entries land `Retired`; past 2× capacity
     /// the oldest entry flips `Retired → Evicted` (requeued at
@@ -1518,7 +1534,7 @@ impl TransformTracker {
                 TfmFlagsState::Unknown(TfmUnknownReason::PreAttachAllocation)
             } else {
                 match info.tfm_flags {
-                    Some(word) => TfmFlagsState::known(word, self.fips_bit),
+                    Some(word) => TfmFlagsState::known(word, &info.drv_name),
                     None => TfmFlagsState::Unknown(TfmUnknownReason::LayoutUnavailable),
                 }
             };

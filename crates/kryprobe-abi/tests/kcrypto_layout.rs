@@ -7,13 +7,12 @@
 //! exactness suite is the cross-workspace backstop).
 
 use kryprobe_abi::kcrypto_agg::{
-    KATTRLOSS_CAP, KATTRLOSS_SLOTS, KAgg, KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH, KCTL_IDENT,
-    KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KConfig, KCtl, KFAM_AEAD,
-    KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
-    KKEYLEN_MAX_ENTRIES, KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP,
-    KOP_RESET, KOP_SETKEY, KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED,
-    KWHO_IDENTITY_PRESENT, KWhoKey, N_KPROGS, VAgg, VKeyLen, VParams, VWho, fold_vkeylen,
-    kattrloss_fold,
+    KAGG_MAX_ENTRIES, KATTRLOSS_CAP, KATTRLOSS_SLOTS, KAgg, KCTL_GAP, KCTL_GENCHANGE, KCTL_HEALTH,
+    KCTL_IDENT, KCTL_OVERFLOW, KCTX_KTHREAD, KCTX_PROC, KCTX_SOFTIRQ, KCTX_UNKNOWN, KConfig, KCtl,
+    KFAM_AEAD, KFAM_AHASH, KFAM_AKCIPHER, KFAM_ANY, KFAM_RNG, KFAM_SHASH, KFAM_SK, KIDN_DROPS,
+    KOP_ALLOC, KOP_DEC, KOP_DESTROY, KOP_DIGEST, KOP_ENC, KOP_FINUP, KOP_RESET, KOP_SETKEY,
+    KQSKIP_SLOTS, KRES_ERR, KRES_OK, KRES_QUEUED, KRES_UNOBSERVED, KWHO_IDENTITY_PRESENT, KWhoKey,
+    N_KPROGS, VAgg, VKeyLen, VParams, VWho, fold_vkeylen, kattrloss_fold,
 };
 
 #[test]
@@ -155,7 +154,7 @@ fn p2_keylen_mirror_sizes() {
     assert_eq!(std::mem::offset_of!(VKeyLen, last_len), 20);
     assert_eq!(std::mem::offset_of!(VKeyLen, mixed), 24);
     assert_eq!(std::mem::offset_of!(VKeyLen, last_status), 28);
-    assert_eq!(KKEYLEN_MAX_ENTRIES, 256);
+    assert_eq!(KAGG_MAX_ENTRIES, 1024);
 }
 
 #[test]

@@ -26,8 +26,8 @@
 //! bounds + v0.5.0 P2/P3 tail → 124B projection) and
 //! [`load_kcrypto_configured`] (the single resolve → load → write-KCFG
 //! → attach entry; F03 splits it into [`load_kcrypto_staged`] +
-//! [`attach_kcrypto_staged`] so K2 reads the miss baseline between
-//! load and first attach). K5 Task 3 adds [`resolve_kcrypto_offsets`]
+//! [`attach_kcrypto_staged`] + [`start_counting`] so K2 reads the miss
+//! baseline just before the first call counts). K5 Task 3 adds [`resolve_kcrypto_offsets`]
 //! (fail-soft parent/params offsets + flags for the KCFG tail).
 
 use crate::attach::OwnedLink;
@@ -918,10 +918,10 @@ pub struct AggregateOffsets {
     pub alg_drv: u32,
     /// `crypto_alg.cra_name` array extent in bytes (R5-M1: the BPF
     /// stops its alg probe read at this length, so the copy window
-    /// never crosses the field; the R4-M1 scan bound backstops it).
+    /// never crosses the field).
     pub alg_name_len: u32,
     /// `crypto_alg.cra_driver_name` array extent in bytes (same
-    /// R5-M1 read bound + R4-M1 scan backstop for the driver copy).
+    /// R5-M1 read bound for the driver copy).
     pub alg_drv_len: u32,
     /// `task_struct.flags`.
     pub task_flags: u32,
@@ -1593,6 +1593,35 @@ pub struct HookCoverage {
     pub darkened: Vec<FamilyDarken>,
 }
 
+/// What a session cannot observe because of the kernel, even when every
+/// hook that it can use is attached.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttachGaps {
+    /// Families darkened by layout.
+    pub families_darkened: u64,
+    /// Core hooks that this kernel lacks, or has in an unknown form.
+    /// Those of a darkened family count too.
+    pub core_unavailable: u64,
+}
+
+impl AttachGaps {
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl HookCoverage {
+    /// The gaps of this kernel. Route hooks differ between kernels and
+    /// are no gap.
+    pub fn gaps(&self) -> AttachGaps {
+        AttachGaps {
+            families_darkened: self.darkened.len() as u64,
+            core_unavailable: (self.core.missing.len() + self.core.incompatible.len()) as u64,
+        }
+    }
+}
+
 /// [`resolve_kcrypto_offsets`] over an injected BTF image (test seam).
 fn resolve_kcrypto_offsets_from(bytes: &[u8]) -> Result<KcryptoOffsets, ResolveError> {
     let btf = Btf::parse(bytes).map_err(|err| match err {
@@ -1843,6 +1872,9 @@ pub struct ConfiguredKcrypto {
     /// live attach audit and doctor — load verdicts for every
     /// parsed program, attach verdicts for loaded ones).
     pub points: Vec<ConfiguredPoint>,
+    /// Monotonic time just before the fence opened: no row is older, and
+    /// from here on every attached hook counts. 0 before [`start_counting`].
+    pub counting_since_ns: u64,
 }
 
 /// Configured bring-up failure: resolution, load, KCFG write, group
@@ -2039,11 +2071,7 @@ fn gated_attach_refusal(
 
 /// Aggregate programs loaded (and KCFG-written) but NOT yet
 /// attached: the F03 staged bring-up state (BPF1). Holds the exact
-/// loaded maps + program handles; the miss baseline reads HERE,
-/// after program load and before the first attach can admit any
-/// execution (no program runs before its link exists, so the
-/// baseline shares the admitted capture's start — never a
-/// post-attach subtraction window). Consumed by
+/// loaded maps + program handles. Consumed by
 /// [`attach_kcrypto_staged`]; drop closes progs/maps with no links.
 #[derive(Debug)]
 pub struct StagedKcrypto {
@@ -2222,7 +2250,7 @@ pub fn load_kcrypto_staged_sized(
     // only). The api-returns sensor never consults LCFG, so
     // tfm_flags_present reports 0 (inactive on this profile).
     if let Some(config) = field_config {
-        eprintln!(
+        crate::note!(
             "{}",
             crate::perf_fields::render_evidence(
                 config,
@@ -2237,7 +2265,7 @@ pub fn load_kcrypto_staged_sized(
         // this line + the gate words above + row counts). Unmasked
         // configs print nothing further.
         if let Some(line) = crate::perf_fields::render_unattached_masked(config) {
-            eprintln!("{line}");
+            crate::note!("{line}");
         }
     }
     // AF round 3: carry the gated triples across the stage
@@ -2252,8 +2280,8 @@ pub fn load_kcrypto_staged_sized(
     })
 }
 
-/// Staged bring-up, second half: fence-open + attach every loaded
-/// point system-wide. Consumes the [`StagedKcrypto`] (the SAME
+/// Staged bring-up, second half: attach every loaded point system-wide
+/// behind the closed fence. Nothing counts until [`start_counting`]. Consumes the [`StagedKcrypto`] (the SAME
 /// program handles — program identities are exact across the stage
 /// boundary, never re-loaded).
 ///
@@ -2288,9 +2316,9 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
         statuses,
         gated,
     } = staged;
-    // ctx-v1 fence open (ADR-0009): explicit `CLOSED = 0` before the
-    // first attach — admission is open by construction from here on.
-    crate::kcrypto_fence::open_kernel_fence(&loaded.maps).map_err(ConfiguredError::Configure)?;
+    // ADR-0009 fence: closed while hooks attach, so that no hook counts
+    // before all of them do.
+    crate::kcrypto_fence::hold_kernel_fence(&loaded.maps).map_err(ConfiguredError::Configure)?;
     let authority = LocalPrivilegedAuthority;
     let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
     let guard = GenerationGuard {
@@ -2359,22 +2387,34 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
         loaded,
         links,
         points,
+        counting_since_ns: 0,
     })
+}
+
+/// Staged bring-up, last step: take the start time and open the fence. From
+/// here on every attached hook counts.
+pub fn start_counting(sensor: &mut ConfiguredKcrypto) -> Result<(), ConfiguredError> {
+    sensor.counting_since_ns =
+        crate::host::monotonic_ns().map_err(|err| ConfiguredError::AttachSetup {
+            detail: format!("start clock: {err}"),
+        })?;
+    crate::kcrypto_fence::open_kernel_fence(&sensor.loaded.maps).map_err(ConfiguredError::Configure)
 }
 
 /// Single configured entry for K2: staged load (see
 /// [`load_kcrypto_staged`]) followed by immediate attach (see
-/// [`attach_kcrypto_staged`]). Order-preserving: resolve, load,
-/// write-KCFG, fence-open, attach — byte-for-byte the pre-F03
-/// sequence. Callers that read a miss baseline (BPF1) use the staged
-/// halves directly so the baseline lands between load and first
-/// attach; doctor/canary/ctx callers keep this atomic entry.
+/// [`attach_kcrypto_staged`]). Order: resolve, load, write-KCFG, attach,
+/// fence-open. Callers that read a miss baseline (BPF1) use the steps
+/// directly so the baseline lands just before the fence opens;
+/// doctor/canary/ctx callers keep this atomic entry.
 pub fn load_kcrypto_configured(
     object_bytes: &[u8],
     token_fd: Option<RawFd>,
 ) -> Result<ConfiguredKcrypto, ConfiguredError> {
     let staged = load_kcrypto_staged(object_bytes, token_fd)?;
-    attach_kcrypto_staged(staged)
+    let mut sensor = attach_kcrypto_staged(staged)?;
+    start_counting(&mut sensor)?;
+    Ok(sensor)
 }
 
 /// Resolve one struct-member byte offset from live vmlinux BTF.
@@ -2548,11 +2588,12 @@ pub enum CallbackSiteOutcome {
     Ready {
         /// Global BTF FUNC id (split-image address).
         func_id: u32,
-        /// Module BTF object fd (`attach_btf_obj_fd` at load).
+        /// BTF object fd (`attach_btf_obj_fd` at load): the module's,
+        /// or the kernel's own for a built-in provider.
         obj_fd: OwnedFd,
     },
-    /// Module BTF file absent (module not loaded or built without
-    /// BTF): quiet skip — the sensor runs submit/return-only and
+    /// No module BTF file and no such function in the kernel image
+    /// (module not loaded or built without BTF): quiet skip — the sensor runs submit/return-only and
     /// the point records `Missing`, never a refusal.
     Absent,
     /// Module present but unusable (unreadable/ unparseable BTF,
@@ -2588,47 +2629,34 @@ pub fn resolve_callback_sites() -> Result<
     let mut out = Vec::with_capacity(table.callbacks.len());
     for site in table.callbacks {
         let path = format!("{MODULE_BTF_DIR}/{}", site.module);
-        let module_bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                out.push((*site, CallbackSiteOutcome::Absent));
-                continue;
-            }
-            Err(err) => {
-                out.push((
-                    *site,
-                    CallbackSiteOutcome::Refused {
-                        detail: format!("{path}: {err}"),
-                    },
-                ));
-                continue;
-            }
-        };
-        let outcome = match Btf::parse(&module_bytes) {
-            Ok(module) => {
+        // The proven FUNC id and the name of the BTF object holding it.
+        let found = match std::fs::read(&path) {
+            Ok(bytes) => Btf::parse(&bytes).and_then(|module| {
                 let split = SplitBtf::new(&base, &module);
-                let proto = match site.shape {
+                match site.shape {
                     CallbackShape::Cryptd => split.cryptd_proto_id(site.symbol, sreq_entry),
                     CallbackShape::FixtureOp => split.kxc_proto_id(site.symbol),
-                };
-                match proto {
-                    Ok(func_id) => match find_module_btf(site.module) {
-                        Ok(Some(obj_fd)) => CallbackSiteOutcome::Ready { func_id, obj_fd },
-                        Ok(None) => CallbackSiteOutcome::Refused {
-                            detail: format!(
-                                "module BTF file present but no BTF object named '{}'",
-                                site.module
-                            ),
-                        },
-                        Err(errno) => CallbackSiteOutcome::Refused {
-                            detail: format!("BTF object discovery errno {errno}"),
-                        },
-                    },
-                    Err(err) => CallbackSiteOutcome::Refused {
-                        detail: err.to_string(),
-                    },
                 }
+                .map(|id| Some((id, site.module)))
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                built_in_callback(&base, site, sreq_entry).map(|id| id.map(|id| (id, "vmlinux")))
             }
+            Err(err) => Err(BtfError::Io {
+                detail: format!("{path}: {err}"),
+            }),
+        };
+        let outcome = match found {
+            Ok(None) => CallbackSiteOutcome::Absent,
+            Ok(Some((func_id, object))) => match find_module_btf(object) {
+                Ok(Some(obj_fd)) => CallbackSiteOutcome::Ready { func_id, obj_fd },
+                Ok(None) => CallbackSiteOutcome::Refused {
+                    detail: format!("BTF file present but no BTF object named '{object}'"),
+                },
+                Err(errno) => CallbackSiteOutcome::Refused {
+                    detail: format!("BTF object discovery errno {errno}"),
+                },
+            },
             Err(err) => CallbackSiteOutcome::Refused {
                 detail: err.to_string(),
             },
@@ -2636,6 +2664,24 @@ pub fn resolve_callback_sites() -> Result<
         out.push((*site, outcome));
     }
     Ok(out)
+}
+
+/// The site's FUNC id in the kernel image, for a provider that is built
+/// in (`CONFIG_CRYPTO_CRYPTD=y`) and so has no module BTF. `None`: the
+/// kernel has no such function, so its module is not loaded.
+pub(crate) fn built_in_callback(
+    base: &Btf<'_>,
+    site: &crate::kcrypto_lifecycle::profile::CallbackSite,
+    sreq_entry: u32,
+) -> Result<Option<u32>, BtfError> {
+    use crate::kcrypto_lifecycle::profile::CallbackShape;
+    match (site.shape, base.func_id(site.symbol)?) {
+        (CallbackShape::Cryptd, Some(id)) => SplitBtf::new(base, base)
+            .cryptd_shape(id, site.symbol, sreq_entry)
+            .map(Some),
+        // The test fixture exists only as a module.
+        (CallbackShape::FixtureOp, _) | (_, None) => Ok(None),
+    }
 }
 
 /// BTF object discovery (P4, privileged): iterate kernel BTF objects
@@ -2649,7 +2695,7 @@ pub fn find_module_btf(module: &str) -> Result<Option<OwnedFd>, i32> {
     let mut name_buf = [0u8; 128];
     find_btf_where(|fd| {
         crate::probe::bpf_sys::btf_kernel_name(fd.as_raw_fd(), &mut name_buf)
-            .map(|name| name == module)
+            .map(|name| name.as_deref() == Some(module))
     })
 }
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # 4B-H1: the merge gate, automated. `cargo xtask check` (not bare
 # cargo) is the required pre-merge gate — this workflow runs it on
-# every push/PR, plus the unprivileged BPF lane, supply-chain scans,
+# every PR and on main, plus the unprivileged BPF lane, supply-chain scans,
 # and the privileged sudo lane (4B-H2, closed: stock hosted runners
 # run the reviewed `scripts/sudo-lane.sh` via passwordless sudo —
 # BPF load/attach works there; the azure kernel only needs the
@@ -9,7 +9,10 @@
 name: ci
 
 on:
+  # A branch with a pull request is tested by the pull request. The run of
+  # the push to main is the one that a release needs (stage-portable.yml).
   push:
+    branches: [main]
   pull_request:
   schedule:
     # Nightly supply-chain watch: advisories can land any day.
@@ -17,6 +20,13 @@ on:
 
 permissions: {}
 
+# A new push to a pull request stops the run of the previous one. Runs of
+# main are never stopped: each has a group of its own.
+concurrency:
+  group: ci-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+# The jobs do not wait for each other: a merge needs all of them.
 jobs:
   check:
     name: host gate
@@ -62,7 +72,6 @@ jobs:
   bpf-lane:
     name: BPF lane (unprivileged)
     runs-on: ubuntu-latest
-    needs: check
     permissions:
       contents: read
     steps:
@@ -72,9 +81,13 @@ jobs:
           toolchain: "1.98.0"
       - name: BPF nightly
         run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
+      # Before the linker, so that a cached one is not compiled again. Its
+      # version is in the key: a cache that matches is never saved again.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: bpf-linker-0.10.4
       - name: pinned linker
         run: cargo install bpf-linker --version 0.10.4 --locked
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: build objects
         run: cargo xtask build --bpf
       - name: pipeline lane
@@ -85,7 +98,6 @@ jobs:
   sudo-bpf:
     name: privileged sudo lane
     runs-on: ubuntu-latest
-    needs: check
     timeout-minutes: 60
     permissions:
       contents: read
@@ -96,9 +108,13 @@ jobs:
           toolchain: "1.98.0"
       - name: BPF nightly
         run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
+      # Before the linker, so that a cached one is not compiled again. Its
+      # version is in the key: a cache that matches is never saved again.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: bpf-linker-0.10.4
       - name: pinned linker
         run: cargo install bpf-linker --version 0.10.4 --locked
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       - name: build objects
         run: cargo xtask build --bpf
       - name: enable AEAD traffic frontend
@@ -159,6 +175,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends wireguard-tools nftables
           cargo build --locked -p kryprobe-cli --bin kryprobe
           sudo unshare --net -- python3 -B tests/direct_lib/hosted.py target/debug/kryprobe
+      - name: interval capture and SIGTERM with a load of known size
+        # As root the CLI takes its objects only from beside the binary.
+        run: |
+          cp -rT target/kryprobe-bpf target/debug/kryprobe-bpf
+          sudo python3 -B tests/intervals/live.py target/debug/kryprobe
       - name: lane summary receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -182,6 +203,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: "1.98.0"
+      - name: cache of the compiled scanners
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          # Change it together with the versions below.
+          key: deny-0.20.2-audit-0.22.2
+          cache-targets: false
       - name: scanners
         run: |
           cargo install cargo-deny --version 0.20.2 --locked

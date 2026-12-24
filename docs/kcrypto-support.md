@@ -13,6 +13,57 @@ re-verifies the cited guest cells on 7.0.14 + 7.2.6 with controls
 (see the T11 handoff); until then the kernel column carries the
 accepted prior verdicts forward, marked as such.
 
+## Kernels tested with 0.7.0
+
+One binary for all of them. It has no list of kernels: at each start it looks
+at the functions, types and program kinds that the running kernel has, and
+uses those. `sudo kryprobe doctor` shows the result for your kernel.
+
+| Kernel | Hooks of `report` and `watch` | `request-lifecycle` |
+|---|---|---|
+| 7.4.0 and 7.2.6, mainline builds | 19 of 19 | works |
+| 7.3.9, Fedora 45 | 19 of 19 | works |
+| 7.0.14, mainline build | 19 of 19 | works |
+| 6.18.58, mainline build | 19 of 19 | refused, needs 7.0 |
+| 6.12.114 and 6.10.14, mainline builds | 22 of 22 | refused, needs 7.0 |
+| 6.12.0-264, RHEL 10.3 in FIPS mode | 22 of 22 | refused, needs 7.0 |
+| 6.6.160, mainline build | 20 of 20 | refused, needs 7.0 |
+| 6.1.0-59, Debian 12 | 18 of 18 | refused, needs 7.0 |
+| 6.1.196, mainline build | 18 of 18 | refused, needs 7.0 |
+| 5.19.17, 5.15.223 and 5.13.19, mainline builds | 18 of 18 | refused, needs 7.0 |
+| 5.15.0-217, Ubuntu 22.04 | 18 of 18 | refused, needs 7.0 |
+| 5.14.0-741, RHEL 9.9 in FIPS mode | 18 of 18 | refused, needs 7.0 |
+| 5.14.0-284 and 5.14.0-70, kernels of RHEL 9.2 and 9.0 | 18 of 18 | refused, needs 7.0 |
+| 5.10.0-32, Debian 11, and 5.10.276, mainline build | 18 of 18, never `complete` | refused, needs 7.0 |
+| 4.18.0-553, kernel of RHEL 8.10 | **10, hashes only** | refused, needs 7.0 |
+| 6.0.19, mainline build | **not usable**, type data ambiguous | refused, needs 7.0 |
+
+The number of hooks differs because kernels differ: 7.x has no separate
+function for some steps of a hash. In each case with all hooks a load of known
+size was counted exactly, in virtual machines with two CPUs.
+
+So KryProbe needs Linux 5.10 or newer. The kernels of RHEL 9.0, 9.2 and 8.10
+were tested as AlmaLinux builds. Version 0.6.0 needed Linux 6.10 or a late
+RHEL 9. The limits:
+
+- **5.10 and 5.11** do not tell how many probe runs they skipped. Each interval
+  is therefore incomplete, with the reason `skipped_probes` and no number. For the
+  same reason a session of `--require-ready` or of boot capture ends as `failed`:
+  its rows are kept, but the boot unit exits 3.
+- **`library-counts`** finds fewer of its 49 functions on older kernels. In these
+  tests: 34 to 36 on 6.18 and newer, 19 on RHEL 10.3, 17 on RHEL 9.9, 7 on 6.1 to
+  6.12, 5 on 5.15 and RHEL 9.0, 2 on RHEL 8 and none on 5.10. Its output names the
+  others with the reason.
+- **RHEL 8** compiles the cipher functions into their callers, so there is
+  nothing to hook. Only hashes, keys of AEAD ciphers and resets of random number
+  generators are seen. A JSON report has `attachment` as `partial` there, each
+  interval has the loss `hooks_not_attached` (5), and `--require-ready` refuses with
+  the name of the missing hook.
+- **6.0.19** has several definitions of the same structures in its type data,
+  and KryProbe does not guess which one is right.
+
+In the last two cases `doctor` says `degraded: symbols` and exits 3.
+
 ## Hook basis (verified)
 
 api-returns (fexit, `KCRYPTO_SYMBOLS` in
@@ -273,7 +324,8 @@ request-lifecycle (fsession required + fentry callbacks,
   `crypto_alloc_aead`, `crypto_aead_setauthsize`,
   `crypto_aead_setkey`
 - callbacks (attach-if-present, never gating):
-  `cryptd_skcipher_complete` (module `cryptd`),
+  `cryptd_skcipher_complete` (module `cryptd`, or built into the
+  kernel),
   `kxc_complete` (module `kcrypto_fixture`)
 
 No hash hooks exist under request-lifecycle. Under api-returns,
@@ -282,6 +334,11 @@ route hooks above wherever the running kernel provides them
 out-of-line (`ahash/update` stays `Missing` on 5.14, where it is
 a static inline).
 
+`report --interval` uses the api-returns hooks and has the same support
+([Capture for hours or days](interval-capture.md)). `library-counts` does not
+use this table: it counts kernel library functions, and says for each one
+whether this kernel has it ([ADR-0016](decisions/ADR-0016.md)).
+
 ## api-returns
 
 | Family | Boundary (what rows prove) | Provider / completion | 6.12.111 | 7.0.14 | 7.2.6 | Tests |
@@ -289,8 +346,8 @@ a static inline).
 | skcipher | API returns per (op, result, context); caller contexts (who rows); params + first failure | Selected driver observed per row; provider-body entry unproven (F03); `-EINPROGRESS`/`-EBUSY` read `queued`, never completion | supported | supported | supported | `kcrypto_agg` (`skcipher_exactness`), `kcrypto_canary`, `kcrypto_who` |
 | AEAD | Same return/context boundary as skcipher | Same provider limits as skcipher; bad-tag decrypt proven live as `errors` | supported | supported | supported | `kcrypto_agg` (`aead_exactness_and_bad_tag_errors`), `kcrypto_canary` |
 | akcipher | `sync_encrypt`/`sync_decrypt` returns (D3 M4 route hooks: optional after BTF validation + the `crypto_akcipher.base` link proof; absent on 5.14 where they skip as `Missing`, unproven-link drift lands `incompatible`) | Same provider limits as skcipher; bytes sum the `slen` input word; sync returns classify by sign (any negative terminal-error incl. `-EBUSY`, positive decrypt length ok); live-verify via `keyctl pkey_encrypt`/`pkey_decrypt` (AF_ALG carries no akcipher type, so no fixture traffic exists) | route (attach-if-present) | route (attach-if-present) | route (attach-if-present) | `kcrypto_agg` (partition), `kcrypto_attach`, `kcrypto_canary` |
-| ahash | `digest` (core: BTF-missing refuses startup via the resolve gate; loaded-but-unattachable runs the session with partial coverage when another point attaches — only zero-attached refuses) + `finup` + `final` + `init` + `update` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `finup`/`update` bytes sum observed `req->nbytes`, except queued returns charge 0 (input length unavailable — the kernel skips the `*_finish` restore on the queued path); `final`/`init` bytes 0 (no length exists — never guessed) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
-| shash | `digest` + `finup` (core: same gate as ahash — BTF-missing refuses startup, attach-failed runs partial when another point attaches) + `update` + `final` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
+| ahash | `digest` (core: when missing in BTF or not attachable, the capture runs with partial coverage if another point attaches; `--require-ready` refuses) + `finup` + `final` + `init` + `update` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `finup`/`update` bytes sum observed `req->nbytes`, except queued returns charge 0 (input length unavailable — the kernel skips the `*_finish` restore on the queued path); `final`/`init` bytes 0 (no length exists — never guessed) | supported | supported | supported | `kcrypto_agg`, `kcrypto_snapshot`, `kcrypto_driver` |
+| shash | `digest` + `finup` (core: same rule as ahash) + `update` + `final` returns (route hooks: optional after BTF validation; absent symbols skip as `Missing`, drifted prototypes land `incompatible` — both load the program as loader-`Missing`, never gating) | Same provider limits; `update` bytes sum `arg2 len`; `final` bytes 0 (no length exists — never guessed) | supported, route note 1 (superseded — see below) | supported | supported, route note 2 (superseded — see below) | `kcrypto_agg`, `kcrypto_driver`, `cli_e2e`, `live_session` |
 | alloc | Transform selection + requested names; destroy counted as skip only (no exit-edge read — C7) | Failed setup (incl. early ENOKEY) claims no provider entry, no work | supported | supported | supported | `kcrypto_agg`, `kcrypto_canary` |
 | rng | `reset` returns (v0.5.0 Issue 5 route hook: optional after BTF validation + the `crypto_rng.base` first-member link proof; absent-link drift lands `incompatible`) | Same provider limits as skcipher; bytes sum the `slen` scalar word; the seed buffer is never read; sync returns classify by sign (0 ok, any negative terminal-error); live-verify via AF_ALG `rng` `ALG_SET_KEY` reseed traffic | route (attach-if-present) | route (attach-if-present) | route (attach-if-present) | `kcrypto_attach`, `kcrypto_canary`, `op_coverage` |
 | KPP / RNG-generate / akcipher-verify,async | NOT OBSERVED (documented-infeasible Issue 5 verdicts — inline-only or provider-only dispatch, no out-of-line boundary; see the verdict list above) | — | — | — | — | `op_coverage` (typed verdicts + live-BTF absence) |
@@ -630,12 +687,12 @@ profiles above.
     `crypto_rng_reset(tfm, seed, slen)` is the out-of-line setup
     boundary (seed pointer + unsigned seed length, both passed to
     the `seed` callback — length metadata exists, but seed bytes
-    stay in the never-capture list above). Kept outside D3 (no RNG
-    verdict this release). Not hooked.
+    stay in the never-capture list above). Hooked since v0.5.0, see
+    [the hook list](#hook-basis-verified).
   - `givencrypt`: no such symbols on any surveyed kernel (dead
     API). Not hooked.
   - `setkey` (`crypto_skcipher_setkey`, `crypto_aead_setkey`,
-    `crypto_shash_setkey`): FEASIBLE — out-of-line on all
-    surveyed kernels — but deferred to the M5 length-hook batch.
-    When hooked: key-length metadata only; key bytes stay in the
+    `crypto_shash_setkey`): out-of-line on all surveyed kernels.
+    The first two are hooked since v0.5.0, for key-length metadata only;
+    `crypto_shash_setkey` is not. Key bytes stay in the
     never-capture list above.

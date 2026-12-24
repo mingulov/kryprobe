@@ -512,7 +512,7 @@ impl Sensor {
     /// FIRST (stops new BPF invocations at the source), then close
     /// the kernel fence and require the `Quiescent` receipt — the
     /// lane mirrors the product F1 order
-    /// (`detach_and_close_fence`). Every oracle read below
+    /// (`end_counting`, whose first close it skips). Every read below
     /// (`dump_kagg`/`dump_ktot`/`dump_kqskip`/`drain_ring`/
     /// `dump_kerr`/KWHO joins) runs past this call, so the three
     /// non-atomic map dumps compare settled maps, never live ones.
@@ -1548,7 +1548,7 @@ fn assert_totals_conservation(rows: &[AggRow], tot: &VAgg, qskip: u64, what: &st
 }
 
 /// No-overflow gate: no `OVERFLOW` ring event, drops counter zero, and
-/// small maps (far from the 256-entry caps). Call BEFORE any fold that
+/// small maps (far from the caps). Call BEFORE any fold that
 /// assumes overflow-freedom (totals conservation, exactness).
 fn assert_no_overflow(sensor: &Sensor, ring: &[KCtl], what: &str) {
     assert!(

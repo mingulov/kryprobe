@@ -1,11 +1,163 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Changelog
 
-All notable user-facing changes to the KryProbe thin spine. The
-`kryprobe.event/v0` session schema is frozen and never appears here;
-any schema change requires an ADR plus a version bump.
+All notable user-facing changes. The `kryprobe.event/v0` session schema is
+frozen and never appears here; any schema change requires an ADR plus a
+version bump.
 
-## Unreleased
+## 0.7.0 - 2026-12-24
+
+### New
+
+- `report --system --interval N` reports every N seconds and can run for hours
+  or days. Each counted call is in exactly one interval, and each says whether
+  something is missing. With `--format jsonl --out FILE` it appends to a file
+  that log rotation may rename. `report FILE` checks and adds up such a file.
+  See [Capture for hours or days](docs/interval-capture.md).
+- `library-counts --all` counts 49 kernel crypto library functions that kernel
+  code can call without the crypto API: ChaCha20-Poly1305, Curve25519, BLAKE2s,
+  MD5, SHA-1, SHA-2, HMAC, ARC4, DES, AES and more. `--format text` prints a
+  table. Without `--all` the output is unchanged.
+- KryProbe works on Linux 5.10 to 6.6 and on all versions of RHEL 9, so also on
+  Debian 11 and 12 and Ubuntu 22.04. These kernels refused most or all of its
+  programs. Two limits: 6.0 is not usable, and on RHEL 8 only hashes are seen. One
+  binary still serves all kernels: see
+  [Kernels tested](docs/kcrypto-support.md#kernels-tested-with-070).
+- A capture starts about ten times faster: the programs are shorter, and the
+  kernel checks them side by side, without a log that nobody read. In a virtual
+  machine with two CPUs it took 2 seconds instead of 19 on Linux 7.4, and 3
+  instead of 48 on 6.12. Boot capture, which the boot waits for, was ready after
+  3 seconds on 7.4, where 0.6.0 needed 25.
+- SIGTERM now ends a capture like Ctrl-C does: the result so far is kept, with
+  the stop reason `sigterm`. Before, it was lost.
+
+### Can affect your scripts
+
+- `report FILE` exits 3 instead of 0 for a JSONL session (`--format jsonl`)
+  that ended `PARTIAL`, was cut short, or has missing or repeated records. It
+  prints the stored verdict, and the reason on stderr.
+- `check --system --filter-cgroup-id ID` now exits 10 for a rule that names an
+  algorithm. Before, it missed the violation and exited 3.
+- Repeated options, and options used as the value of another option, are
+  refused (exit 2). Before, the last value won, and `--out --exclude-selftest`
+  wrote a file of that name. Write `./--name` for such a file.
+- `--out` and `--session-out` refuse a FIFO, socket, device or `/dev/stdout`
+  (exit 1). Omit `--out` to write to stdout. They also refuse the file given to
+  `--workload-metadata` (exit 2), which was overwritten before.
+- `--filter-comm` refuses names longer than 15 bytes (exit 2). The kernel cuts
+  thread names there, so such a filter hid every caller.
+- `watch` ends its tables with a `WINDOW` line, and no longer says `COMPLETE`
+  when it was interrupted.
+- The human tables of `--group-by` show family, operation, result and context
+  as words, not numbers. The columns `FAM`, `RES` and `CTX` are now `FAMILY`,
+  `RESULT` and `CONTEXT`. JSON keeps the numbers.
+- `actual_duration_ns` and the coverage intervals no longer include the time of
+  attaching and detaching, and calls in that time are not counted.
+- A synchronous hash that returns "busy" or "in progress" is counted as an
+  error, not as queued: nothing completes it later.
+- `aggregate_counts` is `partial` when calls belong to algorithms beyond the
+  rows of the table (now 1024). Before, it stayed `unknown`.
+- The tables of `report` and `watch` have a line `MISSED` when the kernel
+  skipped probe runs, so that the counts are too low. Before, only JSON and
+  `PARTIAL: capture-integrity` told it.
+- The caller table of `report` and `watch` has two more columns, `OP` and
+  `ALGORITHM`, so that it shows who used what.
+- `--group-by container` counts calls with a stale container name as `unknown`,
+  no longer for that container.
+- Stored files in which a JSON object has the same key twice are refused.
+  KryProbe never wrote such files.
+- Live `--format jsonl` has `"qualification_id": "qualification:live"` instead
+  of `"live"`, as its published schema requires. Algorithm names that the
+  format cannot hold are null.
+- Arguments that are not valid UTF-8 are refused (exit 2).
+- A wrong option prints the usage of that command only, not of all commands.
+
+### Fixed: capture
+
+- A capture begins when all hooks are attached. Before, the reported time
+  included the seconds of attaching, when some hooks were still missing: a
+  capture of 4 seconds could claim 15 complete seconds.
+- All hooks stop counting at the same moment. Before, they were detached one
+  after another, which took 2 to 3 seconds on RHEL: a capture of 18 seconds
+  counted some calls for 21 seconds.
+- Errors and parameters that were recorded after a caller went quiet were
+  missing from live output.
+- The tables of algorithms have 1024 rows instead of 256. A boot of RHEL 10 in
+  FIPS mode needs 464, because the kernel tests its algorithms. With 256 rows, a
+  boot capture that saw these tests had calls without a name and ended as a
+  failed unit.
+- The call stacks in JSON gave wrong names to KryProbe's own probes, such as
+  `xfs_qm_init`, or the name of another probe. These frames, and addresses that
+  are not certainly code of a known function, now have `"sym": null`.
+- The first-seen time of a row could be 0 during a capture.
+- A suspend, or stopping and resuming the terminal job, during startup could
+  leave a hook out of the whole capture.
+- The `request-lifecycle` profile found no asynchronous completions when
+  another program had loaded its own BPF type information, or when `cryptd` is
+  built into the kernel, as in Fedora 45. These requests ended `unknown`. For
+  a built-in `cryptd` it needs root.
+- The `request-lifecycle` profile no longer says that a hook is missing on
+  every machine. It waited for one that only our tests have.
+- The `request-lifecycle` profile stopped accepting requests after 4096 that
+  never finished. It now ends the oldest as `unknown` and counts them.
+- `fips=true` in the `request-lifecycle` profile needs no setting any more. It
+  repeats a mark that Red Hat and Fedora kernels set on IPsec AES-GCM, and is
+  recognised on any kernel version. `fips=false` is gone: it was shown for
+  approved algorithms such as AES-CBC when `KRYPROBE_FIPS_COMPLIANCE_BIT` was
+  set. The variable has no effect now.
+- A key change whose return value could not be read took a slot of the
+  `request-lifecycle` profile for good.
+- Kernels with very large BTF types were refused with a misleading error.
+- A capture that could not be closed properly, or that lost its counter of
+  missed callers, now ends as failed. It could look valid before.
+
+### Fixed: reports and saved files
+
+- A saved session that failed or was cut off no longer reads as complete.
+- Text from a saved file can no longer control the terminal.
+- `report FILE` says how many records it does not show, and names the right
+  format version in its errors.
+- `report FILE` explains that the output of `--format json` and
+  `library-counts` cannot be read back.
+
+### Fixed: container and workload names
+
+- A short container ID in the metadata file no longer discards the whole
+  report; only that name is dropped.
+- A name that came from a label is no longer reported as coming from a file.
+- A process whose name is not valid UTF-8 no longer loses its container.
+
+### Fixed: installation and boot capture
+
+- A failed upgrade with `install.sh` leaves the old version as it was, and says
+  which step failed. A stage below a symbolic link is accepted.
+- `boot persist` writes the evidence to disk before it reports success, and
+  keeps good files when it runs again.
+- `boot persist` works when a mount path is not valid UTF-8, and no longer
+  warns about a healthy btrfs.
+- `boot finalize` restores a missing `readiness.json`, so a refused session is
+  not lost at reboot.
+
+### Fixed: diagnosis and messages
+
+- When a kernel lacks one of the nine core hooks, `attachment` in JSON is
+  `partial`, and `--require-ready` refuses. Before, only stderr named the hook.
+- `doctor` says `degraded` when a kernel lacks one of the nine core hooks. It
+  said `ready` on a kernel with one of them.
+- `doctor` says what to do next when a host is not ready. It no longer claims
+  that the kernel supports BPF tokens when the kernel refused to say.
+- `doctor` no longer says `token_delegated: failed` to an ordinary user, who is
+  not allowed to look for a token.
+- `inspect` works for processes whose name or paths are not valid UTF-8, and
+  describes the program file, not the link to it in `/proc`.
+- `-h` works like `--help`. The help texts are shorter and say what each exit
+  code means.
+- `--require-ready` says what to do when the kernel refuses its test digests.
+  Since Linux 7.3 they need root.
+- A capture says when it starts to attach and when it has attached.
+- The exit code stays correct when stderr cannot be written.
+
+## 0.6.0 - 2026-12-18
 
 - Per-caller snapshots no longer expand every possible CPU's full identity row
   into a second array. All lanes are still read and checked for counts, time

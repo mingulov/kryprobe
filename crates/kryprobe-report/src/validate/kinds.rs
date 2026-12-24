@@ -2,7 +2,7 @@
 //! Required payload keys per record kind (frozen schema `required` tables).
 
 /// Required payload keys per record kind (frozen schema `required` tables).
-pub(super) const KIND_TABLE: &[(&str, &[&str])] = &[
+pub(crate) const KIND_TABLE: &[(&str, &[&str])] = &[
     (
         "session_start",
         &[

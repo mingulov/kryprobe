@@ -48,9 +48,6 @@ pub const KCTLCLOSED_CLOSED: u8 = 1;
 /// all lanes × slots at drain-wait.
 pub const KCTLCOUNT_SLOTS: u32 = super::kcrypto_agg::N_KPROGS;
 
-/// `KCTXOVF` capacity: first-per-`kh` overflow gate entries.
-pub const KCTXOVF_MAX_ENTRIES: u32 = 256;
-
 /// `KCTX` key: accounting identity (32B, `repr(C)`, align 8, no padding).
 ///
 /// `kh` is [`crate::kcrypto_agg::kh_of`] over the full `KAgg` row;
@@ -167,7 +164,7 @@ pub const fn kctx_map_bytes(ncpus: u64) -> u64 {
 
 /// Fold per-CPU `VCtx` lanes into one total (same contract as
 /// [`crate::kcrypto_agg::fold_vagg`]: saturating sums, min `first_ns`
-/// over busy lanes, max `last_ns`, zero stamps when idle). The AEAD
+/// over stamped busy lanes, max `last_ns`, zero stamps when idle). The AEAD
 /// tail folds alongside: sums and unknown-tallies saturate, and the
 /// tag width rides the unique value every contributing lane agrees
 /// on (a lane contributes exactly when `authsize_known > 0` — its
@@ -193,7 +190,7 @@ pub fn fold_vctx(lanes: &[VCtx]) -> VCtx {
         out.authsize_known = out.authsize_known.saturating_add(lane.authsize_known);
         out.authsize_unknown = out.authsize_unknown.saturating_add(lane.authsize_unknown);
         out.last_ns = out.last_ns.max(lane.last_ns);
-        if lane.calls > 0 {
+        if lane.calls > 0 && lane.first_ns != 0 {
             any = true;
             first = first.min(lane.first_ns);
         }
@@ -268,7 +265,7 @@ pub fn try_fold_vctx(lanes: &[VCtx]) -> Option<VCtx> {
         out.authsize_known = out.authsize_known.checked_add(lane.authsize_known)?;
         out.authsize_unknown = out.authsize_unknown.checked_add(lane.authsize_unknown)?;
         out.last_ns = out.last_ns.max(lane.last_ns);
-        if lane.calls > 0 {
+        if lane.calls > 0 && lane.first_ns != 0 {
             any = true;
             first = first.min(lane.first_ns);
         }
@@ -555,6 +552,26 @@ mod tests {
         assert_eq!(folded.first_ns, 100);
         assert_eq!(folded.last_ns, 200);
         assert_eq!(fold_vctx(&[idle, idle]).first_ns, 0);
+    }
+
+    #[test]
+    fn fold_ignores_a_lane_read_before_its_first_stamp() {
+        // Same live-read window as `fold_vagg`: the call is counted
+        // before `first_ns` is stamped.
+        let settled = VCtx {
+            calls: 4,
+            first_ns: 100,
+            last_ns: 200,
+            ..VCtx::default()
+        };
+        let torn = VCtx {
+            calls: 1,
+            ..VCtx::default()
+        };
+        let folded = fold_vctx(&[settled, torn]);
+        assert_eq!((folded.calls, folded.first_ns), (5, 100));
+        assert_eq!(try_fold_vctx(&[settled, torn]), Some(folded));
+        assert_eq!(fold_vctx(&[torn]).first_ns, 0);
     }
 
     #[test]

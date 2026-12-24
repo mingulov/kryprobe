@@ -1560,6 +1560,12 @@ fn v3_wrapper_checks_window_then_v2_core() {
             ),
             "{tag} decode refuses typed"
         );
+        // The caller names the version; the count must not claim another.
+        let text = report_from_bytes(&bytes).expect_err(tag).to_string();
+        assert!(
+            text.starts_with("workload-report schema defects: "),
+            "{text}"
+        );
     }
     // Strip symmetry: the v3 value minus its window, under the v2
     // const, is exactly v2-clean — the wrapper adds no second core.

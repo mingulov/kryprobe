@@ -14,11 +14,16 @@ One count is one observed API-invocation return — not one delivered
 kernel operation and not one completed request. Totals and aggregate
 rows are read separately. Their difference (`snapshot_gap_unreconciled`,
 also retained under the older `ktot_gap` diagnostic name) is not a lost-call
-count: an in-flight writer can advance one read after the other. Zero
+count: an in-flight writer can advance one read after the other. Only after
+a `quiescent` close (below) is no writer in flight. A difference larger than
+`queued_omissions` then means calls of algorithms that found the 1024-row
+table full: they are in the totals but in no row, and `aggregate_counts` is
+`Partial`. Zero
 difference and zero ring drops do not prove an atomic sample. They do not
-prove the kernel invoked the sensor for every operation: kernel-side
-skips (a hook that never ran, e.g. the G9 cryptd/kworker short-count
-signature) are invisible to every product counter.
+prove the kernel invoked the sensor for every operation: runs that the
+kernel skipped reach no map. They are counted as `kernel_misses` when the
+kernel's counters are readable, and can be a large share of the calls when
+several busy tasks share a CPU.
 
 Accordingly a session without measured loss reports `aggregate_counts`,
 `detailed_events`, and `completion` coverage as `Unknown` (reason
@@ -30,15 +35,18 @@ violations — only unprovable absence degrades.
 
 ## Checked stop and terminal sampling
 
-Duration, stdin EOF and SIGINT close the backend's owned links, join its
+Duration, stdin EOF, SIGINT and SIGTERM close the backend's owned links, join its
 collector, decode every forwarded tail record once, and take one terminal
 map sample with fresh who joins. Cumulative terminal rows replace running
-rows. The interval starts before attachment and ends after the terminal
-map reads; contradictory nonzero timestamps fail the capture.
+rows. The interval starts when all hooks are attached and ends before the first
+is detached; contradictory nonzero timestamps fail the capture. Hooks attach
+and detach one after another, which takes seconds, and none of them counts in
+that time. Up to 0.6 the interval included it, although some hooks were
+missing.
 
 The api-returns profile closes a kernel fence before the terminal
-reads: detach first (no new invocations), then CLOSED + drain with
-a deadline. The outcome renders as its own evidence line (`FENCE
+reads: CLOSED (all hooks stop counting), detach (no new invocations),
+then drain with a deadline. The outcome renders as its own evidence line (`FENCE
 quiescent fence_ns=<completion>` or `FENCE pending (drain deadline
 exhausted; terminal sample non-atomic)`) in human output and as the
 `fence` key (`{"state":"quiescent","fence_ns":"<completion>"}` /
@@ -252,5 +260,6 @@ and [receives](https://github.com/torvalds/linux/blob/e5f0a698b34ed76002dc5cff38
 data through separate ChaCha20-Poly1305 scatterlist library functions.
 A successful API canary or zero transport drops does not change this.
 [`library-counts`](decisions/ADR-0016.md) observes those two entries if they
-can be attached. It does not identify the caller. Never add its counts to
-API returns to estimate unique operations.
+can be attached, and with `--all` the other direct library functions too (MD5,
+SHA-1, SHA-2, HMAC, ARC4, DES, Curve25519 and more). It does not identify the
+caller. Never add its counts to API returns to estimate unique operations.

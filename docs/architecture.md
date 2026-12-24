@@ -81,7 +81,7 @@ ADR-0007 instead of re-raising the split.
    │                                     │
    └─ KIDN drops ──▶ SharedLosses ───────┴──▶ coverage + integrity + render
 
- stop: detach-first → CLOSED → poll KCTLCOUNT slots×lanes to zero →
+ stop: CLOSED → detach → poll KCTLCOUNT slots×lanes to zero →
    5 ms grace → rescan → Quiescent / Pending (ADR-0009/0010/0011)
  miss terminal → kernel_misses: exact claims need a clean 0 read (ADR-0013)
 ```

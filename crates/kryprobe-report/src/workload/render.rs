@@ -21,8 +21,8 @@ use super::model::{
 };
 use kryprobe_core::kcrypto::{AeadRowEvidence, KeyLenState, LenState, TfmFlagsState};
 use kryprobe_core::workload::{
-    AttributionEvidence, AttributionStatus, DisplayNames, ObservationBoundary, Relationship,
-    ScopeDecision, SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
+    AttributionEvidence, AttributionStatus, ContainerRef, DisplayNames, ObservationBoundary,
+    Relationship, ScopeDecision, SnapshotConsistency, WorkloadIdentity, decide_workload_scope,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -60,7 +60,8 @@ pub enum GroupKey {
         lifetime: Option<String>,
     },
     /// Rows with no groupable identity (unknown cgroup, or no resolved
-    /// container under container grouping). Sorts last.
+    /// container under container grouping: none named, or only by a stale
+    /// or ambiguous binding). Sorts last.
     Unknown,
 }
 
@@ -107,7 +108,7 @@ impl WorkloadReport {
                 let mut groups: BTreeMap<(String, String, Option<String>), u64> = BTreeMap::new();
                 let mut unknown: u64 = 0;
                 for row in &self.rows {
-                    match row.workload.as_ref().and_then(|w| w.container.as_ref()) {
+                    match groupable_container(row) {
                         Some(container) => {
                             let total = groups
                                 .entry((
@@ -166,7 +167,7 @@ impl WorkloadReport {
                     GroupKey::Cgroup(row.context.cgroup)
                 }
             }
-            GroupBy::Container => match row.workload.as_ref().and_then(|w| w.container.as_ref()) {
+            GroupBy::Container => match groupable_container(row) {
                 Some(container) => GroupKey::Container {
                     runtime: container.runtime.clone(),
                     id: container.id.clone(),
@@ -395,11 +396,11 @@ impl WorkloadReport {
         text.push_str(&format!("rows ({}):\n", self.rows.len()));
         if self.version.carries_evidence() {
             text.push_str(
-                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY AEAD_LENGTHS ALG_KEY_LENGTH\n",
+                "KH CGROUP TGID UID START_NS KIND CALLS FAMILY OP RESULT CONTEXT ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR TFM_FLAGS SETKEY AEAD_LENGTHS ALG_KEY_LENGTH\n",
             );
         } else {
             text.push_str(
-                "KH CGROUP TGID UID START_NS KIND CALLS FAM OP RES CTX ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR\n",
+                "KH CGROUP TGID UID START_NS KIND CALLS FAMILY OP RESULT CONTEXT ALGORITHM DRIVER WORKLOAD STATUS ANCESTOR\n",
             );
         }
         let chosen_rows = choose_bounded(
@@ -436,10 +437,10 @@ impl WorkloadReport {
                     row.context.start_ns,
                     kind_word(row.context.execution_kind),
                     row.calls,
-                    row.native.family,
-                    row.native.op,
-                    row.native.result,
-                    row.native.context,
+                    code_word(&FAMILY_WORDS, row.native.family),
+                    code_word(&OP_WORDS, row.native.op),
+                    code_word(&RESULT_WORDS, row.native.result),
+                    code_word(&CONTEXT_WORDS, row.native.context),
                     crate::sanitize_cell(&row.native.algorithm),
                     render_driver(row),
                     render_workload(row, names),
@@ -460,10 +461,10 @@ impl WorkloadReport {
                     row.context.start_ns,
                     kind_word(row.context.execution_kind),
                     row.calls,
-                    row.native.family,
-                    row.native.op,
-                    row.native.result,
-                    row.native.context,
+                    code_word(&FAMILY_WORDS, row.native.family),
+                    code_word(&OP_WORDS, row.native.op),
+                    code_word(&RESULT_WORDS, row.native.result),
+                    code_word(&CONTEXT_WORDS, row.native.context),
                     crate::sanitize_cell(&row.native.algorithm),
                     render_driver(row),
                     render_workload(row, names),
@@ -596,7 +597,7 @@ fn choose_bounded(total: usize, cap: usize, reserved: &[usize]) -> Vec<usize> {
 }
 
 /// One v4 `TFM_FLAGS` cell: `<word>/fips=<true|false|unknown>`
-/// (a measured zero reads `0/fips=false`, never `unknown`), or
+/// (a measured zero reads `0/fips=unknown`, never a bare `unknown`), or
 /// `unknown(<reason>)` — known/unknown distinguishable at a
 /// glance, matching the stored v4 evidence exactly.
 fn render_tfm_flags(state: &TfmFlagsState) -> String {
@@ -662,6 +663,26 @@ fn render_key_length(state: &KeyLenState) -> String {
     }
 }
 
+/// Names of the codes that a row carries, in code order (`KFAM_*`, `KOP_*`,
+/// `KRES_*` and `KCTX_*` in `kryprobe-abi`). `docs/json.md` lists them for
+/// readers of the stored bytes, which keep the numbers.
+const FAMILY_WORDS: [&str; 7] = [
+    "any", "skcipher", "aead", "ahash", "shash", "akcipher", "rng",
+];
+const OP_WORDS: [&str; 12] = [
+    "0", "alloc", "destroy", "encrypt", "decrypt", "digest", "finup", "update", "final", "init",
+    "setkey", "reset",
+];
+const RESULT_WORDS: [&str; 4] = ["ok", "error", "queued", "unobserved"];
+const CONTEXT_WORDS: [&str; 4] = ["process", "kthread", "softirq", "unknown"];
+
+/// The name of a code; a code without a name stays a number.
+fn code_word(words: &[&str], code: u8) -> String {
+    words
+        .get(usize::from(code))
+        .map_or_else(|| code.to_string(), |word| (*word).to_owned())
+}
+
 fn kind_word(kind: kryprobe_core::workload::ExecutionKind) -> &'static str {
     match kind {
         kryprobe_core::workload::ExecutionKind::Proc => "proc",
@@ -706,6 +727,24 @@ fn render_driver(row: &super::model::ReportRow) -> String {
     }
 }
 
+/// Whether the row's workload identity is established: a stale or
+/// ambiguous binding keeps its identity but proves nothing about the
+/// calls.
+fn has_usable_binding(row: &ReportRow) -> bool {
+    matches!(
+        row.evidence.as_ref().map(|e| e.status),
+        Some(AttributionStatus::Verified | AttributionStatus::Asserted)
+    )
+}
+
+/// The container whose total the row's calls count toward.
+fn groupable_container(row: &ReportRow) -> Option<&ContainerRef> {
+    row.workload
+        .as_ref()
+        .filter(|_| has_usable_binding(row))
+        .and_then(|workload| workload.container.as_ref())
+}
+
 /// The display name for one row's binding, if the row may show
 /// it: the binding must be usable (`Asserted`/`Verified`), the
 /// cgroup readable, and the row's triple one of the name's
@@ -713,11 +752,7 @@ fn render_driver(row: &super::model::ReportRow) -> String {
 /// the row cells and the trailer count, so the two can never
 /// disagree about which rows a name shows beside.
 fn row_name<'n>(row: &ReportRow, names: &'n DisplayNames) -> Option<&'n str> {
-    let usable = matches!(
-        row.evidence.as_ref().map(|e| e.status),
-        Some(AttributionStatus::Verified) | Some(AttributionStatus::Asserted)
-    );
-    if !usable || row.context.cgroup == 0 {
+    if !has_usable_binding(row) || row.context.cgroup == 0 {
         return None;
     }
     names.get_for_binding(row.context.cgroup, row.context.tgid, row.context.start_ns)
@@ -875,8 +910,8 @@ mod tests {
             context: ContextIdentity::new(7, cgroup, 1000, 1000, 150, ExecutionKind::Proc),
             calls,
             native: NativeIdentity::new(1, 2, 0, 1, "cbc(aes)", Some("cbc-aes-aesni")),
+            evidence: workload.as_ref().map(|_| asserted_evidence()),
             workload,
-            evidence: None,
             tfm_flags: TfmFlagsState::unknown_default(),
             setkey_presence: kryprobe_core::kcrypto::SetkeyPresence::UnknownLifetime,
             aead_lengths: AeadRowEvidence::absent_default(),
@@ -979,6 +1014,21 @@ mod tests {
     const NAMED_WORKLOAD_CELL: &str = "container:docker://host-a:70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57:\"life-a\",name:\"web-0\"";
     const PLAIN_WORKLOAD_CELL: &str = "container:docker://host-a:70f16eb35cd4991d07a1545beb8522e7f3f59b6642aa2f2afecff68f2be2eb57:\"life-a\"";
 
+    /// The numbers of the stored format mean nothing to a reader.
+    #[test]
+    fn codes_render_as_the_words_of_the_other_reports() {
+        assert_eq!(code_word(&FAMILY_WORDS, 1), "skcipher");
+        assert_eq!(code_word(&FAMILY_WORDS, 6), "rng");
+        assert_eq!(code_word(&OP_WORDS, 3), "encrypt");
+        assert_eq!(code_word(&OP_WORDS, 11), "reset");
+        assert_eq!(code_word(&RESULT_WORDS, 0), "ok");
+        assert_eq!(code_word(&RESULT_WORDS, 3), "unobserved");
+        assert_eq!(code_word(&CONTEXT_WORDS, 1), "kthread");
+        // A newer code is shown as it is, not guessed.
+        assert_eq!(code_word(&FAMILY_WORDS, 7), "7");
+        assert_eq!(code_word(&OP_WORDS, 0), "0");
+    }
+
     #[test]
     fn usable_row_shows_name_with_exact_bytes() {
         let report = agreement_report(
@@ -987,7 +1037,7 @@ mod tests {
         );
         let text = report.render_text_with_names(&names(&[(42, "web-0")]));
         let row = format!(
-            "7 42 1000 1000 150 proc 5 1 2 0 1 cbc(aes) cbc-aes-aesni {NAMED_WORKLOAD_CELL} asserted -\n"
+            "7 42 1000 1000 150 proc 5 skcipher destroy ok kthread cbc(aes) cbc-aes-aesni {NAMED_WORKLOAD_CELL} asserted -\n"
         );
         assert!(text.contains(&row), "named row line:\n{text}");
     }
@@ -1006,8 +1056,8 @@ mod tests {
             vec![named_row(42, Some(asserted_evidence())), sibling],
         );
         let text = report.render_text_with_names(&names(&[(42, "web-0")]));
-        let named = "7 42 1000 1000 150 proc 5 1 2 0 1 cbc(aes) cbc-aes-aesni";
-        let plain = "7 42 2000 1000 250 proc 5 1 2 0 1 cbc(aes) cbc-aes-aesni";
+        let named = "7 42 1000 1000 150 proc 5 skcipher destroy ok kthread cbc(aes) cbc-aes-aesni";
+        let plain = "7 42 2000 1000 250 proc 5 skcipher destroy ok kthread cbc(aes) cbc-aes-aesni";
         let named_line = text
             .lines()
             .find(|line| line.starts_with(named))
@@ -1039,10 +1089,32 @@ mod tests {
         let report = agreement_report(GroupBy::None, vec![named_row(42, Some(stale_evidence()))]);
         let text = report.render_text_with_names(&names(&[(42, "web-0")]));
         let row = format!(
-            "7 42 1000 1000 150 proc 5 1 2 0 1 cbc(aes) cbc-aes-aesni {PLAIN_WORKLOAD_CELL} stale -\n"
+            "7 42 1000 1000 150 proc 5 skcipher destroy ok kthread cbc(aes) cbc-aes-aesni {PLAIN_WORKLOAD_CELL} stale -\n"
         );
         assert!(text.contains(&row), "stale row stays numeric:\n{text}");
         assert!(!text.contains("name:"), "no name cell anywhere:\n{text}");
+    }
+
+    /// A group total says that a container made those calls, which a
+    /// stale binding does not establish: such calls count as unknown,
+    /// like they do for a container selector.
+    #[test]
+    fn a_stale_binding_adds_nothing_to_a_container_total() {
+        let report = agreement_report(
+            GroupBy::Container,
+            vec![
+                named_row(42, Some(asserted_evidence())),
+                named_row(43, Some(stale_evidence())),
+            ],
+        );
+        let text = report.render_text();
+        let groups = text.split_once("groups (").expect("group section").1;
+        assert!(groups.contains(":\"life-a\" calls=5\n"), "{text}");
+        assert!(groups.contains("unknown calls=5\n"), "{text}");
+        assert!(
+            text.contains(" stale -\n"),
+            "the row keeps its mark:\n{text}"
+        );
     }
 
     #[test]

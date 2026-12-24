@@ -300,34 +300,40 @@ fn i03_retention_bound_drops_counted_not_silent() {
     assert_eq!(ledger.completed.len(), 1, "fresh completion retained");
 }
 
-/// I04 — reducer capacity: fresh submits past a full live set count
-/// `admission_failed` (never admitted, never queued unbounded);
-/// completing one frees the slot. The equation holds throughout:
-/// `admitted == emitted + live`.
+/// I04 — reducer capacity: a submit past a full live set ends the oldest
+/// request as unknown (never queued unbounded, never refused: a refusal
+/// would last until the end of the capture when nothing completes). The
+/// equation holds throughout: `admitted == emitted + live`.
 #[test]
-fn i04_reducer_full_refuses_fresh_submit() {
+fn i04_reducer_full_ends_its_oldest_request() {
     let mut core = SensorCore::new(8, 2, 8, 8, 8, true);
     let three = vec![
         submit_bytes(1, 100),
         submit_bytes(2, 101),
         submit_bytes(3, 102),
     ];
-    assert_eq!(core.ingest_records(&three), 0);
+    assert_eq!(core.ingest_records(&three), 1, "call 1 ends unknown");
     let ledger = core
         .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
     assert_eq!(ledger.decode.admitted, 3, "decoder admits all three");
-    assert_eq!(ledger.reducer.admitted, 2, "reducer holds two live");
-    assert_eq!(ledger.reducer.admission_failed, 1, "third refused live");
-    // Complete one; the refused call resubmits and admits.
-    let free = vec![return_bytes(1, 150, 0), submit_bytes(3, 160)];
-    assert_eq!(core.ingest_records(&free), 1, "call 1 completes");
+    assert_eq!(ledger.reducer.admitted, 3, "so does the reducer");
+    assert_eq!(ledger.reducer.admission_failed, 0);
+    assert_eq!(ledger.reducer.unfinished, 1);
+    // The return of the given-up call joins nothing, and says so; the
+    // others complete as themselves.
+    let returns = vec![
+        return_bytes(1, 150, 0),
+        return_bytes(2, 151, 0),
+        return_bytes(3, 152, 0),
+    ];
+    assert_eq!(core.ingest_records(&returns), 2, "calls 2 and 3 complete");
     let ledger = core
         .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
         .expect("empty miss join");
-    assert_eq!(ledger.reducer.admitted, 3, "retry admits");
-    assert_eq!(ledger.reducer.emitted, 1, "one emitted");
-    assert_eq!(ledger.reducer.admission_failed, 1, "refusal count holds");
+    assert_eq!(ledger.decode.unknown_invoc_returns, 1);
+    assert_eq!(ledger.reducer.emitted, 3);
+    assert_eq!(ledger.reducer.unfinished, 1);
 }
 
 /// P01 boundary — a clock running backwards (submit newer than

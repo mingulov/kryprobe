@@ -3,8 +3,9 @@
 
 use crate::fd::OwnedFd;
 use crate::probe::bpf_sys::{
-    BPF_LINK_CREATE, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT, BPF_TRACE_FSESSION, BPF_TRACE_UPROBE_MULTI,
-    LinkTracing, LinkUprobeMulti, bpf, fd_or_errno,
+    BPF_LINK_CREATE, BPF_RAW_TRACEPOINT_OPEN, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT,
+    BPF_TRACE_FSESSION, BPF_TRACE_UPROBE_MULTI, LinkTracing, LinkUprobeMulti, RawTracepointOpen,
+    bpf, fd_or_errno,
 };
 use core::ffi::c_void;
 use kryprobe_core::attach::{COUNT_SLOTS, cookie_for};
@@ -272,21 +273,60 @@ pub(crate) fn attach_group_tracing(
             reason: format!("tracing attach needs System scope, got {:?}", group.scope),
         });
     }
-    let mut attr = tracing_link_attr(prog_fd.as_raw_fd(), attach_type)?;
-    // SAFETY: attr outlives the syscall; no pointees.
-    let ret = unsafe {
-        bpf(
-            BPF_LINK_CREATE,
-            (&raw mut attr).cast::<c_void>(),
-            size_of::<LinkTracing>() as u32,
-        )
-    };
-    match fd_or_errno(ret) {
+    let attr = tracing_link_attr(prog_fd.as_raw_fd(), attach_type)?;
+    match tracing_link(attr) {
         Ok(fd) => Ok(OwnedLink { _fd: fd }),
         Err(errno) => Err(AttachError::LinkFailed {
             stage: "tracing_link".to_owned(),
             errno,
         }),
+    }
+}
+
+/// Links one tracing program, on every kernel that has such programs.
+///
+/// Linux takes them in `LINK_CREATE` only since 5.19. Older ones have
+/// `RAW_TRACEPOINT_OPEN` without a name for it, which ends in the same
+/// attach function and gives the same kind of link.
+fn tracing_link(mut attr: LinkTracing) -> Result<OwnedFd, i32> {
+    let mut raw = RawTracepointOpen {
+        name: 0,
+        prog_fd: attr.prog_fd,
+        pad: 0,
+    };
+    link_or_raw_open(
+        || {
+            // SAFETY: attr outlives the syscall; no pointees.
+            fd_or_errno(unsafe {
+                bpf(
+                    BPF_LINK_CREATE,
+                    (&raw mut attr).cast::<c_void>(),
+                    size_of::<LinkTracing>() as u32,
+                )
+            })
+        },
+        || {
+            // SAFETY: raw outlives the syscall; a null name is allowed.
+            fd_or_errno(unsafe {
+                bpf(
+                    BPF_RAW_TRACEPOINT_OPEN,
+                    (&raw mut raw).cast::<c_void>(),
+                    size_of::<RawTracepointOpen>() as u32,
+                )
+            })
+        },
+    )
+}
+
+/// `link`, or `raw_open` when the kernel answers `EINVAL`. That can have
+/// other reasons too; then `raw_open` fails as well, and its error counts.
+fn link_or_raw_open(
+    link: impl FnOnce() -> Result<OwnedFd, i32>,
+    raw_open: impl FnOnce() -> Result<OwnedFd, i32>,
+) -> Result<OwnedFd, i32> {
+    match link() {
+        Err(libc::EINVAL) => raw_open(),
+        result => result,
     }
 }
 
@@ -318,16 +358,7 @@ fn attach_fexit(
                     .to_owned(),
         });
     }
-    let mut attr = fexit_link_attr(prog_fd.as_raw_fd());
-    // SAFETY: attr outlives the syscall; no pointees.
-    let ret = unsafe {
-        bpf(
-            BPF_LINK_CREATE,
-            (&raw mut attr).cast::<c_void>(),
-            size_of::<LinkTracing>() as u32,
-        )
-    };
-    match fd_or_errno(ret) {
+    match tracing_link(fexit_link_attr(prog_fd.as_raw_fd())) {
         Ok(fd) => Ok(OwnedLink { _fd: fd }),
         Err(errno) => Err(AttachError::LinkFailed {
             stage: "fexit_link".to_owned(),
@@ -362,6 +393,25 @@ mod tests {
         let err = super::attach_fexit(&fd, std::path::Path::new("/bin/true"), &[])
             .expect_err("non-empty object must reject");
         assert!(matches!(err, super::AttachError::Rejected { .. }), "{err}");
+    }
+
+    #[test]
+    fn old_kernels_attach_with_the_older_command() {
+        // Linux before 5.19 answers EINVAL to LINK_CREATE for tracing
+        // programs. Only that answer leads to the older command, and its
+        // own error is the one to report.
+        let fd = || Ok(null_fd());
+        let never = || -> Result<super::OwnedFd, i32> { panic!("must not be called") };
+        assert!(super::link_or_raw_open(fd, never).is_ok());
+        assert!(super::link_or_raw_open(|| Err(libc::EINVAL), fd).is_ok());
+        assert_eq!(
+            super::link_or_raw_open(|| Err(libc::EPERM), never).err(),
+            Some(libc::EPERM)
+        );
+        assert_eq!(
+            super::link_or_raw_open(|| Err(libc::EINVAL), || Err(libc::EBUSY)).err(),
+            Some(libc::EBUSY)
+        );
     }
 
     #[test]

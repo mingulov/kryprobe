@@ -1378,20 +1378,20 @@ fn sensor_decoder_refusal_cannot_complete_old_token() {
 }
 
 #[test]
-fn sensor_decoder_refusal_production_bounds_cannot_complete_old_token() {
+fn sensor_full_table_production_bounds_cannot_complete_old_token() {
     // P4R2-N1 at the production 4096/4096/4096 bounds (sensor
-    // arm scale): the decoder still refuses the same-key reuse,
-    // and the refused submit keeps contention — A gaps loud with
-    // zero malformed records.
+    // arm scale): A's storage is reused for B while the table is
+    // full. The reuse makes room by ending the oldest requests, A
+    // among them, so B's callback completes B and never A.
     let frontend = 0xFFFF_8880_0000_9100_u64;
     let mut core = SensorCore::new(4096, 4096, 4096, 8, 8, true);
     core.ingest_records(&[
         op_submit(0xE10, 100, 0x9000, frontend, Some(0)),
         op_return(0xE10, 110, 0x9000, -libc::EINPROGRESS),
     ]);
-    // A's terminal is unavailable. Fill the outstanding table
-    // with distinct calls whose returns are not yet observed.
-    for i in 0..4096_u64 {
+    // A's terminal is unavailable. Fill the table with distinct
+    // calls whose returns are not yet observed.
+    for i in 0..4095_u64 {
         core.ingest_records(&[op_submit(
             0x20000 + 2 * i,
             120,
@@ -1400,20 +1400,26 @@ fn sensor_decoder_refusal_production_bounds_cannot_complete_old_token() {
             Some(0),
         )]);
     }
+    assert!(core.take_completed().is_empty(), "4096 requests fit");
     core.ingest_records(&[
         op_submit(0xE10, 200, 0x60000, frontend, Some(0)),
         op_return(0xE10, 210, 0x60000, -libc::EINPROGRESS),
         cb_v7(CB_CRYPTD, 0xE10, 250, 0),
     ]);
-    core.finish(5000);
     let done = core.take_completed();
-    let ledger = core
-        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
-        .unwrap();
-    assert_eq!(ledger.decode.submit_refused, 1);
-    assert_eq!(ledger.decode.bad_records, 0);
-    assert_eq!(ledger.adapter.ambiguous_keys, 1);
     let old = done.iter().find(|r| r.id == 1).expect("A completes");
     assert_eq!(old.terminal, Terminal::Unknown);
     assert_eq!(old.duration_ns, None);
+    let new = done.iter().find(|r| r.id == 4097).expect("B completes");
+    assert_eq!(new.terminal, Terminal::Callback(0));
+    assert_eq!(new.duration_ns, Some(50));
+    assert_eq!(done.len(), 64 + 1, "the oldest 1/64, and B");
+    core.finish(5000);
+    let ledger = core
+        .ledger([0; 5], [0; 2], [0; 22], Vec::new(), ctx())
+        .unwrap();
+    assert_eq!(ledger.decode.submit_refused, 0);
+    assert_eq!(ledger.decode.bad_records, 0);
+    assert_eq!(ledger.adapter.ambiguous_keys, 0);
+    assert_eq!(ledger.reducer.unfinished, 4096);
 }

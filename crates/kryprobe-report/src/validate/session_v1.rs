@@ -222,7 +222,7 @@ impl std::fmt::Display for SessionFinding {
             }
             Self::BadObservation { line, nested } => write!(
                 f,
-                "line {line}: embedded record fails payload-v1 ({nested} findings)"
+                "line {line}: embedded record fails its payload schema ({nested} findings)"
             ),
             Self::MissingReceipt => write!(f, "stream has no terminal receipt (truncated)"),
             Self::ReceiptNotLast { line } => {
@@ -494,7 +494,7 @@ impl SessionValidator {
             out.push(SessionFinding::Overlong { line: no });
             return;
         }
-        let parsed: Value = match serde_json::from_str(line) {
+        let parsed: Value = match crate::strict_json::from_slice(line.as_bytes()) {
             Ok(value) => value,
             Err(_) => {
                 out.push(SessionFinding::Unparseable { line: no });

@@ -14,6 +14,7 @@ pub(crate) mod topology_tests;
 
 const BPF_MAP_LOOKUP_ELEM: u32 = 1;
 const BPF_MAP_UPDATE_ELEM: u32 = 2;
+const BPF_MAP_DELETE_ELEM: u32 = 3;
 /// `BPF_MAP_GET_NEXT_KEY` command id (UAPI `linux/bpf.h` `bpf_cmd`).
 const BPF_MAP_GET_NEXT_KEY: u32 = 4;
 
@@ -314,6 +315,35 @@ pub fn map_update_bytes(
             stage: stage.to_owned(),
             errno: last_errno(),
         })
+    }
+}
+
+/// Delete one element. `Ok(false)` when the key is not in the map.
+pub(crate) fn map_delete(map: &OwnedFd, key: &[u8], stage: &str) -> Result<bool, MapOpsError> {
+    let mut attr = ElemAttr {
+        map_fd: map.as_raw_fd() as u32,
+        _pad: 0,
+        key: key.as_ptr() as u64,
+        value: 0,
+        flags: 0,
+    };
+    // SAFETY: attr and the key outlive the syscall, which only reads them.
+    let ret = unsafe {
+        bpf(
+            BPF_MAP_DELETE_ELEM,
+            (&raw mut attr).cast::<c_void>(),
+            size_of::<ElemAttr>() as u32,
+        )
+    };
+    if ret == 0 {
+        return Ok(true);
+    }
+    match last_errno() {
+        libc::ENOENT => Ok(false),
+        errno => Err(MapOpsError::UpdateFailed {
+            stage: stage.to_owned(),
+            errno,
+        }),
     }
 }
 

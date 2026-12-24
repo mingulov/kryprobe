@@ -94,7 +94,7 @@ fn read_validated(bytes: &[u8], allow_final: bool) -> Result<Value, String> {
             "api-return session exceeds {MAX_API_RETURN_SESSION_BYTES} bytes"
         ));
     }
-    let value: Value = serde_json::from_slice(bytes)
+    let value: Value = crate::strict_json::from_slice(bytes)
         .map_err(|_| format!("document is not valid JSON for schema '{SCHEMA_ID}'"))?;
     let final_route =
         allow_final && value.get("schema").and_then(Value::as_str) == Some(FINAL_SCHEMA_ID);

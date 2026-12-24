@@ -2,7 +2,7 @@
 """Offline mutation controls for why the native lane has an asymmetric trace."""
 import unittest
 
-from hosted import expect_directional
+from hosted import POINTS, expect_directional, expect_handshake
 
 
 def rows(a, b):
@@ -29,3 +29,15 @@ class DirectionalOracle(unittest.TestCase):
         for pair in ((0, 7), (7, 7), (0, 0), (3, 4), (4, 3), (8, 0), (7, None), (7, False)):
             with self.assertRaises(AssertionError):
                 expect_directional(rows(*pair), [7, 0])
+
+    def test_handshake_rows_must_be_exact_and_unswapped(self):
+        good = {"chacha20poly1305_encrypt": 3, "chacha20poly1305_decrypt": 3,
+                POINTS[0]: 2, POINTS[1]: 2, "blake2s_final": 40}
+        expect_handshake(good)
+        for name, wrong in [("chacha20poly1305_encrypt", 2), ("chacha20poly1305_decrypt", 4),
+                            (POINTS[0], 3), (POINTS[1], 5), ("blake2s_final", 0)]:
+            with self.assertRaises(AssertionError):
+                expect_handshake({**good, name: wrong})
+        for name in good:
+            with self.assertRaises(AssertionError):
+                expect_handshake({k: v for k, v in good.items() if k != name})

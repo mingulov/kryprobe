@@ -35,8 +35,8 @@
 //! the ring reuses [`DrainThread`], time is unprivileged `clock_gettime`.
 
 use kryprobe_abi::kcrypto_agg::{
-    KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KDROPS_SLOTS, KIDN_DROPS, KTOT_SLOTS, VAgg, fold_vagg,
-    kagg_from_bytes, kctl_from_bytes, try_fold_vagg, vagg_from_bytes,
+    KAGG_MAX_ENTRIES, KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KDROPS_SLOTS, KIDN_DROPS, KTOT_SLOTS,
+    VAgg, fold_vagg, kagg_from_bytes, kctl_from_bytes, try_fold_vagg, vagg_from_bytes,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTL_CTX_OVERFLOW, KCtxKey, VCtx, fold_vctx};
 use kryprobe_abi::{ABI_VERSION, BACKEND_KCRYPTO, EVENT_OBSERVATION, RawEventHeader};
@@ -574,11 +574,12 @@ fn read_kidn_drops(sensor: &ConfiguredKcrypto) -> Result<u8, MapOpsError> {
 const KRING_MAX_ENTRIES: u32 = 1 << 20;
 
 /// Short-lived drain budgets: deep enough that KIDN-gated record counts
-/// (at most one `IDENT` + one `OVERFLOW` per identity, 256 identities)
+/// (at most one `IDENT` + one `OVERFLOW` for each of the
+/// [`KAGG_MAX_ENTRIES`] identities)
 /// can never fill the queue behind a concurrently-draining receiver.
 const DRAIN_BUDGET: DrainConfig = DrainConfig {
     max_events_per_iter: 1024,
-    queue_depth: 1024,
+    queue_depth: 2 * KAGG_MAX_ENTRIES as u64,
     poll_timeout_ms: 10,
 };
 
@@ -643,7 +644,7 @@ fn push_ident_record(
     })?;
     // R1 drain lag: consume-time minus event-time, saturating (a
     // post-ingest clock step never underflows into a huge lag).
-    // Control records are rare (~512/lifetime), so a clock read
+    // Control records are rare (2048/lifetime), so a clock read
     // per record is affordable and exact.
     if kctl.kind == KCTL_IDENT || kctl.kind == KCTL_OVERFLOW || kctl.kind == KCTL_CTX_OVERFLOW {
         let lag = monotonic_now()?.saturating_sub(kctl.val2);
@@ -865,6 +866,43 @@ pub fn snapshot_rows_with_drain(
         monotonic_ns,
         lagmax_ns,
     })
+}
+
+/// What one interval reading needs from the aggregate maps.
+pub(crate) struct RunningTables {
+    /// Every `KAGG` row.
+    pub(crate) rows: Vec<RowBytes>,
+    /// `KAGG` has no free entry.
+    pub(crate) identity_table_full: bool,
+    /// `KTOT` calls, summed without saturation.
+    pub(crate) total_calls: u64,
+}
+
+/// Read the aggregate maps of a running or finished session.
+pub(crate) fn read_running_tables(
+    sensor: &ConfiguredKcrypto,
+) -> Result<RunningTables, MapOpsError> {
+    let rows = walk_kagg(sensor)?;
+    let missing = |stage: &str| MapOpsError::LookupFailed {
+        stage: stage.to_owned(),
+        errno: libc::EBADMSG,
+    };
+    let totals = read_ktot_checked(sensor)?.ok_or_else(|| missing("reading/total-calls"))?;
+    let total_calls = match parse_snapshot_row(totals.as_bytes()) {
+        Ok(ParsedRow::Totals { vagg }) => vagg.calls,
+        _ => return Err(missing("reading/total-calls-row")),
+    };
+    Ok(RunningTables {
+        identity_table_full: rows.len() >= KAGG_MAX_ENTRIES as usize,
+        rows,
+        total_calls,
+    })
+}
+
+/// Empty the event queue and return how many rows the algorithm table
+/// refused since the last call.
+pub(crate) fn take_overflows(drain: &DrainThread, barrier: u64) -> Result<u64, MapOpsError> {
+    drain_idents_with(drain, barrier).map(|(_, overflows, _, _)| overflows)
 }
 
 /// Read final maps and decode the joined host tail. This is a non-atomic

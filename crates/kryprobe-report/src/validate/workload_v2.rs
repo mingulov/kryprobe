@@ -12,11 +12,11 @@
 //! detection, mirroring event-v0. Findings never echo untrusted input
 //! bytes (positions such as `contexts[3]` are safe and included).
 
+use crate::workload::{decode_evidence, decode_execution_kind, decode_identity};
 use kryprobe_core::workload::{
-    AttributionEvidence, AttributionStatus, ContainerRef, ContextIdentity, ExecutionKind,
-    MAX_REPORT_V2_BYTES, MAX_STRING_FIELD_BYTES, MAX_V2_CONTEXT_ROWS, MAX_V2_DICTIONARY_ENTRIES,
-    PodRef, Relationship, ScopeDecision, ValidityInterval, WorkloadIdentity, WorkloadOrigin,
-    decide_workload_scope,
+    AttributionEvidence, AttributionStatus, ContextIdentity, MAX_REPORT_V2_BYTES,
+    MAX_STRING_FIELD_BYTES, MAX_V2_CONTEXT_ROWS, MAX_V2_DICTIONARY_ENTRIES, Relationship,
+    ScopeDecision, ValidityInterval, WorkloadIdentity, WorkloadOrigin, decide_workload_scope,
 };
 use serde_json::Value;
 
@@ -140,7 +140,7 @@ pub fn validate_bytes(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > MAX_REPORT_V2_BYTES {
         return Err(format!("report exceeds {MAX_REPORT_V2_BYTES} bytes"));
     }
-    let value: Value = serde_json::from_slice(bytes)
+    let value: Value = crate::strict_json::from_slice(bytes)
         .map_err(|_| format!("report is not valid JSON for schema '{SCHEMA_ID}'"))?;
     let findings = validate_workload_v2(&value);
     if findings.is_empty() {
@@ -1289,9 +1289,9 @@ fn validate_combinations(obj: &serde_json::Map<String, Value>, findings: &mut Ve
 }
 
 /// One context row decoded to the shared core types for invariant
-/// checks. The decoders mirror the codec's (same defaults: absent
-/// workload is [`WorkloadIdentity::none`], absent attribution is the
-/// unresolved hook-context default); shapes run before combinations,
+/// checks, through the report codec's field decoders (same defaults:
+/// absent workload is [`WorkloadIdentity::none`], absent attribution is
+/// the unresolved hook-context default); shapes run before combinations,
 /// so conversion is total in practice and `None` only skips.
 struct TypedRow {
     context: ContextIdentity,
@@ -1300,129 +1300,8 @@ struct TypedRow {
     evidence: AttributionEvidence,
 }
 
-fn typed_execution_kind(value: Option<&Value>) -> Option<ExecutionKind> {
-    match value?.as_str()? {
-        "proc" => Some(ExecutionKind::Proc),
-        "kthread" => Some(ExecutionKind::Kthread),
-        "softirq" => Some(ExecutionKind::Softirq),
-        "unknown" => Some(ExecutionKind::Unknown),
-        _ => None,
-    }
-}
-
 fn typed_small(value: Option<&Value>) -> Option<u32> {
     u32::try_from(value?.as_u64()?).ok()
-}
-
-fn typed_relationship(value: Option<&Value>) -> Option<Relationship> {
-    match value?.as_str()? {
-        "hook_context" => Some(Relationship::HookContext),
-        "submitter" => Some(Relationship::Submitter),
-        "completion_context" => Some(Relationship::CompletionContext),
-        "workload_origin" => Some(Relationship::WorkloadOrigin),
-        "consumer" => Some(Relationship::Consumer),
-        _ => None,
-    }
-}
-
-fn typed_origin(value: Option<&Value>) -> Option<WorkloadOrigin> {
-    match value?.as_str()? {
-        "kernel_capture" => Some(WorkloadOrigin::KernelCapture),
-        "operator_metadata_file" => Some(WorkloadOrigin::OperatorMetadataFile),
-        "runtime_adapter" => Some(WorkloadOrigin::RuntimeAdapter),
-        "host_proc" => Some(WorkloadOrigin::HostProc),
-        "unknown" => Some(WorkloadOrigin::Unknown),
-        _ => None,
-    }
-}
-
-fn typed_status(value: Option<&Value>) -> Option<AttributionStatus> {
-    match value?.as_str()? {
-        "verified" => Some(AttributionStatus::Verified),
-        "asserted" => Some(AttributionStatus::Asserted),
-        "unresolved" => Some(AttributionStatus::Unresolved),
-        "ambiguous" => Some(AttributionStatus::Ambiguous),
-        "stale" => Some(AttributionStatus::Stale),
-        "unsupported" => Some(AttributionStatus::Unsupported),
-        _ => None,
-    }
-}
-
-fn typed_container(obj: &serde_json::Map<String, Value>) -> Option<ContainerRef> {
-    Some(ContainerRef {
-        runtime: obj.get("runtime")?.as_str()?.to_string(),
-        id: obj.get("id")?.as_str()?.to_string(),
-        lifetime: obj
-            .get("lifetime")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-    })
-}
-
-fn typed_identity(workload: Option<&Value>) -> Option<WorkloadIdentity> {
-    let workload = match workload {
-        None => return Some(WorkloadIdentity::none()),
-        Some(value) => value.as_object()?,
-    };
-    let container = match workload.get("container") {
-        None => None,
-        Some(value) => Some(typed_container(value.as_object()?)?),
-    };
-    let pod = match workload.get("pod") {
-        None => None,
-        Some(value) => {
-            let pod = value.as_object()?;
-            Some(PodRef {
-                cluster: pod.get("cluster")?.as_str()?.to_string(),
-                uid: pod.get("uid")?.as_str()?.to_string(),
-                name: pod.get("name")?.as_str()?.to_string(),
-                namespace: pod.get("namespace")?.as_str()?.to_string(),
-            })
-        }
-    };
-    let ancestor = match workload.get("ancestor_container") {
-        None => None,
-        Some(value) => Some(typed_container(value.as_object()?)?),
-    };
-    Some(WorkloadIdentity {
-        container,
-        pod,
-        cluster: workload
-            .get("cluster")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        node: workload
-            .get("node")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        ancestor_container: ancestor,
-    })
-}
-
-fn typed_evidence(attribution: Option<&Value>) -> Option<AttributionEvidence> {
-    let attribution = match attribution {
-        None => {
-            return Some(AttributionEvidence::unresolved(Relationship::HookContext));
-        }
-        Some(value) => value.as_object()?,
-    };
-    let validity = match attribution.get("validity") {
-        None => None,
-        Some(window) => {
-            let window = window.as_object()?;
-            Some(ValidityInterval::monotonic(
-                parse_digit(window.get("start_ns")?)?,
-                parse_digit(window.get("end_ns")?)?,
-            ))
-        }
-    };
-    Some(AttributionEvidence {
-        relationship: typed_relationship(attribution.get("relationship"))?,
-        method: attribution.get("method")?.as_str()?.to_string(),
-        source: typed_origin(attribution.get("source"))?,
-        status: typed_status(attribution.get("status"))?,
-        validity,
-    })
 }
 
 fn typed_row(row: &serde_json::Map<String, Value>) -> Option<TypedRow> {
@@ -1433,11 +1312,17 @@ fn typed_row(row: &serde_json::Map<String, Value>) -> Option<TypedRow> {
             typed_small(row.get("tgid"))?,
             typed_small(row.get("uid"))?,
             parse_digit(row.get("start_ns")?)?,
-            typed_execution_kind(row.get("execution_kind"))?,
+            decode_execution_kind(row.get("execution_kind"))?,
         ),
         calls: parse_digit(row.get("calls")?)?,
-        identity: typed_identity(row.get("workload"))?,
-        evidence: typed_evidence(row.get("attribution"))?,
+        identity: match row.get("workload") {
+            None => WorkloadIdentity::none(),
+            Some(value) => decode_identity(value)?,
+        },
+        evidence: match row.get("attribution") {
+            None => AttributionEvidence::unresolved(Relationship::HookContext),
+            Some(value) => decode_evidence(value)?,
+        },
     })
 }
 

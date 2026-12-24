@@ -5,7 +5,9 @@
 
 | Version | Status |
 |---|---|
-| 0.5.1 | Current published release; security reports are triaged. No fix-time guarantee is promised. |
+| 0.7.0 | Current release; security reports are triaged. No fix-time guarantee is promised. |
+| 0.6.0 | Prior published release; security reports are triaged. No fix-time guarantee is promised. |
+| 0.5.1 | Prior published release; security reports are triaged. No fix-time guarantee is promised. |
 | 0.5.0 | Prior published release; security reports are triaged. No fix-time guarantee is promised. |
 | 0.4.0 | Tagged, no published assets; security reports are triaged. No fix-time guarantee is promised. |
 | 0.3.0 | Tagged, no published assets; security reports are triaged. No fix-time guarantee is promised. |
@@ -31,8 +33,8 @@ layout is not repaired from embedded bytes; elevated loaders do not accept
 environment or working-directory paths.
 
 The opt-in `library-counts --system` command is a separate load path. The
-trusted CLI constructs a fixed count-only instruction sequence for two
-specific kernel-library entries; this sequence comes from the executable,
+trusted CLI constructs a fixed count-only instruction sequence for the
+kernel-library functions of a fixed list (two, or all with `--all`); this sequence comes from the executable,
 not from either pinned sensor object. The kernel still must accept the
 program and its attachment to a typed target. There is no user-supplied
 bytecode, symbol or program path, and the counter reads no function

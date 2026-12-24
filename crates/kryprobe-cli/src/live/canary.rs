@@ -31,8 +31,8 @@
 //!   expected: u64,                // canary_expected = 32
 //!   family: "ahash", op: "digest" | "final", alg: "sha256",
 //!   attached_points, expected_points, digest_link,  // attach coverage
-//!   families_darkened: u64,       // layout-darkened families (I3a:
-//!                                 // attached/expected/darkened are the
+//!   gaps: AttachGaps,             // what this kernel lacks (I3a:
+//!                                 // attached/expected/gaps are the
 //!                                 // COMPLETE session-assembly inputs —
 //!                                 // P2B recomputes attach_coverage
 //!                                 // verbatim, incl. on refusals)
@@ -93,11 +93,11 @@
 //!
 //! Live needs proven-complete attachment (P2A-fix2 I3a — session/v1
 //! refuses live with partial/unavailable coverage): beyond the R7
-//! digest link, the gate requires zero layout-darkened families and
-//! `attached_points == expected_points` (the session assembly's own
-//! completeness rule, verbatim), refusing R7 pre-issuance otherwise.
-//! Missing/drifted hooks never validated here, so — like the assembly —
-//! they stay out of `expected` without forcing a refusal.
+//! digest link, the gate requires that the kernel offers every core hook
+//! and family, and `attached_points == expected_points` (the session
+//! assembly's own completeness rule, verbatim), refusing R7 pre-issuance
+//! otherwise. Missing or drifted route hooks stay out of `expected`
+//! without forcing a refusal, like in the assembly.
 //!
 //! P2B-NOTES (xreview round 1 — F2/F10 resolved in P2B, F1/F3 in the
 //! terminal reconcile):
@@ -131,7 +131,7 @@ use kryprobe_abi::kcrypto_agg::{
     KFAM_AHASH, KFAM_ANY, KFAM_SHASH, KOP_ALLOC, KOP_DESTROY, KOP_DIGEST, KOP_FINAL, KRES_OK, kh_of,
 };
 use kryprobe_privilege::btf_resolve::{
-    AttachOutcome, ConfiguredPoint, CoreFamily, HookCoverage, core_symbol_for_program,
+    AttachGaps, AttachOutcome, ConfiguredPoint, CoreFamily, HookCoverage, core_symbol_for_program,
 };
 use kryprobe_privilege::canary::{CANARY_ALG, CANARY_OPS, CanaryError, CanaryTruth};
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns};
@@ -236,7 +236,7 @@ impl ReadinessProgress {
         }
         self.open = Some((state, now_ns));
         if self.emit {
-            eprintln!("kryprobe: readiness state={state}");
+            kryprobe_privilege::note!("kryprobe: readiness state={state}");
         }
     }
 
@@ -283,11 +283,11 @@ pub struct CanaryReceipt {
     pub expected_points: usize,
     /// Attach coverage: the R7 digest-link gate passed.
     pub digest_link: bool,
-    /// Attach coverage: layout-darkened families at gate time (I3a —
-    /// with `attached_points`/`expected_points` these are the COMPLETE
+    /// Attach coverage: what this kernel does not offer (I3a — with
+    /// `attached_points`/`expected_points` these are the COMPLETE
     /// session-assembly inputs, so P2B recomputes `attach_coverage`
     /// verbatim, including on refusals, which carry no `LiveOutcome`).
-    pub families_darkened: u64,
+    pub gaps: AttachGaps,
     /// Monotonic ns at the first full-judge pass (tick-batched §5.5
     /// evaluation); `None` on every refusal (no live declaration).
     pub live_since_ns: Option<u64>,
@@ -408,21 +408,21 @@ fn live_line(receipt: &CanaryReceipt) -> Option<String> {
 /// Emits the live terminal line (human stderr, P2D owns render).
 pub fn emit_live(receipt: &CanaryReceipt) {
     if let Some(line) = live_line(receipt) {
-        eprintln!("{line}");
+        kryprobe_privilege::note!("{line}");
     }
 }
 
 /// Emits the refusal terminal line (spike UX: stderr `not live: …`).
 pub fn emit_not_live(receipt: &CanaryReceipt) {
     if let Some(reason) = &receipt.failure_reason {
-        eprintln!("kryprobe: not live: {reason}");
+        kryprobe_privilege::note!("kryprobe: not live: {reason}");
     }
 }
 
 /// Emits the stopped-before-decision line (not a refusal — the gate never
 /// decided, so no `failure_reason` vocabulary applies).
 pub fn emit_stopped() {
-    eprintln!(
+    kryprobe_privilege::note!(
         "kryprobe: readiness: session stopped before the canary decided (no live declaration)"
     );
 }
@@ -452,8 +452,8 @@ impl AttachBucket {
 }
 
 /// Pre-issuance attach-coverage gate (P2A-fix2 I3a): live requires the
-/// session assembly's own completeness rule — zero layout-darkened
-/// families and `attached == expected` — because session/v1 (and its
+/// session assembly's own completeness rule — no [`AttachGaps`]
+/// and `attached == expected` — because session/v1 (and its
 /// validator) refuses live with partial/unavailable coverage. Runs
 /// AFTER the digest-link check (digest causes keep `hook=digest`);
 /// returns the R7 reason when short, `None` when complete. Pure over
@@ -483,6 +483,19 @@ fn coverage_shortfall_reason(
         return Some(format!(
             "canary_attach_shortfall:hook={},bucket=darkened",
             darken.family.display()
+        ));
+    }
+    // `doctor` calls such a kernel degraded too. Route hooks may differ.
+    let core = &coverage.core;
+    let unavailable = core.missing.first().map(|hook| (hook, "missing"));
+    let drifted = || {
+        core.incompatible
+            .first()
+            .map(|d| (&d.symbol, "incompatible"))
+    };
+    if let Some((hook, bucket)) = unavailable.or_else(drifted) {
+        return Some(format!(
+            "canary_attach_shortfall:hook={hook},bucket={bucket}"
         ));
     }
     if attached_points == expected_points {
@@ -1043,8 +1056,8 @@ fn tally_for_route(sample: &CanarySample, own_tgid: u32, route: CompletionRoute)
 ///    (`KWHO` insert loss is flagged directly — `who_drops` → R6 —
 ///    never silent; pre-`KTOT` skips remove the row from who as well,
 ///    so they surface as undercount, never false live.)
-/// 3. The residual is FOREIGN silent spills (257+ distinct identities
-///    filling both maps while ours stays intact): live is then emitted
+/// 3. The residual is FOREIGN silent spills (more distinct identities
+///    than rows, filling both maps while ours stays intact): live is then emitted
 ///    over a nonzero true gap, violating §5(d)-as-written. That is the
 ///    amended evaluation point, not a shipped hole: the loss is
 ///    terminally visible (sticky counters + gap) and fails the session
@@ -1217,7 +1230,7 @@ fn build_receipt(
         attached_points: inputs.attached_points,
         expected_points: inputs.expected_points,
         digest_link,
-        families_darkened: inputs.coverage.darkened.len() as u64,
+        gaps: inputs.coverage.gaps(),
         live_since_ns,
         failure_reason,
         foreign_error_rows: evidence.foreign_error_rows,
@@ -1755,7 +1768,7 @@ mod tests {
         KCTX_PROC, KFAM_SHASH, KFAM_SK, KOP_DEC, KOP_ENC, KRES_ERR, KWhoKey, VWho,
     };
     use kryprobe_privilege::bpfloader::PointStatus;
-    use kryprobe_privilege::btf_resolve::{BtfError, CoreDrift, FamilyDarken};
+    use kryprobe_privilege::btf_resolve::{BtfError, CoreDrift, FamilyDarken, RouteDrift};
     use kryprobe_privilege::kcrypto_snapshot::{RowBytes, SnapshotRows, TotalsBytes};
 
     const OWN: u32 = 4242;
@@ -1778,7 +1791,7 @@ mod tests {
             attached_points: 9,
             expected_points: 9,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             live_since_ns: Some(5_000),
             failure_reason: None,
             foreign_error_rows: 0,
@@ -2576,7 +2589,7 @@ mod tests {
         assert!(receipt.digest_link);
         assert_eq!(receipt.attached_points, 18);
         assert_eq!(receipt.expected_points, 18);
-        assert_eq!(receipt.families_darkened, 0);
+        assert_eq!(receipt.gaps.families_darkened, 0);
         let live_since = receipt.live_since_ns.expect("live_since set");
         assert!(live_since > 0);
         assert_eq!(receipt.failure_reason, None);
@@ -3526,6 +3539,35 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_core_hook_is_a_coverage_shortfall() {
+        // `doctor` calls such a kernel degraded (RHEL 8: no function to
+        // hook for ciphers), and a live session needs complete coverage.
+        let points = [digest_point_attached()];
+        let mut coverage = coverage_validated();
+        assert_eq!(coverage_shortfall_reason(&points, &coverage, 1, 1), None);
+        coverage.core.incompatible.push(CoreDrift {
+            symbol: "crypto_aead_encrypt".to_owned(),
+            reason: "test".to_owned(),
+        });
+        assert_eq!(
+            coverage_shortfall_reason(&points, &coverage, 1, 1).as_deref(),
+            Some("canary_attach_shortfall:hook=crypto_aead_encrypt,bucket=incompatible")
+        );
+        coverage
+            .core
+            .missing
+            .push("crypto_skcipher_encrypt".to_owned());
+        assert_eq!(
+            coverage_shortfall_reason(&points, &coverage, 1, 1).as_deref(),
+            Some("canary_attach_shortfall:hook=crypto_skcipher_encrypt,bucket=missing")
+        );
+        // Route hooks differ between kernels; that is no shortfall.
+        let mut coverage = coverage_validated();
+        coverage.route.missing.push("crypto_ahash_init".to_owned());
+        assert_eq!(coverage_shortfall_reason(&points, &coverage, 1, 1), None);
+    }
+
+    #[test]
     fn coverage_darkened_family_refuses_pre_issuance() {
         // I3a: digest link fine, but a non-digest family darkened — live
         // would hand P2B a partial-coverage receipt, so the gate refuses
@@ -3577,7 +3619,7 @@ mod tests {
                     receipt.failure_reason.as_deref(),
                     Some("canary_attach_shortfall:hook=shash,bucket=darkened")
                 );
-                assert_eq!(receipt.families_darkened, 1);
+                assert_eq!(receipt.gaps.families_darkened, 1);
                 assert_eq!(receipt.attached_points, 18);
                 assert_eq!(receipt.expected_points, 18);
                 assert!(receipt.digest_link);
@@ -3618,19 +3660,16 @@ mod tests {
     }
 
     #[test]
-    fn coverage_counts_agree_with_missing_hooks_stays_live() {
-        // I3a guard against over-strictness: hooks that never validated
-        // (missing/drifted — ordinary per-kernel variation) stay out of
-        // `expected` without forcing a refusal — like the assembly.
+    fn coverage_counts_agree_with_missing_route_hooks_stays_live() {
+        // I3a guard against over-strictness: route hooks that never
+        // validated (missing/drifted — ordinary per-kernel variation) stay
+        // out of `expected` without forcing a refusal — like the assembly.
         let (snap, who) = live_script(CANARY_OPS, 0);
         let mut harness = GateHarness::new(ScriptSensor::steady(snap, who), ok_issuer());
-        harness
-            .coverage
-            .core
-            .missing
-            .push("crypto_skcipher_decrypt".to_owned());
-        harness.coverage.core.incompatible.push(CoreDrift {
-            symbol: "crypto_aead_encrypt".to_owned(),
+        let route = &mut harness.coverage.route;
+        route.missing.push("crypto_ahash_init".to_owned());
+        route.incompatible.push(RouteDrift {
+            symbol: "crypto_shash_update".to_owned(),
             reason: "prototype drift".to_owned(),
         });
         let outcome = harness.run().expect("gate runs");
@@ -3957,7 +3996,7 @@ mod tests {
             attached_points: 18,
             expected_points: 18,
             digest_link: true,
-            families_darkened: 0,
+            gaps: AttachGaps::default(),
             live_since_ns: None,
             failure_reason: Some("canary_undercount:seen=31,expected=32".to_owned()),
             foreign_error_rows: 0,

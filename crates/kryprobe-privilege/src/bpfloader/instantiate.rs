@@ -21,12 +21,13 @@ use crate::bpfloader::{
 use crate::btf_resolve::resolve_kfunc_ids;
 use crate::fd::OwnedFd;
 use crate::kcrypto_lifecycle::profile::{missing_required_points, required_gate_error};
-use crate::probe::bpf_sys::{BPF_OBJ_PIN, bpf, fd_or_errno, last_errno};
+use crate::probe::bpf_sys::{BPF_OBJ_PIN, bpf, fd_or_errno, last_errno, load_prog_fd};
 use core::ffi::{c_long, c_void};
 use std::ffi::CString;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 1 MiB verifier-log capture buffer.
 const LOG_CAP: usize = 1 << 20;
@@ -254,15 +255,25 @@ pub fn load_kcrypto_sized(
     let mut progs: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.programs.len());
     let mut statuses: Vec<PointStatus> = Vec::with_capacity(parsed.programs.len());
     let mut first_err: Option<LoaderError> = None;
-    for (prog, insns) in parsed.programs.iter().zip(streams.iter()) {
+    let attempts = in_parallel(parsed.programs.len(), |index| {
+        let prog = &parsed.programs[index];
         let symbol = prog.section.strip_prefix("fexit/").unwrap_or_default();
-        let Some((_, id)) = attach_ids.iter().find(|(name, _)| name == symbol) else {
+        let (_, id) = attach_ids.iter().find(|(name, _)| name == symbol)?;
+        Some(load_fexit_program(
+            &prog.name,
+            &streams[index],
+            *id,
+            token_fd,
+        ))
+    });
+    for (prog, attempt) in parsed.programs.iter().zip(attempts) {
+        let Some(result) = attempt else {
             statuses.push(PointStatus::Missing {
                 name: prog.name.clone(),
             });
             continue;
         };
-        match load_fexit_program(&prog.name, insns, *id, token_fd) {
+        match result {
             Ok(fd) => {
                 statuses.push(PointStatus::Loaded {
                     name: prog.name.clone(),
@@ -454,70 +465,62 @@ pub fn load_lifecycle(
     let mut progs: Vec<(String, OwnedFd)> = Vec::with_capacity(parsed.programs.len());
     let mut statuses: Vec<PointStatus> = Vec::with_capacity(parsed.programs.len());
     let mut load_errors: Vec<(String, LoaderError)> = Vec::new();
-    for (prog, insns) in parsed.programs.iter().zip(streams.iter()) {
-        // P4 callback arm: ready sites load with module BTF id +
-        // obj fd; refused sites record `Unsupported` with the
-        // resolve detail; unlisted (absent) sites record
-        // `Missing` — none of them gates (the required gate
-        // below checks required sites only).
-        if prog.section.starts_with("fentry/") {
-            match callbacks.iter().find(|c| match c {
-                CallbackLoad::Ready { section, .. } | CallbackLoad::Refused { section, .. } => {
-                    section == &prog.section
-                }
-            }) {
-                Some(CallbackLoad::Ready {
-                    func_id, obj_fd, ..
-                }) => match load_fentry_program(&prog.name, insns, *func_id, *obj_fd, token_fd) {
-                    Ok(fd) => {
-                        statuses.push(PointStatus::Loaded {
-                            name: prog.section.clone(),
-                        });
-                        progs.push((prog.section.clone(), fd));
-                    }
-                    Err(err) => {
-                        statuses.push(PointStatus::Unsupported {
-                            name: prog.section.clone(),
-                            detail: short_detail(&err),
-                        });
-                        load_errors.push((prog.section.clone(), err));
-                    }
-                },
-                Some(CallbackLoad::Refused { detail, .. }) => {
-                    statuses.push(PointStatus::Unsupported {
-                        name: prog.section.clone(),
-                        detail: detail.clone(),
-                    });
-                }
-                None => statuses.push(PointStatus::Missing {
-                    name: prog.section.clone(),
-                }),
+    // P4 callbacks: ready sites load with module BTF id + obj fd; refused
+    // sites record `Unsupported` with the resolve detail; unlisted (absent)
+    // sites record `Missing`. None of them gates (the required gate below
+    // checks required sites only).
+    let callback = |wanted: &str| {
+        callbacks.iter().find(|c| match c {
+            CallbackLoad::Ready { section, .. } | CallbackLoad::Refused { section, .. } => {
+                section == wanted
             }
-            continue;
+        })
+    };
+    let attempts = in_parallel(parsed.programs.len(), |index| {
+        let prog = &parsed.programs[index];
+        let insns = &streams[index];
+        if prog.section.starts_with("fentry/") {
+            let Some(CallbackLoad::Ready {
+                func_id, obj_fd, ..
+            }) = callback(&prog.section)
+            else {
+                return None;
+            };
+            return Some(load_fentry_program(
+                &prog.name, insns, *func_id, *obj_fd, token_fd,
+            ));
         }
         let symbol = prog.section.strip_prefix("fsession/").unwrap_or_default();
-        let id = attach_ids.iter().find(|(name, _)| name == symbol);
-        let attach_type = attach_type_for_section(&prog.section);
-        match (id, attach_type) {
-            (Some((_, id)), Some(attach_type)) => {
-                match load_tracing_program(&prog.name, insns, *id, attach_type, token_fd) {
-                    Ok(fd) => {
-                        statuses.push(PointStatus::Loaded {
-                            name: prog.section.clone(),
-                        });
-                        progs.push((prog.section.clone(), fd));
-                    }
-                    Err(err) => {
-                        statuses.push(PointStatus::Unsupported {
-                            name: prog.section.clone(),
-                            detail: short_detail(&err),
-                        });
-                        load_errors.push((prog.section.clone(), err));
-                    }
-                }
+        let (_, id) = attach_ids.iter().find(|(name, _)| name == symbol)?;
+        let attach_type = attach_type_for_section(&prog.section)?;
+        Some(load_tracing_program(
+            &prog.name,
+            insns,
+            *id,
+            attach_type,
+            token_fd,
+        ))
+    });
+    for (prog, attempt) in parsed.programs.iter().zip(attempts) {
+        let name = prog.section.clone();
+        match attempt {
+            Some(Ok(fd)) => {
+                statuses.push(PointStatus::Loaded { name: name.clone() });
+                progs.push((name, fd));
             }
-            _ => statuses.push(PointStatus::Missing {
-                name: prog.section.clone(),
+            Some(Err(err)) => {
+                statuses.push(PointStatus::Unsupported {
+                    name: name.clone(),
+                    detail: short_detail(&err),
+                });
+                load_errors.push((name, err));
+            }
+            None => statuses.push(match callback(&name) {
+                Some(CallbackLoad::Refused { detail, .. }) => PointStatus::Unsupported {
+                    name,
+                    detail: detail.clone(),
+                },
+                _ => PointStatus::Missing { name },
             }),
         }
     }
@@ -560,6 +563,71 @@ pub fn load_lifecycle(
     ))
 }
 
+/// Most threads that load programs at once. The kernel checks each program
+/// for a good part of a second, and needs several MiB while it does.
+const LOAD_THREADS: usize = 4;
+
+/// Runs `work` for `0..count` on a few threads; the results are in order.
+/// The calling thread takes part, so this also works when no thread can be
+/// started.
+fn in_parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                return done;
+            }
+            done.push((index, work(index)));
+        }
+    };
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let helpers = cpus.min(LOAD_THREADS).min(count).saturating_sub(1);
+    let mut done = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..helpers)
+            .map_while(|_| {
+                let name = "kryprobe-load".to_owned();
+                std::thread::Builder::new()
+                    .name(name)
+                    .spawn_scoped(scope, run)
+                    .ok()
+            })
+            .collect();
+        let mut done = run();
+        for thread in threads {
+            match thread.join() {
+                Ok(part) => done.extend(part),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Loads a program, and repeats a refused load to learn the reason. With a
+/// log the verifier writes out every instruction it visits, which takes most
+/// of the time of a load, so a load that succeeds must not ask for one. The
+/// error is that of the first load: the second can also fail because the log
+/// is longer than the buffer.
+fn load_or_explain(
+    name: &str,
+    mut load: impl FnMut(&mut [u8]) -> c_long,
+) -> Result<OwnedFd, LoaderError> {
+    let errno = match load_prog_fd(|| load(&mut [])) {
+        Ok(fd) => return Ok(fd),
+        Err(errno) => errno,
+    };
+    let mut log = vec![0u8; LOG_CAP];
+    load_prog_fd(|| load(&mut log)).map_err(|_| LoaderError::LoadFailed {
+        stage: name.to_owned(),
+        errno,
+        log: log_tail(&log),
+    })
+}
+
 /// Load one lifecycle callback program (P4): `fentry/` sections
 /// ride [`prog_load_fentry_raw`] with the module BTF id + object fd.
 /// A refused load records `Unsupported` at the call site (never
@@ -577,24 +645,17 @@ fn load_fentry_program(
         });
     }
     let bytes = insns_to_bytes(insns);
-    let mut log = vec![0u8; LOG_CAP];
-    let ret = prog_load_fentry_raw(
-        name,
-        &bytes,
-        insns.len() as u32,
-        attach_btf_id,
-        attach_btf_obj_fd,
-        &mut log,
-        token_fd,
-    );
-    match fd_or_errno(ret) {
-        Ok(fd) => Ok(fd),
-        Err(errno) => Err(LoaderError::LoadFailed {
-            stage: name.to_owned(),
-            errno,
-            log: log_tail(&log),
-        }),
-    }
+    load_or_explain(name, |log| {
+        prog_load_fentry_raw(
+            name,
+            &bytes,
+            insns.len() as u32,
+            attach_btf_id,
+            attach_btf_obj_fd,
+            log,
+            token_fd,
+        )
+    })
 }
 
 /// Load one lifecycle session program (T06 W8): `FSESSION` sections
@@ -620,23 +681,24 @@ fn load_tracing_program(
         });
     }
     let bytes = insns_to_bytes(insns);
-    let mut log = vec![0u8; LOG_CAP];
-    let ret = prog_load_fsession_raw(
-        name,
-        &bytes,
-        insns.len() as u32,
-        attach_btf_id,
-        &mut log,
-        token_fd,
-    );
-    match fd_or_errno(ret) {
-        Ok(fd) => Ok(fd),
-        Err(errno) => Err(LoaderError::LoadFailed {
-            stage: name.to_owned(),
+    load_or_explain(name, |log| {
+        prog_load_fsession_raw(
+            name,
+            &bytes,
+            insns.len() as u32,
+            attach_btf_id,
+            log,
+            token_fd,
+        )
+    })
+    .map_err(|err| match err {
+        LoaderError::LoadFailed { stage, errno, log } => LoaderError::LoadFailed {
+            stage,
             errno,
-            log: fsession_einval_hint(errno, log_tail(&log)),
-        }),
-    }
+            log: fsession_einval_hint(errno, log),
+        },
+        other => other,
+    })
 }
 
 /// EINVAL hint for fsession loads (W8 floor story, guest-proven):
@@ -678,23 +740,16 @@ fn load_fexit_program(
         });
     }
     let bytes = insns_to_bytes(insns);
-    let mut log = vec![0u8; LOG_CAP];
-    let ret = prog_load_fexit_raw(
-        name,
-        &bytes,
-        insns.len() as u32,
-        attach_btf_id,
-        &mut log,
-        token_fd,
-    );
-    match fd_or_errno(ret) {
-        Ok(fd) => Ok(fd),
-        Err(errno) => Err(LoaderError::LoadFailed {
-            stage: name.to_owned(),
-            errno,
-            log: log_tail(&log),
-        }),
-    }
+    load_or_explain(name, |log| {
+        prog_load_fexit_raw(
+            name,
+            &bytes,
+            insns.len() as u32,
+            attach_btf_id,
+            log,
+            token_fd,
+        )
+    })
 }
 
 /// Pin-name gate (R3 — `evidence/k0/P1-attach-matrix.txt`): bpffs
@@ -773,8 +828,8 @@ fn load_program(
     }
     let bytes = insns_to_bytes(insns);
     let mut log = vec![0u8; LOG_CAP];
-    let ret = prog_load_raw(name, &bytes, insns.len() as u32, &mut log, token);
-    match fd_or_errno(ret) {
+    let loaded = load_prog_fd(|| prog_load_raw(name, &bytes, insns.len() as u32, &mut log, token));
+    match loaded {
         Ok(fd) => Ok(fd),
         Err(errno) => Err(LoaderError::LoadFailed {
             stage: name.to_owned(),
@@ -794,8 +849,56 @@ fn log_tail(log: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_pin_name, fsession_einval_hint, load_kcrypto, load_lifecycle};
+    use super::{
+        LOG_CAP, check_pin_name, fsession_einval_hint, in_parallel, load_kcrypto, load_lifecycle,
+        load_or_explain,
+    };
     use crate::bpfloader::LoaderError;
+
+    #[test]
+    fn parallel_results_keep_their_order() {
+        assert_eq!(in_parallel(0, |index| index), Vec::<usize>::new());
+        let results = in_parallel(50, |index| {
+            // Later work finishes first.
+            std::thread::sleep(std::time::Duration::from_micros(50 - index as u64));
+            index * 2
+        });
+        assert_eq!(results, (0..50).map(|index| index * 2).collect::<Vec<_>>());
+    }
+
+    /// The log costs more than half of the time of a load.
+    #[test]
+    fn only_a_refused_load_is_repeated_with_a_log() {
+        let mut sizes = Vec::new();
+        let loaded = load_or_explain("good", |log| {
+            sizes.push(log.len());
+            // SAFETY: a fresh descriptor for the loader to own.
+            unsafe { libc::dup(2) }.into()
+        });
+        assert!(loaded.is_ok());
+        assert_eq!(sizes, [0]);
+
+        let mut sizes = Vec::new();
+        let refused = load_or_explain("bad", |log| {
+            sizes.push(log.len());
+            if let Some(start) = log.get_mut(..7) {
+                start.copy_from_slice(b"because");
+            }
+            if log.is_empty() {
+                // SAFETY: never a valid descriptor; sets errno to EBADF.
+                unsafe { libc::close(-1) }.into()
+            } else {
+                // SAFETY: refused before anything is read; sets EINVAL.
+                unsafe { libc::fcntl(2, -1) }.into()
+            }
+        });
+        assert_eq!(sizes, [0, LOG_CAP]);
+        assert!(
+            matches!(&refused, Err(LoaderError::LoadFailed { stage, errno: libc::EBADF, log })
+                if stage == "bad" && log == "because"),
+            "{refused:?}"
+        );
+    }
 
     #[test]
     fn delegated_profile_loads_check_pins_before_parsing_or_syscalls() {

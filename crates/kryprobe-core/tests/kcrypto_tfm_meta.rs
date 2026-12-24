@@ -1,126 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! P1/P4 transform-evidence decisions (v0.5.0 Phase 1, Task A):
-//! FIPS-bit validation, setkey-presence transitions, and the
+//! the kernel's FIPS mark, setkey-presence transitions, and the
 //! known-vs-unknown flags distinction. Pure host decisions — the
 //! BPF-side twins are pinned in `kryprobe-bpf-shared`.
 
-use kryprobe_core::kcrypto::{
-    FipsComplianceBit, FipsProofError, PINNED_FIPS_BITS, PinnedFipsBit, SetkeyPresence,
-    TfmFlagsState, TfmMeta, TfmUnknownReason, kernel_family_of, prove_fips_bit,
-};
+use kryprobe_core::kcrypto::{SetkeyPresence, TfmFlagsState, TfmMeta, TfmUnknownReason};
 
 #[test]
-fn fips_bit_refuses_zero_and_multibit_values() {
-    assert!(FipsComplianceBit::validate(0).is_err());
-    assert!(FipsComplianceBit::validate(0b11).is_err());
-    assert!(FipsComplianceBit::validate(0x0000_00f0).is_err());
-    assert!(FipsComplianceBit::validate(u32::MAX).is_err());
-}
-
-#[test]
-fn fips_bit_accepts_single_bits_and_applies() {
-    for bit in [1u32, 0x20, 0x8000, 0x8000_0000] {
-        let validated = FipsComplianceBit::validate(bit).expect("single bit validates");
-        assert_eq!(validated.get(), bit);
-        assert!(validated.applies(bit));
-        assert!(validated.applies(bit | 0x1));
-        assert!(!validated.applies(0));
-        assert!(!validated.applies(bit.wrapping_sub(1) & !bit | (bit >> 1)));
-    }
-}
-
-#[test]
-fn fips_proof_accepts_only_the_pinned_bit_for_the_running_family() {
-    // G3: env/shape alone never proves — the candidate must equal
-    // the pinned bit for the running kernel family.
-    let table = [PinnedFipsBit {
-        kernel_family: "6.12",
-        bit: 0x20,
-        source: "test fixture (kernel headers, 6.12)",
-    }];
-    let proven = prove_fips_bit("6.12.0-243.el10.x86_64", 0x20, &table).expect("pinned match");
-    assert!(proven.applies(0x21));
-    assert!(!proven.applies(0x01));
-    // Second target shape proves independently.
-    let table7 = [PinnedFipsBit {
-        kernel_family: "7.3",
-        bit: 0x40,
-        source: "test fixture (kernel headers, 7.3)",
-    }];
-    assert!(prove_fips_bit("7.3.1", 0x40, &table7).is_ok());
-}
-
-#[test]
-fn fips_proof_refuses_unproven_candidates_without_echoing_identity() {
-    let table = [PinnedFipsBit {
-        kernel_family: "6.12",
-        bit: 0x20,
-        source: "test fixture (kernel headers, 6.12)",
-    }];
-    // Wrong family: no pin covers the running kernel.
+fn only_the_mark_of_the_running_kernel_says_fips() {
+    let fips = |flags, driver| match TfmFlagsState::known(flags, driver) {
+        TfmFlagsState::Known {
+            flags: kept,
+            fips_compliance,
+        } => {
+            assert_eq!(kept, flags, "the raw word stays");
+            fips_compliance
+        }
+        other => panic!("{other:?}"),
+    };
+    // As read on Fedora 45 from an IPsec tunnel.
     assert_eq!(
-        prove_fips_bit("5.15.0-lts", 0x20, &table),
-        Err(FipsProofError::UnprovenKernel)
+        fips(0x8000_0001, "seqiv(rfc4106-gcm-aesni-avx)"),
+        Some(true)
     );
-    // Right family, wrong bit: the pin names a different value.
-    assert_eq!(
-        prove_fips_bit("6.12.9", 0x40, &table),
-        Err(FipsProofError::BitMismatch)
-    );
-    // Production table proves exactly the qualified pins (U-INT4:
-    // CRYPTO_TFM_FIPS_COMPLIANCE 0x80000000 read from each
-    // family's own kernel headers) — nothing else.
-    assert!(prove_fips_bit("5.14.0-741.22.1.el9_9.x86_64", 0x80000000, PINNED_FIPS_BITS).is_ok());
-    assert!(
-        prove_fips_bit(
-            "6.12.0-264.16.1.el10_3.x86_64",
-            0x80000000,
-            PINNED_FIPS_BITS
-        )
-        .is_ok()
-    );
-    assert!(prove_fips_bit("7.3.8-300.fc45.x86_64", 0x80000000, PINNED_FIPS_BITS).is_ok());
-    assert_eq!(
-        prove_fips_bit("6.12.0", 0x20, PINNED_FIPS_BITS),
-        Err(FipsProofError::BitMismatch)
-    );
-    assert_eq!(
-        prove_fips_bit("5.15.0-lts", 0x80000000, PINNED_FIPS_BITS),
-        Err(FipsProofError::UnprovenKernel)
-    );
-    // Unparseable identity proves nothing.
-    assert_eq!(
-        prove_fips_bit("custom-kernel", 0x20, &table),
-        Err(FipsProofError::UnprovenKernel)
-    );
-    // Shape refusals precede the table lookup.
-    assert_eq!(
-        prove_fips_bit("6.12.0", 0, &table),
-        Err(FipsProofError::BadShape(
-            FipsComplianceBit::validate(0).unwrap_err()
-        ))
-    );
-    assert_eq!(
-        prove_fips_bit("6.12.0", 0b11, &table),
-        Err(FipsProofError::BadShape(
-            FipsComplianceBit::validate(0b11).unwrap_err()
-        ))
-    );
-    // Diagnostics never echo the running kernel identity spelling.
-    let shown = FipsProofError::UnprovenKernel.to_string();
-    assert!(!shown.contains("5.15"));
-}
-
-#[test]
-fn kernel_family_extracts_major_minor_only() {
-    assert_eq!(kernel_family_of("6.12.0-243.el10.x86_64"), Some("6.12"));
-    assert_eq!(kernel_family_of("7.3.1"), Some("7.3"));
-    assert_eq!(kernel_family_of("7.0.0-38-generic/boot-A"), Some("7.0"));
-    assert_eq!(kernel_family_of("6.12"), Some("6.12"));
-    assert_eq!(kernel_family_of("custom-kernel"), None);
-    assert_eq!(kernel_family_of("6"), None);
-    assert_eq!(kernel_family_of(""), None);
-    assert_eq!(kernel_family_of(".12.0"), None);
+    // The same tunnel on a kernel that does not mark.
+    assert_eq!(fips(0x1, "seqiv(rfc4106-gcm-aesni-avx)"), None);
+    // Red Hat marks nothing else, approved or not: no mark says nothing.
+    assert_eq!(fips(0x1, "cbc-aes-aesni"), None);
+    assert_eq!(fips(0, "sha256-lib"), None);
+    // The bit has no known meaning on other transforms.
+    assert_eq!(fips(0x8000_0000, "cbc-aes-aesni"), None);
+    assert_eq!(fips(0x8000_0000, ""), None);
 }
 
 #[test]

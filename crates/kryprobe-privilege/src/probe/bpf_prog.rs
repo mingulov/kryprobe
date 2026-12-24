@@ -4,7 +4,7 @@
 use super::bpf_sys::{
     BPF_LINK_CREATE, BPF_PROG_LOAD, BPF_PROG_TYPE_KPROBE, BPF_PROG_TYPE_TRACING, BPF_TOKEN_CREATE,
     BPF_TRACE_FSESSION, BPF_TRACE_UPROBE_MULTI, Insn, LinkUprobeMulti, ProgAttr, TokenAttr, bpf,
-    denied_or_skipped, fd_or_errno, last_errno,
+    denied_or_skipped, fd_or_errno, last_errno, load_prog_fd,
 };
 use crate::elfread::{ElfBytes, MmapGuard, symbol_file_offset};
 use crate::fd::OwnedFd;
@@ -39,14 +39,13 @@ fn load_minimal(attach_type: u32) -> Result<OwnedFd, i32> {
     // uapi offset 68 is expected_attach_type: high half of rest[5].
     attr.rest[5] = (attach_type as u64) << 32;
     // SAFETY: `attr` (+ pointed-to insns/license) outlive the syscall.
-    let ret = unsafe {
+    load_prog_fd(|| unsafe {
         bpf(
             BPF_PROG_LOAD,
             (&raw mut attr).cast::<c_void>(),
             size_of::<ProgAttr>() as u32,
         )
-    };
-    fd_or_errno(ret)
+    })
 }
 
 /// Loads a 2-insn program, plain kprobe type and uprobe_multi variant.
@@ -102,14 +101,13 @@ pub(crate) fn load_minimal_fsession(attach_btf_id: u32) -> Result<OwnedFd, i32> 
     attr.rest[5] = (u64::from(BPF_TRACE_FSESSION)) << 32;
     attr.rest[10] = (u64::from(attach_btf_id)) << 32;
     // SAFETY: `attr` (+ pointed-to insns/license) outlive the syscall.
-    let ret = unsafe {
+    load_prog_fd(|| unsafe {
         bpf(
             BPF_PROG_LOAD,
             (&raw mut attr).cast::<c_void>(),
             size_of::<ProgAttr>() as u32,
         )
-    };
-    fd_or_errno(ret)
+    })
 }
 
 fn libc_path() -> Option<String> {
@@ -228,17 +226,46 @@ pub fn token_create_exists() -> ProbeOutcome {
         let _owned = unsafe { OwnedFd::from_raw_fd(ret as i32) };
         return ProbeOutcome::pass("BPF_TOKEN_CREATE accepted call");
     }
-    match last_errno() {
+    token_create_verdict(last_errno())
+}
+
+/// Reads the errno of `BPF_TOKEN_CREATE` on a bad bpffs fd.
+fn token_create_verdict(errno: i32) -> ProbeOutcome {
+    match errno {
         e if e == libc::EBADF => {
             ProbeOutcome::pass("BPF_TOKEN_CREATE recognized (EBADF on bad bpffs fd)")
         }
-        e if e == libc::EPERM || e == libc::EACCES => {
-            ProbeOutcome::pass("BPF_TOKEN_CREATE recognized (denied without privilege)")
-        }
+        e if e == libc::EPERM || e == libc::EACCES => ProbeOutcome::skipped(format!(
+            "BPF_TOKEN_CREATE indeterminate (errno {e}: bpf() refused before reading the command)"
+        )),
         e if e == libc::EINVAL => ProbeOutcome::skipped(
             "BPF_TOKEN_CREATE indeterminate (EINVAL: unknown cmd or rejected args)",
         ),
         e if e == libc::EOPNOTSUPP => ProbeOutcome::skipped("BPF_TOKEN_CREATE not supported"),
         e => ProbeOutcome::skipped(format!("BPF_TOKEN_CREATE unexpected errno {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_before_the_command_does_not_prove_tokens_exist() {
+        // A kernel with tokens looks up the bad fd before it checks
+        // any privilege, so it answers EBADF to everyone.
+        assert!(matches!(
+            token_create_verdict(libc::EBADF),
+            ProbeOutcome::Pass { .. }
+        ));
+        // EPERM/EACCES come from the check in front of all commands
+        // (5.14 with unprivileged BPF off, an LSM, seccomp): the same
+        // answer an unknown command gets.
+        for errno in [libc::EPERM, libc::EACCES] {
+            assert!(
+                matches!(token_create_verdict(errno), ProbeOutcome::Skipped { .. }),
+                "errno {errno}"
+            );
+        }
     }
 }

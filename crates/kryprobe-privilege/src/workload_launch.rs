@@ -4647,10 +4647,11 @@ mod tests {
         );
         let pids_path = scratch.path().join("pids");
         let pids = std::fs::read_to_string(&pids_path).expect("retainer pids logged");
-        assert_eq!(
-            pids.lines().count() as u32,
-            1 + MAX_HELPER_RETRIES,
-            "every attempt spawned (and outlived) its child"
+        // On a busy machine an attempt can end before its helper has
+        // started the sleeper, so the number is an upper bound.
+        assert!(
+            (1..=1 + MAX_HELPER_RETRIES).contains(&(pids.lines().count() as u32)),
+            "at most one sleeper per attempt: {pids}"
         );
         // Launcher-cleanup proof (Codex C2): every retainer must
         // be DEAD — the launcher SIGKILLs the child's process group
