@@ -279,9 +279,14 @@ pub fn load_kcrypto_as(
             rewrite_kfunc_stubs(&mut streams[hook.index], hook.symbol, &kfunc_ids)?;
         }
     }
-    // Without this place, calls in a softirq look like calls of the process
-    // that was interrupted. The report then says so.
     let preempt_count = resolve_preempt_count().unwrap_or(None);
+    if preempt_count.is_none() {
+        crate::note!(
+            "kryprobe: note: this kernel does not show which work it does in a softirq, for \
+             example for received packets; such calls are listed under the process that was \
+             interrupted"
+        );
+    }
     for index in hooks.iter().flat_map(|hook| [Some(hook.index), hook.start]) {
         let Some(index) = index else { continue };
         let section = &parsed.programs[index].section;

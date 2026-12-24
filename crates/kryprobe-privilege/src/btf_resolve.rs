@@ -1424,22 +1424,38 @@ pub fn resolve_kfunc_ids() -> Result<HashMap<String, u32>, BtfError> {
 }
 
 /// Where this kernel keeps the preempt counter of a CPU: in a variable of its
-/// own (up to 6.1 and from 6.15 on), or in `pcpu_hot`. `None` when it has
-/// neither.
+/// own (up to 6.1 and from 6.15 on), or in `pcpu_hot`. `None` when neither BTF
+/// nor the list of symbols names one.
 pub(crate) fn resolve_preempt_count() -> Result<Option<PreemptCount>, BtfError> {
     let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
-    let btf = Btf::parse(bytes)?;
-    if let Some(variable) = btf.find_variable("__preempt_count")? {
-        return Ok(Some(PreemptCount {
-            variable,
-            offset: 0,
-        }));
+    preempt_count_of(&Btf::parse(bytes)?, crate::kallsyms::read_kallsyms)
+}
+
+fn preempt_count_of(
+    btf: &Btf,
+    kallsyms: impl FnOnce() -> String,
+) -> Result<Option<PreemptCount>, BtfError> {
+    const ALONE: &str = "__preempt_count";
+    const SHARED: &str = "pcpu_hot";
+    let place_in_shared = || btf.member_offset(SHARED, "preempt_count");
+    if let Some(id) = btf.find_variable(ALONE)? {
+        return Ok(Some(PreemptCount::Variable { id, offset: 0 }));
     }
-    let Some(variable) = btf.find_variable("pcpu_hot")? else {
-        return Ok(None);
+    if let Some(id) = btf.find_variable(SHARED)? {
+        let offset = place_in_shared()?;
+        return Ok(Some(PreemptCount::Variable { id, offset }));
+    }
+    let names = ["__per_cpu_offset", ALONE, SHARED];
+    let [cpu_offsets, alone, shared] = crate::kallsyms::addresses(&kallsyms(), names);
+    let address = match (alone, shared) {
+        (Some(address), _) => address,
+        (None, Some(start)) => start.wrapping_add(u64::from(place_in_shared()?)),
+        (None, None) => return Ok(None),
     };
-    let offset = btf.member_offset("pcpu_hot", "preempt_count")?;
-    Ok(Some(PreemptCount { variable, offset }))
+    Ok(cpu_offsets.map(|cpu_offsets| PreemptCount::Symbol {
+        cpu_offsets,
+        address,
+    }))
 }
 
 /// Resolve the [`LifecycleOffsets`] from vmlinux BTF. Unprivileged.
@@ -3705,6 +3721,36 @@ mod tests {
         assert_eq!(btf.member_offset("outer", "deep").unwrap(), 8);
         // Kind-flagged bit offset: low 24 bits / 8.
         assert_eq!(btf.member_offset("bf", "m1").unwrap(), 16);
+    }
+
+    #[test]
+    fn the_preempt_counter_is_found_without_btf_variables() {
+        let symbols = |counter: &str| {
+            format!("ffffffff826543c0 D __per_cpu_offset\n0000000000020000 A {counter}\n")
+        };
+        let found = |btf: &[u8], kallsyms: String| {
+            preempt_count_of(&Btf::parse(btf).expect("BTF"), || kallsyms).expect("no error")
+        };
+        let at = |address| {
+            Some(PreemptCount::Symbol {
+                cpu_offsets: 0xffff_ffff_8265_43c0,
+                address,
+            })
+        };
+        assert_eq!(found(&fixture(), symbols("__preempt_count")), at(0x20000));
+        // `pcpu_hot` has the counter somewhere inside.
+        let mut shared = BtfBuild::new();
+        let (name, member) = (shared.str("pcpu_hot"), shared.str("preempt_count"));
+        shared.rec(name, KIND_STRUCT, 1, false, 64);
+        shared.member(member, 2, 64);
+        shared.rec(0, KIND_INT, 0, false, 4);
+        shared.word(0x0100_0020);
+        assert_eq!(found(&shared.finish(), symbols("pcpu_hot")), at(0x20008));
+        // The kernel hides its addresses, or has no such counter.
+        for kallsyms in ["", "0000000000000000 A __preempt_count\n"] {
+            assert_eq!(found(&fixture(), kallsyms.to_owned()), None);
+        }
+        assert_eq!(found(&fixture(), symbols("other")), None);
     }
 
     #[test]

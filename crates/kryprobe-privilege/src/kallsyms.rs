@@ -162,6 +162,26 @@ pub fn symbolize(ips: &[u64], kallsyms: &str) -> Vec<Frame> {
     symbolize_with(ips, &SymTable::parse(kallsyms))
 }
 
+/// The addresses of these symbols of the kernel itself, not of its modules.
+/// `None` for one that is hidden or not listed.
+pub(crate) fn addresses<const N: usize>(kallsyms: &str, names: [&str; N]) -> [Option<u64>; N] {
+    let mut found = [None; N];
+    for line in kallsyms.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(address), Some(_), Some(name), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if let Some(at) = names.iter().position(|wanted| *wanted == name) {
+            found[at] = u64::from_str_radix(address, 16)
+                .ok()
+                .filter(|address| *address != 0);
+        }
+    }
+    found
+}
+
 /// Read `/proc/kallsyms` to a string; ANY read error yields an empty
 /// string (best-effort, never `Err` — callers symbolize against it and
 /// get all-`None` frames, raw IPs kept).
@@ -173,6 +193,22 @@ pub fn read_kallsyms() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_are_those_of_the_kernel_itself() {
+        let text = "000000000001fb80 A __preempt_count\n\
+                    0000000000000000 D hidden\n\
+                    ffffffffc0001000 d only_a_module\t[some]\n\
+                    ffffffff826543c0 D __per_cpu_offset\n";
+        assert_eq!(
+            addresses(text, ["__per_cpu_offset", "__preempt_count"]),
+            [Some(0xffff_ffff_8265_43c0), Some(0x1fb80)]
+        );
+        assert_eq!(
+            addresses(text, ["hidden", "only_a_module", "no_such"]),
+            [None; 3]
+        );
+    }
 
     #[test]
     fn hidden_addresses_are_all_zero() {

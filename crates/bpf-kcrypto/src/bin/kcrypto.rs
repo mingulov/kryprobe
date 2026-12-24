@@ -54,12 +54,13 @@
 
 #![no_std]
 #![no_main]
+#![feature(asm_experimental_arch)]
 
 use aya_ebpf::{
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_pid_tgid, bpf_get_current_task,
-        bpf_get_current_uid_gid, bpf_get_stackid, bpf_ktime_get_ns, bpf_probe_read_kernel,
-        bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
+        bpf_get_current_uid_gid, bpf_get_smp_processor_id, bpf_get_stackid, bpf_ktime_get_ns,
+        bpf_probe_read_kernel, bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
     },
     macros::map,
     maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf, StackTrace},
@@ -873,6 +874,9 @@ fn classify_alloc_ptr(ret: u64) -> u8 {
 /// `kryprobe-privilege/src/bpfloader/kfunc.rs`.
 const PREEMPT_COUNT_SENTINEL: u64 = 0x5F4B_0003_5F4B_0003;
 const PREEMPT_COUNT_AT_SENTINEL: u64 = 0x5F4B_0004;
+/// The table with the start of the memory of each CPU, or 0: for kernels whose
+/// BTF has no per-CPU variables.
+const CPU_OFFSETS_SENTINEL: u64 = 0x5F4B_0005_5F4B_0005;
 /// This bit of the counter is set while the CPU works on a softirq.
 const SOFTIRQ_OFFSET: u32 = 0x100;
 
@@ -880,10 +884,20 @@ const SOFTIRQ_OFFSET: u32 = 0x100;
 /// that seems to run has only been interrupted.
 #[inline(always)]
 fn in_softirq() -> bool {
-    // SAFETY: the loader makes the argument a per-CPU variable of the kernel,
-    // or the result 0.
-    let variable = unsafe { bpf_this_cpu_ptr(PREEMPT_COUNT_SENTINEL as *const c_void) };
-    read_u32((variable as u64).wrapping_add(PREEMPT_COUNT_AT_SENTINEL)) & SOFTIRQ_OFFSET != 0
+    let mut cpu_offsets = CPU_OFFSETS_SENTINEL;
+    // SAFETY: no instruction. It only hides from the compiler that the value,
+    // which the loader replaces, is a constant.
+    unsafe { core::arch::asm!("/* {0} */", inlateout(reg) cpu_offsets) };
+    let start = if cpu_offsets == 0 {
+        // SAFETY: the loader makes the argument a per-CPU variable of the
+        // kernel, or the result 0.
+        unsafe { bpf_this_cpu_ptr(PREEMPT_COUNT_SENTINEL as *const c_void) as u64 }
+    } else {
+        // SAFETY: helper with no pointer arguments.
+        let cpu = unsafe { bpf_get_smp_processor_id() };
+        read_u64(cpu_offsets.wrapping_add(u64::from(cpu) * 8))
+    };
+    read_u32(start.wrapping_add(PREEMPT_COUNT_AT_SENTINEL)) & SOFTIRQ_OFFSET != 0
 }
 
 /// Context classifier: softirq, else `PF_KTHREAD` on current task flags ->
