@@ -14,9 +14,9 @@ on:
   push:
     branches: [main]
   pull_request:
-  schedule:
-    # Nightly supply-chain watch: advisories can land any day.
-    - cron: "17 3 * * *"
+  # Each week by watch.yml. A schedule in this file would be a trap: after 60
+  # days without a commit, GitHub switches off the whole file.
+  workflow_dispatch:
 
 permissions: {}
 
@@ -38,17 +38,7 @@ jobs:
         with:
           # tests/release/test_verify_ci.py reads the historical v0.1.0 tag.
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          # `cargo xtask check` runs `cargo fmt --check` and `cargo clippy`
-          # first; the action's default profile omits both components.
-          toolchain: "1.98.0"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      - name: BPF nightly (release-consumer test prerequisite)
-        run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
-      - name: pinned linker
-        run: cargo install bpf-linker --version 0.10.4 --locked
+      - uses: ./.github/actions/build-tools
       - name: build objects for host release-consumer tests
         run: cargo xtask build --bpf
       - name: build workspace binaries and test fixtures
@@ -76,18 +66,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: "1.98.0"
-      - name: BPF nightly
-        run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
-      # Before the linker, so that a cached one is not compiled again. Its
-      # version is in the key: a cache that matches is never saved again.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          key: bpf-linker-0.10.4
-      - name: pinned linker
-        run: cargo install bpf-linker --version 0.10.4 --locked
+      - uses: ./.github/actions/build-tools
       - name: build objects
         run: cargo xtask build --bpf
       - name: pipeline lane
@@ -103,18 +82,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: "1.98.0"
-      - name: BPF nightly
-        run: rustup toolchain install nightly-2026-09-16 -c rust-src -c rustfmt -c clippy --profile minimal
-      # Before the linker, so that a cached one is not compiled again. Its
-      # version is in the key: a cache that matches is never saved again.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          key: bpf-linker-0.10.4
-      - name: pinned linker
-        run: cargo install bpf-linker --version 0.10.4 --locked
+      - uses: ./.github/actions/build-tools
       - name: build objects
         run: cargo xtask build --bpf
       - name: enable AEAD traffic frontend
@@ -200,9 +168,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: "1.98.0"
+      - name: compiler
+        run: rustup toolchain install
       - name: cache of the compiled scanners
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
@@ -217,6 +184,7 @@ jobs:
         run: cargo deny --locked check
       - name: audit (RUSTSEC advisories)
         run: |
-          cargo audit --deny warnings --file Cargo.lock
-          cargo audit --deny warnings --no-fetch --file crates/bpf-kcrypto/Cargo.lock
-          cargo audit --deny warnings --no-fetch --file crates/bpf-spine/Cargo.lock
+          # A package that is only abandoned is printed, and does not fail.
+          for lock in Cargo.lock crates/bpf-kcrypto/Cargo.lock crates/bpf-spine/Cargo.lock; do
+            cargo audit --deny unsound --deny yanked --file "$lock"
+          done

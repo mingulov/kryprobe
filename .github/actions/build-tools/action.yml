@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The compilers and the BPF linker in the versions that the repository names:
+# rust-toolchain.toml, crates/bpf-kcrypto/rust-toolchain.toml and
+# PINNED_BPF_LINKER in xtask/src/bpf/mod.rs.
+name: build tools
+description: Installs the pinned compilers and the pinned BPF linker
+inputs:
+  cache:
+    description: Whether compiled code of earlier runs may be used
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: compilers
+      shell: bash
+      run: |
+        rustup toolchain install
+        cd crates/bpf-kcrypto
+        rustup toolchain install
+    # Before the linker, so that a cached one is not compiled again. Its version
+    # is in the key: a cache that matches is never saved again.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      if: inputs.cache == 'true'
+      with:
+        key: ${{ hashFiles('xtask/src/bpf/mod.rs') }}
+    - name: BPF linker
+      shell: bash
+      run: |
+        version=$(sed -n 's/^const PINNED_BPF_LINKER: &str = "\(.*\)";$/\1/p' xtask/src/bpf/mod.rs)
+        cargo install bpf-linker --version "=${version:?}" --locked

@@ -109,7 +109,8 @@ LAB_SUITE = ("kryprobe-testkit", "guest_ledger")
 VNG_SUITE = ("kryprobe-privilege", "kcrypto_requests")
 LIFECYCLE_SUITE = ("kryprobe-privilege", "kcrypto_tfm_lifecycle")
 OBJECTS = ("spine.bpf.o", "kcrypto.bpf.o", "kcrypto-lifecycle.bpf.o")
-OBJECT_DIRS = ("stage/kryprobe-bpf", "stage/debug/kryprobe-bpf", "stage/debug/deps/kryprobe-bpf")
+# For the CLI, which also looks in ../kryprobe-bpf.
+CLI_OBJECT_DIRS = ("stage/kryprobe-bpf", "stage/debug/kryprobe-bpf")
 NONROOT_BODY = ("kryprobe-cli", "cli_bpf_e2e", "selftest_token_smoke_needs_root")
 # The cargo-test path that runs `selftest bpf --calls`: accounted
 # partials accepted inside it must re-verify from its log (fail closed
@@ -1879,8 +1880,7 @@ def prepare(root, out, cargo, traffic_generator):
     if len(cli_rows) != 1:
         raise ValueError("Cargo did not nominate exactly one CLI executable")
     host_debug = Path(cli_rows[0]["executable"]).parent
-    # Elevated selftests use ../kryprobe-bpf relative to the CLI, while
-    # profile tests also use the debug/deps-local object tiers.
+    # Elevated selftests use ../kryprobe-bpf relative to the CLI.
     (host_debug.parent / "kryprobe-bpf").mkdir(parents=True, exist_ok=True)
     observed, selected = {}, []
     for index, row in enumerate(combined.values()):
@@ -1912,7 +1912,7 @@ def prepare(root, out, cargo, traffic_generator):
         row["sha256"] = digest(target)
         if row["sha256"] != digest(original):
             raise ValueError(f"artifact changed while staging: {original}")
-    for directory in OBJECT_DIRS:
+    for directory in object_dirs(selected):
         if _CANCEL_REQUESTED:
             raise InterruptedError("cancelled during prepare")
         target = out / directory
@@ -1951,11 +1951,19 @@ def prepare(root, out, cargo, traffic_generator):
     return manifest
 
 
+def object_dirs(artifacts):
+    """The folders that need the BPF objects: a program that runs as root
+    looks for them only beside itself, and Cargo decides where that is."""
+    beside = {str(Path(row["staged"]).parent / "kryprobe-bpf") for row in artifacts}
+    return sorted(beside.union(CLI_OBJECT_DIRS))
+
+
 def verify_stage(out, manifest):
     """Require a bijection between selected payloads and verified regular files."""
     hashes = manifest["sha256"]
     required = {"stage/runner.py", "stage/kcrypto_gen.py"}
-    required.update(f"{directory}/{name}" for directory in OBJECT_DIRS for name in OBJECTS)
+    directories = object_dirs(manifest["artifacts"])
+    required.update(f"{directory}/{name}" for directory in directories for name in OBJECTS)
     identities, paths, suites = set(), set(), set()
     host_debug = Path(manifest["host_debug"])
     if not host_debug.is_absolute():
@@ -1991,7 +1999,7 @@ def verify_stage(out, manifest):
                 or digest(path) != expected):
             raise ValueError(f"staged artifact drift: {relative}")
     for name in OBJECTS:
-        if len({hashes[f"{directory}/{name}"] for directory in OBJECT_DIRS}) != 1:
+        if len({hashes[f"{directory}/{name}"] for directory in directories}) != 1:
             raise ValueError(f"BPF object copies disagree: {name}")
 
 
