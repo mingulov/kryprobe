@@ -13,6 +13,10 @@ Done in 0.8:
   from](docs/call-origin.md): the random number generator, a self-test, disk
   encryption, a program and others.
   ([#10](https://github.com/mingulov/kryprobe/issues/10))
+- **Duplicate decoding code** stays as it is, after a measurement: a session with
+  16,250 rows, close to the largest possible, is shown in 1.0 s with 55 MB of
+  memory. New tests pin the intended differences between the old formats.
+  ([#11](https://github.com/mingulov/kryprobe/issues/11))
 
 Done in 0.7:
 
