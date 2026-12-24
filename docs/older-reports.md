@@ -22,163 +22,75 @@ shows one report at the end.
 
 ## Options in detail
 
-- `--exclude-selftest` hides WHO rows
-  with proven canary provenance from the live `report --system`
-  human/JSON render: a gated session that declared `live_since`,
-  the row's tgid equal to the capture tgid, and the `(kh, tgid)`
-  key fully pre-live. It requires the readiness gate
-  (`--require-ready --session-out FILE`) — without a gated
-  session nothing is proven, so the bare pairing refuses loudly
-  (exit 2) instead of filtering zero rows in silence. Raw rows
-  are preserved (stored evidence keeps everything — the cut is
-  render-only), excluded totals render with the `raw = visible +
-  excluded` identity over the keyed who population
-  (pre-submitter-selection, like the rendered line), and
-  uncertain rows stay visible — including a same-algorithm user
-  workload (foreign tgid) and kernel-selftest traffic, which has
-  no proven mark yet. Aggregate rows and TOTAL stay system-wide,
-  as under any filter. Human/json only: the flag refuses
-  `--format jsonl` (raw evidence export) and workload mode
-  (gated workload reports already exclude pre-live canary rows
-  via the measured split).
-- `--require-ready --session-out FILE` is the opt-in
-  readiness gate for `report --system`: the measurement window
-  opens only after the counted canary declares live (32/32).
-  The program issues 32 single-shot SHA-256 requests and requires exactly
-  32 successful returns from its own process on **one** native ahash completion
-  hook: `digest`, or `final` when that hook's BTF signature and attached link
-  are verified. It never adds mixed routes or counts foreign traffic. The
-  measured operation is preserved in `readiness.counted_op`: digest sessions
-  retain session/v1 and workload v4; native final uses session/v2 and workload
-  v5. Wait for the live declaration, not a fixed attach delay or a kernel
-  version string. See [the gate contract](decisions/ADR-0015.md).
-  Ordinary capture stays ungated; a requested gate never falls
-  back silently. Since Linux 7.3 the test digests need root
-  (`/proc/sys/crypto/af_alg_restrict`); file capabilities alone give
-  `canary_alg_refused`, exit 4. Supported pairings: api-returns human, json,
-  and workload views only — the request-lifecycle profile and
-  legacy `--format jsonl` refuse the gate (exit 2). Evidence
-  destinations: the canonical raw API-return session persists
-  to `--session-out` before any render filtering, independently
-  of the rendered report (`--out` or stdout — the two files must
-  differ); the rendered report and the raw session share the
-  session id (gated human prints it on the `readiness:` line,
-  gated JSON carries it in `readiness`, the workload report shares it by
-  construction). A decided refusal prints its typed reason to
-  stderr, exits 4, withholds `live_since`, and omits the normal
-  report; retained refusal evidence persists when available, and
-  retention/cleanup failure surfaces on stderr with exit 4
-  preserved. SIGINT, SIGTERM or SIGHUP at gate time (R4) or post-live, and
-  terminal reconcile failure stay partial at exit 3 with their
-  window evidence. Count scopes: gated human/JSON aggregates
-  (aggregate rows, TOTAL, JSON observations) are all-session
-  terminal cumulatives — pre-live canary traffic included —
-  while measured claims (workload rows, the v1 measured rows)
-  exclude pre-live traffic; the gated human render labels this
-  on its `scope:` line and gated JSON in `readiness.scope`.
-- Workload views (`watch`/`report --system`, `check --system`):
-  `--group-by cgroup|container` renders the common typed workload
-  report (per-workload crypto call counts joined to kernel
-  context; `none` keeps the historical tables). `container`
-  groups are lifetime-qualified (runtime + full id + observed
-  lifetime, mirroring the identity contract; observed lifetimes
-  render quoted (`"..."`, debug-escaped) while unobserved lifetimes
-  render bare `unknown` — apart from every observed value, even one
-  observed as `unknown`): restart lifetimes never merge into
-  one aggregate group. Selection is unaffected — container views
-  still match across lifetimes.
-  `--filter-cgroup-id ID` narrows to one exact cgroup (0 refuses —
-  the unreadable marker is never selectable). The table and its total leave
-  out the other cgroups; the last line also has the total of the whole
-  system. Rows with the cgroup 0 stay, because they can belong to any cgroup.
-  A saved `workload-json` file keeps all rows and the filter.
-  For the metadata binding key, use [the exact capture scope,
-  not a bare kernel release](../schemas/workload-metadata-v1.md).
-  `--workload-metadata FILE` binds operator metadata after capture
-  through the confined helper: asserted (covering validity),
-  stale (identity kept, row marked), or unresolved (raw IDs kept,
-  never guessed). Resolved container display names render in human
-  workload text only: a fresh covering binding shows its bounded
-  operator-metadata `display_name` as a `name:"..."` cell after the
-  row's identity cells, while missing, stale, rejected, or ambiguous
-  bindings keep numeric cgroup/container identity (group lines and
-  the `CGROUP` column stay numeric too — names qualify single
-  bindings, never aggregates); stored JSON bytes never carry names.
-  A trailing `names: N shown[, M omitted (truncated)]` line counts
-  the names the table above shows (withheld/conflicting names stay
-  numeric, as do rows past the display limit).
-  Workload flags need the api-returns profile and
-  combine only with `--format human` or `--format workload-json`
-  (v5 for count-qualified native final, v4 for a digest gate or key/AEAD
-  lengths without the final route; otherwise v2 when the window ran clean, and v3 with
-  `window.state = interrupted` when a signal cut it short). With the
-  readiness gate, a capture that ran to its end but failed its closing
-  loss check also reads `interrupted`, with the failure as
-  `window.stop_reason` (for example `terminal_misses:kernel=7`);
-  `--format json|jsonl` and
-  `--filter-pid/--filter-uid/--filter-comm` refuse with workload
-  flags (those render or submitter-filter live observations, which
-  carry no workload rows). `check --filter-cgroup-id` scopes one
-  cgroup view against a scoped policy (`--group-by` is not a check
-  axis — grouping is a report rendering axis; system-wide checks
-  take no `--workload-metadata`): exit 10 prints `VIOLATION` plus
-  the exact scoped partition on stderr, 0 prints `CLEAN` (not reached yet
-  either), 3 prints `INCONCLUSIVE`.
+### `--require-ready --session-out FILE`
+
+Waits until KryProbe has proven that it sees calls, and only then starts to measure.
+
+- KryProbe makes 32 requests of its own (SHA-256). It must count exactly 32 successful returns from its
+  own process on one hook: `digest`, or `final` when that hook's type information and link are verified.
+  It never adds up two hooks, and does not count calls of others. See [the rules](decisions/ADR-0015.md).
+- Start your workload after the line `live canary=32/32`, not after a fixed time.
+- When that fails, KryProbe says why, exits 4 and shows no report. It never goes on without the proof.
+- `FILE` gets the raw session, before any filter. It must not be the file of `--out`. The report and the
+  session have the same session ID.
+- The tables of calls and `TOTAL` contain the 32 calls of the test and everything before them; the line `scope:`
+  or `readiness.scope` says so. Workload rows and the measured rows of the session leave them out.
+- Ctrl-C, SIGTERM, SIGHUP or a failed comparison at the end give exit code 3 and keep what was seen.
+- Since Linux 7.3 the test needs root (`/proc/sys/crypto/af_alg_restrict`). With file capabilities alone the
+  reason is `canary_alg_refused`, exit 4.
+- It works with `--format human`, `json` and `workload-json`, not with `jsonl` or `request-lifecycle`.
+- `readiness.counted_op` names the hook. Sessions with `digest` have the format session/v1 and workload v4,
+  those with `final` session/v2 and workload v5.
+
+### `--exclude-selftest`
+
+Hides the caller rows of these 32 requests, and needs `--require-ready`. It hides only rows of KryProbe's own process that ended
+before the measurement began. The output says how much it left out: raw = visible + excluded. The session file keeps
+all rows, and totals do not change. It works with `--format human` and `json`.
+
+### `--group-by cgroup|container` and `--workload-metadata FILE`
+
+These show calls for each service or container.
+
+- A container is its runtime, its full ID and the time it started. After a restart it is another
+  group. An unknown start is `unknown` without quotes.
+- `--filter-cgroup-id ID` shows one cgroup. The table and its total leave out the others; the last line also
+  has the total of the whole system. Rows with the cgroup 0 stay, because they can belong to any cgroup. A saved
+  `workload-json` file keeps all rows and the filter. The ID 0 is refused.
+- `--workload-metadata FILE` adds names from a file of yours after the capture. It must belong to
+  [exactly this capture](../schemas/workload-metadata-v1.md). A name is `asserted` when the file covers the
+  time, `stale` when it does not any more, and otherwise only the ID is shown. KryProbe never guesses. A
+  name appears as `name:"..."` in rows of the human report, and the line `names:` counts them. Names are not written
+  into JSON.
+- They work with `--format human` and `workload-json`, not with `json`, `jsonl`, `--filter-pid`,
+  `--filter-uid`, `--filter-comm` or `request-lifecycle`.
+- The version of `workload-json` depends on the capture: v5 with the counted hook `final`; v4 with
+  `digest`, or when there are lengths of keys and tags; otherwise v2, or v3 when a signal cut it short. With
+  `--require-ready` a failed comparison at the end reads `interrupted` too, and `window.stop_reason` has
+  the reason, for example `terminal_misses:kernel=7`.
+- `check --filter-cgroup-id` checks one cgroup against a policy: see the [policy guide](policy.md).
 
 ## Reading saved files of older versions
 
-- `report FILE` opens once and sniffs the first non-blank line
-  (leading blanks replay verbatim; `-` is standard input). A workload-report marker (`kryprobe.workload-report.v2` through
-  `kryprobe.workload-report.v5`) replays the declared doc over the same handle (past 1 MiB
-  the codec's `TooLarge` refuses, exit 2, never legacy);
-  `kryprobe.event/v0` and anything else without a marker buffer up
-  to 1 MiB+1 — a single JSON doc with a workload marker replays,
-  everything else streams legacy byte-identically (a pretty
-  workload doc past 1 MiB surfaces the legacy diagnostic, which
-  differs from `TooLarge`; a first line past 1 MiB fails closed
-  with `line too large`, exit 2, empty stdout). Compact API-return session
-  v1/v2 files have a separate 64 MiB input limit. Above 1 MiB, use the
-  original bytes written by KryProbe or compact JSON with its registered
-  schema first. The writer places its schema *after* the rows; replay
-  recognizes its bounded metadata preamble and still validates the whole
-  session. Large, reformatted documents with arbitrary key order are not
-  promised. Neither the workload-document nor the JSONL record limit changes.
+`report FILE` finds out the format by itself; `-` is standard input. It reads
 
-  A `kryprobe.kcrypto.lifecycle-session/v1` or `/v2` marker replays the
-  stored session over the same handle with no workload cap (bounded
-  per line only): the whole stream validates first, then the stored
-  receipt + coverage render with findings beating verdict —
-  allowlisted counters only, never session/profile/stage names or
-  observation bodies (the coverage line drops iff the stream carried
-  no coverage record):
+| Format | Limit of the file |
+|---|---|
+| `kryprobe.workload-report.v2` to `.v5` | 1 MiB |
+| `kryprobe.api-return-session/v1` and `/v2` | 64 MiB. Above 1 MiB, use the file as KryProbe wrote it: another program may have changed the order |
+| `kryprobe.kcrypto.lifecycle-session/v1` and `/v2` | none |
+| `kryprobe.event/v0` | none; a line has at most 1 MiB |
 
-  | Stored evidence | Stdout | Stderr | Exit |
-  |---|---|---|---|
-  | clean receipt | verdict + receipt + coverage | silent | 0 |
-  | partial receipt | verdict + receipt + coverage | silent | 3 |
-  | truncated verdict | verdict + receipt + coverage | `stored receipt reports truncation` | 2 |
-  | any finding (incl. missing receipt) | empty | `N finding(s)` listing | 2 |
+`kryprobe.workload-report.v1` needs KryProbe 0.9 or before. The output of `--format json`,
+`--compare-rng-reference` and `library-counts` cannot be read back (exit 2).
 
-  A replayed `kryprobe.event/v0` session also exits on the stored
-  evidence: 0 when it ended `OBSERVED`; 3, with the reason on stderr,
-  when it ended with a weaker verdict, has a `session_start` but no
-  `session_end`, or is damaged (records are missing, repeated or out of
-  order). The writer puts the gap records last, so a stream that
-  was cut short is not evidence of complete coverage. Streams without a
-  `session_start` (`selftest synthetic` until 0.11, old import shells) exit 0 when
-  they validate.
+The exit code is about the stored capture: 0 when nothing was missing, 3 when it was cut short or incomplete, 2 when
+the file is damaged or has a wrong form.
 
-  Replayed workload reports exit on the stored evidence
-  (0 asserted-complete, 3 on stored gaps or raw IDs — with no
-  helper and no host queries, so replay-after-exit renders
-  workloads that are long gone). `kryprobe.workload-report.v1` needs
-  KryProbe 0.9 or before. Replay describes stored coverage: a stored
-  interrupted window (v3) renders a `window: interrupted
-  (partial window)` line and exits 3, while the original command's
-  exit/stderr carried the stop reason.
-
-  The output of `--format json`, `--compare-rng-reference` and
-  `library-counts` is a finished result and cannot be read back (exit 2).
+- A `kryprobe.event/v0` file without a `session_end`, or with records that are missing, repeated or out of order,
+  is incomplete. One without a `session_start` gives 0 when its records are correct: programs before 0.12 wrote such files as tests.
+- A lifecycle session is checked as a whole before anything is shown. With any mistake in it, the output is empty and
+  the mistakes are on standard error.
 
 ## JSON of older reports
 
@@ -218,7 +130,7 @@ Top-level keys (pinned order): `observations`, `coverage`,
 (`--require-ready --session-out FILE`) and `excluded_selftest`
 only under `--exclude-selftest`. `verdict` is
 `{"status": "complete"|"partial", "missing": [str], "interrupted": bool}`
-with `missing` naming the uncovered kp2 dimensions in core order
+with `missing` naming the uncovered facts in a fixed order
 and `interrupted` naming a window cut by SIGINT, SIGTERM or SIGHUP (a clean partial and
 an interrupted window both read `partial` + exit 3 — the
 `interrupted` word plus `capture_window.stop_reason` tell them
@@ -234,7 +146,7 @@ workload-report v4 window fields
 (`{"requested_duration_ns": str|null, "actual_duration_ns":
 str|null, "stop_reason": str|null}` — u64-as-string like the v4
 codec; `null` object where no capture ran, e.g. hand-fed
-fixtures). `stop_reason` is the R4 reason when the readiness gate
+fixtures). `stop_reason` is the reason of the readiness gate when it
 itself was cut, `sigint`, `sigterm` or `sighup` when that signal cut the window post-live, the v1
 terminal reason when a terminal reconcile failed the session
 closed, `observation_cap` when the lifecycle observation cap ended
