@@ -275,8 +275,12 @@ impl KCryptoBackend {
             .map_err(|err| protocol("kcrypto_terminal_clock", &err.to_string()))?;
         // Runs skipped from here on are not missing from any count.
         state.misses_at_end = Some(
-            snapshot_agg_misses(&state.sensor.loaded.progs, &state.miss_sections)
-                .map_err(|err| err.to_string()),
+            snapshot_agg_misses(
+                &state.sensor.loaded.progs,
+                &state.sensor.links,
+                &state.miss_sections,
+            )
+            .map_err(|err| err.to_string()),
         );
         state.sensor.links.clear();
         let close = crate::kcrypto_fence::close_kernel_fence(&state.sensor.loaded.maps);
@@ -420,6 +424,15 @@ impl KCryptoBackend {
     ) -> Result<Vec<crate::btf_resolve::ConfiguredPoint>, BackendError> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         Ok(configured(&mut guard, generation)?.sensor.points.clone())
+    }
+
+    /// The kind of probe that all hooks of this capture use.
+    pub fn session_probe_kind(
+        &self,
+        generation: PlanGeneration,
+    ) -> Result<crate::probe_kind::ProbeKind, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(configured(&mut guard, generation)?.sensor.loaded.kind)
     }
 
     /// Terminal ctx-v1 attribution account from one post-finish read

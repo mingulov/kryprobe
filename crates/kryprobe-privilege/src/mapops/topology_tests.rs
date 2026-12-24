@@ -82,8 +82,12 @@ pub(crate) fn sensor() -> crate::btf_resolve::ConfiguredKcrypto {
                 qskip: bad_fd(),
             },
             progs: Vec::new(),
+            symbols: Vec::new(),
+            starts: Vec::new(),
+            kind: crate::probe_kind::ProbeKind::Trampoline,
         },
         links: Vec::new(),
+        start_links: Vec::new(),
         points: Vec::new(),
         counting_since_ns: 0,
     }

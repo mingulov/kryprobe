@@ -30,14 +30,15 @@
 //! baseline just before the first call counts). K5 Task 3 adds [`resolve_kcrypto_offsets`]
 //! (fail-soft parent/params offsets + flags for the KCFG tail).
 
-use crate::attach::OwnedLink;
-use crate::bpfloader::{
-    ContextCapacity, LoadedKcrypto, LoaderError, PointStatus, load_kcrypto_sized,
-};
+use crate::attach::{OwnedLink, attach_group_tracing, attach_kprobe};
+use crate::bpfloader::kfunc::PreemptCount;
+use crate::bpfloader::{ContextCapacity, LoadedKcrypto, LoaderError, PointStatus, load_kcrypto_as};
 use crate::btf::{Btf, SplitBtf};
 use crate::fd::OwnedFd;
 use crate::local::LocalPrivilegedAuthority;
 use crate::mapops::{MapOpsError, map_update_bytes};
+use crate::probe::bpf_sys::{BPF_TRACE_FENTRY, BPF_TRACE_KPROBE_SESSION};
+use crate::probe_kind::{ProbeKind, choose, read_facts};
 use kryprobe_abi::kcrypto_agg::KConfig;
 use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
 use kryprobe_core::authority::AttachAuthority;
@@ -78,7 +79,7 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
     "crypto_shash_finup",
 ];
 
-/// The 11 route symbols: alternate entry points whose
+/// The 12 route symbols: alternate entry points whose
 /// out-of-line presence varies by kernel (e.g. `crypto_ahash_final`
 /// exists on 5.14/6.12 but not 7.3/7.4; `crypto_ahash_init` exists
 /// on 6.12/7.3/7.4 but not 5.14; `crypto_shash_update`/
@@ -97,7 +98,9 @@ pub const KCRYPTO_SYMBOLS: &[&str] = &[
 /// `crypto_rng_reset` (v0.5.0 Issue 5) is the out-of-line RNG
 /// reseed entry on 6.12+ and 7.3 — a kernel without it, or with
 /// an unproven `crypto_rng.base` first-member link, reports RNG
-/// reseed unknown with the hook named in coverage, never a refusal).
+/// reseed unknown with the hook named in coverage, never a refusal;
+/// `crypto_shash_tfm_digest` is a digest entry of its own on kernels whose
+/// compiler put `crypto_shash_digest` into it).
 /// Resolved best-effort by
 /// [`resolve_route_btf_ids`]: a missing one skips its program
 /// (`Missing`, never gating) and is named in coverage; a present
@@ -115,6 +118,7 @@ pub const KCRYPTO_ROUTE_SYMBOLS: &[&str] = &[
     "crypto_skcipher_setkey",
     "crypto_aead_setkey",
     "crypto_rng_reset",
+    "crypto_shash_tfm_digest",
 ];
 
 /// Program-name side of the route mapping, index-parallel to
@@ -135,6 +139,7 @@ pub const KCRYPTO_ROUTE_PROGRAMS: &[&str] = &[
     "kcrypto_setkey_sk",
     "kcrypto_setkey_aead",
     "kcrypto_rngreset",
+    "kcrypto_tfmdigest",
 ];
 
 /// The v0.5.0 P3 AEAD lengths-twin sections: `(twin section suffix,
@@ -542,7 +547,9 @@ impl CoreFamily {
             | "crypto_ahash_final"
             | "crypto_ahash_finup"
             | "crypto_ahash_update" => Some(CoreFamily::Ahash),
-            "crypto_shash_update" | "crypto_shash_final" => Some(CoreFamily::Shash),
+            "crypto_shash_update" | "crypto_shash_final" | "crypto_shash_tfm_digest" => {
+                Some(CoreFamily::Shash)
+            }
             _ => None,
         }
     }
@@ -1416,6 +1423,25 @@ pub fn resolve_kfunc_ids() -> Result<HashMap<String, u32>, BtfError> {
     btf_ids_from_btf_for(&btf, KFUNC_SYMBOLS)
 }
 
+/// Where this kernel keeps the preempt counter of a CPU: in a variable of its
+/// own (up to 6.1 and from 6.15 on), or in `pcpu_hot`. `None` when it has
+/// neither.
+pub(crate) fn resolve_preempt_count() -> Result<Option<PreemptCount>, BtfError> {
+    let bytes = vmlinux_btf_bytes().map_err(|detail| BtfError::Io { detail })?;
+    let btf = Btf::parse(bytes)?;
+    if let Some(variable) = btf.find_variable("__preempt_count")? {
+        return Ok(Some(PreemptCount {
+            variable,
+            offset: 0,
+        }));
+    }
+    let Some(variable) = btf.find_variable("pcpu_hot")? else {
+        return Ok(None);
+    };
+    let offset = btf.member_offset("pcpu_hot", "preempt_count")?;
+    Ok(Some(PreemptCount { variable, offset }))
+}
+
 /// Resolve the [`LifecycleOffsets`] from vmlinux BTF. Unprivileged.
 ///
 /// D3: the lifecycle arm's OWN resolution — shape-validated per
@@ -1860,6 +1886,15 @@ pub struct ConfiguredPoint {
     pub attach: Option<AttachOutcome>,
 }
 
+impl ConfiguredPoint {
+    /// The kernel refused to load or to attach this hook. A hook that the
+    /// kernel does not have is not refused.
+    fn refused(&self) -> bool {
+        matches!(self.load, PointStatus::Unsupported { .. })
+            || matches!(self.attach, Some(AttachOutcome::Failed { .. }))
+    }
+}
+
 /// A fully configured kcrypto sensor: resolved, loaded, KCFG-written,
 /// attached. RAII: drop detaches links, then closes progs/maps.
 #[derive(Debug)]
@@ -1868,6 +1903,8 @@ pub struct ConfiguredKcrypto {
     pub loaded: LoadedKcrypto,
     /// Live tracing links (only the points that attached), load order.
     pub links: Vec<(String, OwnedLink)>,
+    /// Live links of [`LoadedKcrypto::starts`].
+    pub start_links: Vec<OwnedLink>,
     /// Per-point load + attach outcomes (D4.2: retained for the
     /// live attach audit and doctor — load verdicts for every
     /// parsed program, attach verdicts for loaded ones).
@@ -2141,14 +2178,7 @@ fn unvalidated_points(core: &CoreResolution, route: &RouteResolution) -> Vec<Con
 /// privilege, `Some` with a borrowed BPF token fd — threaded to map
 /// create + prog load; `None` preserves today's behavior byte-for-byte).
 pub fn load_kcrypto_staged(
-    object_bytes: &[u8],
-    token_fd: Option<RawFd>,
-) -> Result<StagedKcrypto, ConfiguredError> {
-    load_kcrypto_staged_sized(object_bytes, token_fd, ContextCapacity::OBJECT)
-}
-
-/// [`load_kcrypto_staged`] with chosen sizes for the two context tables.
-pub fn load_kcrypto_staged_sized(
+    kind: ProbeKind,
     object_bytes: &[u8],
     token_fd: Option<RawFd>,
     capacity: ContextCapacity,
@@ -2220,7 +2250,7 @@ pub fn load_kcrypto_staged_sized(
             points: unvalidated_points(&core, &route),
         });
     }
-    let (loaded, statuses) = load_kcrypto_sized(object_bytes, &entries, token_fd, capacity)
+    let (loaded, statuses) = load_kcrypto_as(kind, object_bytes, &entries, token_fd, capacity)
         .map_err(ConfiguredError::Load)?;
     // AF round 2: a resolved gate whose hook validated but whose
     // recorder did not load is a link/load failure — refuse bring-up
@@ -2325,8 +2355,9 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
         generation: PlanGeneration::new(1),
     };
     let mut links: Vec<(String, OwnedLink)> = Vec::with_capacity(loaded.progs.len());
+    let mut start_links = Vec::with_capacity(loaded.starts.len());
     let mut outcomes: Vec<(String, AttachOutcome)> = Vec::with_capacity(loaded.progs.len());
-    for (name, prog) in &loaded.progs {
+    for ((name, prog), symbol) in loaded.progs.iter().zip(&loaded.symbols) {
         let range = alloc
             .allocate(1)
             .map_err(|exhausted| ConfiguredError::AttachSetup {
@@ -2339,7 +2370,31 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
             true,
             range,
         );
-        match authority.attach_group(&group, &guard, prog, Path::new(""), &[]) {
+        let attached = if loaded.kind == ProbeKind::Session {
+            // A `_len` twin has its own section, but hooks the same function.
+            let function = KCRYPTO_TWIN_SECTIONS
+                .iter()
+                .find(|(twin, _)| twin == symbol)
+                .map_or(symbol.as_str(), |(_, main)| *main);
+            attach_kprobe(prog, BPF_TRACE_KPROBE_SESSION, function)
+        } else {
+            authority.attach_group(&group, &guard, prog, Path::new(""), &[])
+        };
+        // The start program follows its hook. In the other order, a call in
+        // between would leave a mark that nothing takes away.
+        let attached = attached.and_then(|link| {
+            let Some((_, start)) = loaded.starts.iter().find(|(hook, _)| hook == name) else {
+                return Ok(link);
+            };
+            start_links.push(attach_group_tracing(
+                &group,
+                &guard,
+                start,
+                BPF_TRACE_FENTRY,
+            )?);
+            Ok(link)
+        });
+        match attached {
             Ok(link) => {
                 links.push((name.clone(), link));
                 outcomes.push((name.clone(), AttachOutcome::Attached));
@@ -2386,6 +2441,7 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
     Ok(ConfiguredKcrypto {
         loaded,
         links,
+        start_links,
         points,
         counting_since_ns: 0,
     })
@@ -2401,6 +2457,39 @@ pub fn start_counting(sensor: &mut ConfiguredKcrypto) -> Result<(), ConfiguredEr
     crate::kcrypto_fence::open_kernel_fence(&sensor.loaded.maps).map_err(ConfiguredError::Configure)
 }
 
+/// Loads and attaches all hooks behind the closed fence, in the form that
+/// misses no call on this kernel. When the kernel refuses one of them, all
+/// hooks go back to fexit, so that one capture has one kind of probe.
+pub fn attach_kcrypto(
+    object_bytes: &[u8],
+    token_fd: Option<RawFd>,
+    capacity: ContextCapacity,
+) -> Result<ConfiguredKcrypto, ConfiguredError> {
+    let bring_up = |kind| {
+        load_kcrypto_staged(kind, object_bytes, token_fd, capacity).and_then(attach_kcrypto_staged)
+    };
+    // The link of a session program needs the capability itself, not a token.
+    let wanted = match read_facts() {
+        Ok(facts) if token_fd.is_none() => choose(&facts).0,
+        _ => ProbeKind::Trampoline,
+    };
+    if wanted == ProbeKind::Session {
+        match bring_up(ProbeKind::Session) {
+            Ok(sensor) if !sensor.points.iter().any(ConfiguredPoint::refused) => return Ok(sensor),
+            Ok(sensor) => {
+                let refused = sensor.points.iter().filter(|point| point.refused());
+                let names: Vec<&str> = refused.map(|point| point.name.as_str()).collect();
+                crate::note!(
+                    "kprobe.session refused for {}: using fexit",
+                    names.join(", ")
+                );
+            }
+            Err(err) => crate::note!("kprobe.session refused ({err}): using fexit"),
+        }
+    }
+    bring_up(ProbeKind::Trampoline)
+}
+
 /// Single configured entry for K2: staged load (see
 /// [`load_kcrypto_staged`]) followed by immediate attach (see
 /// [`attach_kcrypto_staged`]). Order: resolve, load, write-KCFG, attach,
@@ -2411,8 +2500,7 @@ pub fn load_kcrypto_configured(
     object_bytes: &[u8],
     token_fd: Option<RawFd>,
 ) -> Result<ConfiguredKcrypto, ConfiguredError> {
-    let staged = load_kcrypto_staged(object_bytes, token_fd)?;
-    let mut sensor = attach_kcrypto_staged(staged)?;
+    let mut sensor = attach_kcrypto(object_bytes, token_fd, ContextCapacity::OBJECT)?;
     start_counting(&mut sensor)?;
     Ok(sensor)
 }
@@ -6066,7 +6154,7 @@ mod tests {
         assert_eq!(KCRYPTO_TWIN_SECTIONS.len(), 2);
         // Full validation: 9 core + 11 route hooks + 2 twins.
         let full = coverage_for(KCRYPTO_SYMBOLS, KCRYPTO_ROUTE_SYMBOLS);
-        assert_eq!(expected_attach_points(&full), 22);
+        assert_eq!(expected_attach_points(&full), 23);
         // Validated AEAD mains → twins counted (sparse rest: the
         // rule keys off the mains alone, not the full table).
         let aead_only = coverage_for(&["crypto_aead_encrypt", "crypto_aead_decrypt"], &[]);
@@ -6201,35 +6289,35 @@ mod tests {
             },
             darkened: Vec::new(),
         };
-        // Full validation: base 22; legacy None reads the base.
+        // Full validation: base 23; legacy None reads the base.
         let full = coverage_for(KCRYPTO_SYMBOLS, KCRYPTO_ROUTE_SYMBOLS);
-        assert_eq!(expected_attach_points_for(&full, None), 22);
+        assert_eq!(expected_attach_points_for(&full, None), 23);
         // Unmasked configs read the base exactly (combined/default
         // behavior unchanged; p6-focus masks nothing).
         assert_eq!(
             expected_attach_points_for(&full, Some(FieldConfig::Combined)),
-            22
+            23
         );
         assert_eq!(
             expected_attach_points_for(&full, Some(FieldConfig::P6TimestampFocus)),
-            22
+            23
         );
         // Isolated configs drop exactly their masked programs.
         assert_eq!(
             expected_attach_points_for(&full, Some(FieldConfig::P2Only)),
-            20
+            21
         );
         assert_eq!(
             expected_attach_points_for(&full, Some(FieldConfig::P3Only)),
-            20
+            21
         );
         assert_eq!(
             expected_attach_points_for(&full, Some(FieldConfig::P1Only)),
-            18
+            19
         );
         assert_eq!(
             expected_attach_points_for(&full, Some(FieldConfig::P4Only)),
-            18
+            19
         );
         // Masked-but-never-validated subtracts nothing (no double
         // exclusion with missing/drifted/darkened): route-only

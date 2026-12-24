@@ -243,15 +243,9 @@ mod tests {
                     !KCRYPTO_ROUTE_SYMBOLS.contains(func),
                     "{func} must not enter the route tables"
                 );
-                let attach = format!(r#"function = "{func}""#);
                 assert!(
-                    !bpf_src.contains(&attach),
-                    "BPF must attach no fexit to {func}"
-                );
-                let section = format!("fexit/{func}");
-                assert!(
-                    !bpf_src.contains(&section),
-                    "BPF must carry no {section} section"
+                    !bpf_src.contains(&format!("\"{func}\"")),
+                    "BPF must have no hook for {func}"
                 );
             }
         }

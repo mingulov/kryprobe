@@ -50,6 +50,23 @@ pub struct SymTable<'a> {
 /// no BPF programs, and those of KryProbe need more than this.
 const MODULE_GAP: u64 = 64 * 1024;
 
+/// Whether the kernel hides the addresses of its functions from this process.
+/// Without them, no call stack has names.
+#[must_use]
+pub fn names_are_hidden() -> bool {
+    use std::io::BufRead;
+    let first_lines = std::fs::File::open("/proc/kallsyms").map(|file| {
+        let lines = std::io::BufReader::new(file).lines().take(1000);
+        lines.map_while(Result::ok).collect::<Vec<_>>().join("\n")
+    });
+    first_lines.is_ok_and(|text| all_hidden(&text))
+}
+
+fn all_hidden(kallsyms: &str) -> bool {
+    let mut addresses = kallsyms.lines().filter_map(|line| line.split(' ').next());
+    addresses.all(|address| address.bytes().all(|digit| digit == b'0'))
+}
+
 /// Lifetime count of [`SymTable::parse`] calls in this process.
 ///
 /// Integration tests count these calls to catch unnecessary parses.
@@ -151,4 +168,18 @@ pub fn symbolize(ips: &[u64], kallsyms: &str) -> Vec<Frame> {
 #[must_use]
 pub fn read_kallsyms() -> String {
     std::fs::read_to_string("/proc/kallsyms").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_addresses_are_all_zero() {
+        // The first symbols of a CPU can really have the address 0.
+        let start = "0000000000000000 A fixed_percpu_data\n";
+        assert!(!all_hidden(&format!("{start}ffffffff81000000 T _text")));
+        assert!(all_hidden(&format!("{start}0000000000000000 T _text")));
+        assert!(all_hidden(""));
+    }
 }

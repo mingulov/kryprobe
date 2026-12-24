@@ -76,9 +76,149 @@ pub(crate) fn rewrite_kfunc_stubs(
     Ok(())
 }
 
+/// Stands for the per-CPU variable that holds the preempt counter, in both
+/// halves of an `ld_imm64` (BPF twin: `PREEMPT_COUNT_SENTINEL`).
+const PREEMPT_COUNT_SENTINEL: i32 = 0x5F4B_0003;
+/// Stands for the place of the counter in that variable (BPF twin:
+/// `PREEMPT_COUNT_AT_SENTINEL`).
+const PREEMPT_COUNT_AT_SENTINEL: i32 = 0x5F4B_0004;
+/// `ld_imm64`, `r += K`, `r = K` (64 bit).
+const OP_LD_IMM64: u8 = 0x18;
+const OP_ADD64_K: u8 = 0x07;
+const OP_MOV64_K: u8 = 0xb7;
+/// `src_reg` of an `ld_imm64` that names a kernel variable by its BTF id.
+const PSEUDO_BTF_ID: u8 = 3;
+/// `bpf_this_cpu_ptr`.
+const HELPER_THIS_CPU_PTR: i32 = 154;
+
+/// Where the running kernel keeps the preempt counter of a CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PreemptCount {
+    /// BTF id of the per-CPU variable.
+    pub variable: u32,
+    /// Place of the counter in it.
+    pub offset: u32,
+}
+
+/// Fills in where the preempt counter is. Without a place the program gets
+/// the address 0, whose reading fails, and sees no softirq.
+pub(crate) fn rewrite_preempt_count(
+    insns: &mut [BpfInsn],
+    program: &str,
+    place: Option<PreemptCount>,
+) -> Result<(), LoaderError> {
+    let bad = |what: &str| LoaderError::BadObject {
+        reason: format!("{program}: {what} of the preempt counter"),
+    };
+    let marked = |insn: &BpfInsn| insn.imm == PREEMPT_COUNT_SENTINEL && insn.dst_src >> 4 == 0;
+    for at in 0..insns.len() {
+        if insns[at].code != OP_LD_IMM64 || !marked(&insns[at]) {
+            continue;
+        }
+        let pair = insns.get(at + 1).is_some_and(marked);
+        let call = insns[at..]
+            .iter()
+            .position(|insn| insn.code == OP_CALL)
+            .map(|offset| at + offset)
+            .filter(|call| pair && insns[*call].imm == HELPER_THIS_CPU_PTR)
+            .ok_or_else(|| bad("unknown use"))?;
+        let variable = place.map_or(0, |place| place.variable);
+        insns[at].imm = i32::try_from(variable).map_err(|_| bad("BTF id"))?;
+        insns[at + 1].imm = 0;
+        if place.is_some() {
+            insns[at].dst_src |= PSEUDO_BTF_ID << 4;
+        } else {
+            insns[call] = BpfInsn {
+                code: OP_MOV64_K,
+                dst_src: 0,
+                off: 0,
+                imm: 0,
+            };
+        }
+    }
+    let offset = i32::try_from(place.map_or(0, |place| place.offset)).map_err(|_| bad("offset"))?;
+    for insn in insns.iter_mut() {
+        if insn.code == OP_ADD64_K && insn.imm == PREEMPT_COUNT_AT_SENTINEL {
+            insn.imm = offset;
+        }
+    }
+    let left =
+        |insn: &BpfInsn| [PREEMPT_COUNT_SENTINEL, PREEMPT_COUNT_AT_SENTINEL].contains(&insn.imm);
+    if insns.iter().any(left) {
+        return Err(bad("unknown use"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn insn(code: u8, dst_src: u8, imm: i32) -> BpfInsn {
+        BpfInsn {
+            code,
+            dst_src,
+            off: 0,
+            imm,
+        }
+    }
+
+    /// What the compiler makes of `bpf_this_cpu_ptr(VARIABLE) + PLACE`.
+    fn reads_the_counter() -> Vec<BpfInsn> {
+        vec![
+            insn(OP_LD_IMM64, 1, PREEMPT_COUNT_SENTINEL),
+            insn(0, 0, PREEMPT_COUNT_SENTINEL),
+            stub(HELPER_THIS_CPU_PTR),
+            insn(OP_ADD64_K, 0, PREEMPT_COUNT_AT_SENTINEL),
+        ]
+    }
+
+    #[test]
+    fn the_preempt_counter_gets_its_place() {
+        let mut insns = reads_the_counter();
+        let place = PreemptCount {
+            variable: 777,
+            offset: 8,
+        };
+        rewrite_preempt_count(&mut insns, "p", Some(place)).expect("rewrite");
+        assert_eq!((insns[0].dst_src, insns[0].imm), (0x31, 777));
+        assert_eq!(insns[1].imm, 0);
+        assert_eq!(
+            (insns[2].code, insns[2].imm),
+            (OP_CALL, HELPER_THIS_CPU_PTR)
+        );
+        assert_eq!(insns[3].imm, 8);
+    }
+
+    #[test]
+    fn without_a_preempt_counter_the_address_is_zero() {
+        let mut insns = reads_the_counter();
+        rewrite_preempt_count(&mut insns, "p", None).expect("rewrite");
+        assert_eq!((insns[0].dst_src, insns[0].imm), (0x01, 0));
+        assert_eq!((insns[2].code, insns[2].imm), (OP_MOV64_K, 0));
+        assert_eq!(insns[3].imm, 0);
+    }
+
+    #[test]
+    fn an_unknown_use_of_the_preempt_counter_is_refused() {
+        let place = PreemptCount {
+            variable: 777,
+            offset: 8,
+        };
+        for (at, other) in [
+            (1, insn(0, 0, 5)),
+            (2, stub(1)),
+            (3, insn(0x1f, 0, PREEMPT_COUNT_AT_SENTINEL)),
+        ] {
+            let mut insns = reads_the_counter();
+            insns[at] = other;
+            let result = rewrite_preempt_count(&mut insns, "p", Some(place));
+            assert!(result.is_err(), "place {at}");
+        }
+        let mut other = vec![stub(1)];
+        rewrite_preempt_count(&mut other, "p", Some(place)).expect("nothing to do");
+        assert_eq!(other[0].imm, 1);
+    }
 
     fn stub(imm: i32) -> BpfInsn {
         BpfInsn {

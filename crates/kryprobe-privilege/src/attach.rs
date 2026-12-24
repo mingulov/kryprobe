@@ -4,8 +4,8 @@
 use crate::fd::OwnedFd;
 use crate::probe::bpf_sys::{
     BPF_LINK_CREATE, BPF_RAW_TRACEPOINT_OPEN, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT,
-    BPF_TRACE_FSESSION, BPF_TRACE_UPROBE_MULTI, LinkTracing, LinkUprobeMulti, RawTracepointOpen,
-    bpf, fd_or_errno,
+    BPF_TRACE_FSESSION, BPF_TRACE_KPROBE_MULTI, BPF_TRACE_KPROBE_SESSION, BPF_TRACE_UPROBE_MULTI,
+    LinkKprobeMulti, LinkTracing, LinkUprobeMulti, RawTracepointOpen, bpf, fd_or_errno,
 };
 use core::ffi::c_void;
 use kryprobe_core::attach::{COUNT_SLOTS, cookie_for};
@@ -283,6 +283,60 @@ pub(crate) fn attach_group_tracing(
     }
 }
 
+/// The attr that links a program of the kprobe kind to one function. `syms`
+/// points to one pointer to its name.
+fn kprobe_link_attr(prog_fd: RawFd, attach_type: u32, syms: *const *const i8) -> LinkKprobeMulti {
+    LinkKprobeMulti {
+        prog_fd: prog_fd as u32,
+        target_fd: 0,
+        attach_type,
+        link_flags: 0,
+        flags: 0,
+        cnt: 1,
+        syms: syms as u64,
+        addrs: 0,
+        cookies: 0,
+    }
+}
+
+/// Attaches one program of the kprobe kind to the kernel function `symbol`,
+/// at its start (`BPF_TRACE_KPROBE_MULTI`) or at start and end
+/// (`BPF_TRACE_KPROBE_SESSION`). The program must be loaded for the same type.
+pub(crate) fn attach_kprobe(
+    prog_fd: &OwnedFd,
+    attach_type: u32,
+    symbol: &str,
+) -> Result<OwnedLink, AttachError> {
+    if attach_type != BPF_TRACE_KPROBE_MULTI && attach_type != BPF_TRACE_KPROBE_SESSION {
+        return Err(AttachError::Rejected {
+            reason: format!("not an attach type of the kprobe kind: {attach_type}"),
+        });
+    }
+    let name = CString::new(symbol)
+        .ok()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| AttachError::Rejected {
+            reason: format!("not a function name: {symbol:?}"),
+        })?;
+    let syms = [name.as_ptr()];
+    let mut attr = kprobe_link_attr(prog_fd.as_raw_fd(), attach_type, syms.as_ptr());
+    // SAFETY: attr, the pointer array and the name outlive the syscall.
+    let ret = unsafe {
+        bpf(
+            BPF_LINK_CREATE,
+            (&raw mut attr).cast::<c_void>(),
+            size_of::<LinkKprobeMulti>() as u32,
+        )
+    };
+    match fd_or_errno(ret) {
+        Ok(fd) => Ok(OwnedLink { _fd: fd }),
+        Err(errno) => Err(AttachError::LinkFailed {
+            stage: "kprobe_link".to_owned(),
+            errno,
+        }),
+    }
+}
+
 /// Links one tracing program, on every kernel that has such programs.
 ///
 /// Linux takes them in `LINK_CREATE` only since 5.19. Older ones have
@@ -448,6 +502,36 @@ mod tests {
         assert_ne!(entry.attach_type, exit.attach_type);
         let err = super::tracing_link_attr(99, 26).expect_err("prog type is not an attach type");
         assert!(matches!(err, super::AttachError::Rejected { .. }), "{err}");
+    }
+
+    #[test]
+    fn kprobe_link_attr_names_one_function_at_its_start() {
+        let name = c"crypto_skcipher_encrypt";
+        let syms = [name.as_ptr()];
+        let attr = super::kprobe_link_attr(9, super::BPF_TRACE_KPROBE_SESSION, syms.as_ptr());
+        // The layout is fixed by `linux/bpf.h`: 16 bytes, then `kprobe_multi`.
+        assert_eq!(std::mem::offset_of!(super::LinkKprobeMulti, flags), 16);
+        assert_eq!(std::mem::offset_of!(super::LinkKprobeMulti, cnt), 20);
+        assert_eq!(std::mem::offset_of!(super::LinkKprobeMulti, syms), 24);
+        assert_eq!(std::mem::offset_of!(super::LinkKprobeMulti, addrs), 32);
+        assert_eq!(std::mem::offset_of!(super::LinkKprobeMulti, cookies), 40);
+        assert_eq!((attr.prog_fd, attr.target_fd, attr.link_flags), (9, 0, 0));
+        assert_eq!((attr.attach_type, attr.flags, attr.cnt), (56, 0, 1));
+        assert_eq!(attr.syms, syms.as_ptr() as u64);
+        assert_eq!((attr.addrs, attr.cookies), (0, 0));
+    }
+
+    #[test]
+    fn kprobe_attach_refuses_mistakes_before_the_kernel_sees_them() {
+        let fd = null_fd();
+        for (kind, name) in [
+            (super::BPF_TRACE_FEXIT, "crypto_skcipher_encrypt"),
+            (super::BPF_TRACE_KPROBE_MULTI, ""),
+            (super::BPF_TRACE_KPROBE_MULTI, "a\0b"),
+        ] {
+            let err = super::attach_kprobe(&fd, kind, name).expect_err("must refuse");
+            assert!(matches!(err, super::AttachError::Rejected { .. }), "{err}");
+        }
     }
 
     #[test]

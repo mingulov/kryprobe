@@ -16,7 +16,7 @@ use crate::call_origin::{CallOrigin, Origins};
 use crate::kcrypto_fence::CloseOutcome;
 use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, read_running_tables, take_overflows};
 use crate::mapops::{MapOpsError, map_delete, map_lookup_bytes, percpu_buffer_len};
-use kryprobe_abi::kcrypto_agg::{KWhoKey, kh_of, try_fold_vwho_bytes};
+use kryprobe_abi::kcrypto_agg::{KWhoKey, NO_USER, kh_of, try_fold_vwho_bytes};
 use kryprobe_abi::kcrypto_ctx::{KCtxKey, VCTX_SIZE, VCtx, try_fold_vctx, vctx_from_bytes};
 use kryprobe_core::error::BackendError;
 use kryprobe_core::ids::PlanGeneration;
@@ -165,8 +165,12 @@ fn clock() -> Result<u64, BackendError> {
 fn skipped_runs(state: &ConfiguredSession) -> Option<u64> {
     let baseline = state.miss_baseline.as_ref()?;
     let current = state.misses_at_end.clone().unwrap_or_else(|| {
-        snapshot_agg_misses(&state.sensor.loaded.progs, &state.miss_sections)
-            .map_err(|err| err.to_string())
+        snapshot_agg_misses(
+            &state.sensor.loaded.progs,
+            &state.sensor.links,
+            &state.miss_sections,
+        )
+        .map_err(|err| err.to_string())
     });
     match miss_terminal_from_join(join_agg_miss_deltas(baseline, &current.ok()?)) {
         MissTerminal::Available(deltas) => Some(
@@ -355,8 +359,10 @@ fn caller_of(
     } else {
         None
     };
+    // The kernel does the work of a softirq for nobody.
+    let named = key.uid != NO_USER && is_of_caller(who.last_ns);
     Ok(Caller {
-        command: is_of_caller(who.last_ns).then(|| command_text(&who.comm)),
+        command: named.then(|| command_text(&who.comm)),
         origin,
     })
 }

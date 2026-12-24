@@ -1283,7 +1283,9 @@ fn ctx_map_full_refuse_new_is_exact() {
     let ktot0 = decode_ktot(&snap0).expect("baseline KTOT");
 
     let sections = miss_sections_for_object(&object).expect("program sections");
-    let misses = || snapshot_agg_misses(&sensor.loaded.progs, &sections).expect("miss counters");
+    let misses = || {
+        snapshot_agg_misses(&sensor.loaded.progs, &sensor.links, &sections).expect("miss counters")
+    };
     let misses0 = misses();
 
     let mut kids = Vec::with_capacity(KIDS);

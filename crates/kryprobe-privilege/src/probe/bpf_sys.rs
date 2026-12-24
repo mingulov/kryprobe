@@ -46,6 +46,10 @@ pub const BPF_TRACE_FENTRY: u32 = 24;
 /// session; floor 7.0+ — value 58 verified on v7.0, v7.0.14, v7.2
 /// and v7.2.6 UAPI headers).
 pub const BPF_TRACE_FSESSION: u32 = 58;
+/// `BPF_TRACE_KPROBE_MULTI` attach type id (Linux 5.18).
+pub const BPF_TRACE_KPROBE_MULTI: u32 = 42;
+/// `BPF_TRACE_KPROBE_SESSION` attach type id (Linux 6.10).
+pub const BPF_TRACE_KPROBE_SESSION: u32 = 56;
 /// Required in map/prog flags when a token fd rides the attr.
 pub const BPF_F_TOKEN_FD: u32 = 1 << 16;
 /// `BPF_OBJ_GET_INFO_BY_FD` command id (M2 sensor identity).
@@ -196,6 +200,31 @@ pub struct LinkUprobeMulti {
     /// Padding, must be zero.
     pub pad: u32,
 }
+
+/// `BPF_LINK_CREATE` attr for `kprobe.multi` and `kprobe.session` links.
+#[derive(Debug)]
+#[repr(C)]
+pub struct LinkKprobeMulti {
+    /// Program fd to link.
+    pub prog_fd: u32,
+    /// Unused, zero.
+    pub target_fd: u32,
+    /// `BPF_TRACE_KPROBE_MULTI` or `BPF_TRACE_KPROBE_SESSION`.
+    pub attach_type: u32,
+    /// Link flags, zero.
+    pub link_flags: u32,
+    /// `kprobe_multi.flags`: 1 for probes at the end of calls.
+    pub flags: u32,
+    /// Number of function names.
+    pub cnt: u32,
+    /// Pointer to `cnt` pointers to function names.
+    pub syms: u64,
+    /// Pointer to addresses. Unused, zero: names and addresses exclude each other.
+    pub addrs: u64,
+    /// Pointer to cookies. Unused, zero.
+    pub cookies: u64,
+}
+const _: () = assert!(size_of::<LinkKprobeMulti>() == 48);
 
 /// `BPF_LINK_CREATE` tracing-attach attr (64 bytes, UAPI order): the
 /// `target_btf_id` union variant + zero tail. `target_btf_id` is 0: the

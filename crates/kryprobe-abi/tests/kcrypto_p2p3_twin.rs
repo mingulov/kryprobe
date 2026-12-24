@@ -6,9 +6,8 @@
 //! (`kcrypto_layout.rs`, `ctx_layout.rs`) pin the host side; these
 //! tests pin the BPF side by source inspection (same
 //! `include_str!` discipline as `kprog_lanes.rs`), plus the P2
-//! privacy proof: the setkey legs read the scalar length argument
-//! and never the key buffer (positive control: `arg(0)` + `arg(2)`
-//! present; `arg(1)` absent).
+//! privacy proof: hooks of functions that take a key or data read the
+//! scalar length argument and never the buffer.
 
 /// Extract the top-level function body starting at `marker` (the `fn
 /// name` line): brace-match from the signature's opening brace to its
@@ -115,39 +114,46 @@ fn bpf_vkeylen_mirror_matches_host_layout() {
     );
 }
 
+/// The `hook!` entry of `symbol`: name, lane, arguments and body.
+fn hook<'a>(src: &'a str, symbol: &str) -> &'a str {
+    let at = src
+        .find(&format!("\n    \"{symbol}\",\n"))
+        .unwrap_or_else(|| panic!("no hook for {symbol}"));
+    let end = src[at..].find("\n);\n").expect("hook ends");
+    &src[at..at + end]
+}
+
 #[test]
-fn setkey_legs_read_len_arg_and_never_the_key_buffer() {
-    // P2 privacy proof (unprivileged half; the privileged
-    // `canary_kcrypto` byte-scan is the live half): each setkey leg
-    // reads arg0 (the frontend transform, for identity) and arg2
-    // (the scalar key length — the capture) and provably never
-    // references arg1 (the key buffer). The positive controls
-    // (`arg(0)` + `arg(2)` present) keep the test honest: an empty
-    // or mis-extracted body fails instead of passing vacuously.
-    // The shared `setkey_observe` helper takes scalars only (no
-    // `.arg(` call at all), so the buffer is unreachable there by
-    // construction, not just by inspection.
+fn hooks_with_data_buffers_read_only_the_object_and_the_length() {
+    // Argument 1 (and 3) of these functions point to keys, seeds or data. A
+    // program gets only what its hook asks for: argument 0, and argument 2,
+    // the length. This holds for both forms of a program.
     let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
-    for leg in ["fn kcrypto_setkey_sk_inner", "fn kcrypto_setkey_aead_inner"] {
-        let body = fn_body(src, leg);
-        assert!(
-            body.contains("arg(0)"),
-            "{leg} must read the transform argument"
-        );
-        assert!(
-            body.contains("arg(2)"),
-            "{leg} must read the scalar key-length argument"
-        );
-        assert!(
-            !body.contains("arg(1)"),
-            "{leg} must never reference the key buffer argument"
-        );
+    for symbol in [
+        "crypto_skcipher_setkey",
+        "crypto_aead_setkey",
+        "crypto_rng_reset",
+        "crypto_akcipher_sync_encrypt",
+        "crypto_akcipher_sync_decrypt",
+        "crypto_shash_update",
+        "crypto_shash_digest",
+        "crypto_shash_finup",
+        "crypto_shash_tfm_digest",
+    ] {
+        let hook = hook(src, symbol);
+        assert!(hook.contains("shape(Some(2), "), "{symbol}: {hook}");
     }
-    let shared = fn_body(src, "fn setkey_observe");
-    assert!(
-        !shared.contains(".arg("),
-        "setkey_observe must take scalars only (no argument reads)"
-    );
+    // Nothing else in the sensor reads the arguments, except the programs at
+    // the start of a call: the first one.
+    let reads = src.matches("context_word(ctx, ").count()
+        - src.matches("$start(context_word(ctx, 0))").count()
+        - src
+            .matches("$start(context_word(ctx, REG_ARGUMENTS[0]))")
+            .count();
+    let form = ["fn fexit_call(", "fn session_start(", "fn session_end("]
+        .map(|name| fn_body(src, name).matches("context_word(ctx, ").count());
+    assert_eq!(form, [3, 2, 1]);
+    assert_eq!(reads, form.iter().sum::<usize>());
 }
 
 #[test]
@@ -174,7 +180,7 @@ fn aeadlen_twin_drops_before_capture_when_gate_off() {
     // sit AFTER the gate call: no chase, hash, read, or tail write
     // runs gate-off.
     for anchor in [
-        "ctx.arg(0)",
+        "call.first",
         "chase_req_tfm",
         "fill_row_key(",
         "read_aead_lens(",
@@ -226,16 +232,18 @@ fn aead_twins_fold_assoclen_and_authsize() {
     // zeros), and fold into the live lane. A twin that stopped
     // folding lengths fails here.
     let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
-    for twin in ["fn kcrypto_aeadenc_len", "fn kcrypto_aeaddec_len"] {
-        let body = fn_body(src, twin);
+    for twin in ["crypto_aead_encrypt_len", "crypto_aead_decrypt_len"] {
         assert!(
-            body.contains("aeadlen_observe("),
+            hook(src, twin).contains("aeadlen_observe("),
             "{twin} must run the shared twin observation"
         );
-        assert!(
-            body.contains("fence_admit(") && body.contains("fence_release("),
-            "{twin} must fence its KCTX writes like every program"
-        );
+    }
+    // Both forms of every hook write only inside the fence.
+    let forms = fn_body(src, "macro_rules! hook");
+    for write in ["$body(fexit_call(ctx, &SHAPE));", "$body(call);"] {
+        let fenced = format!("if fence_admit($prog) {{ {write} fence_release($prog); }}");
+        let words = forms.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains(&fenced), "{write} must be fenced");
     }
     let shared = fn_body(src, "fn aeadlen_observe");
     assert!(

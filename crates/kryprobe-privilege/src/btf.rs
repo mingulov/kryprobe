@@ -666,6 +666,17 @@ impl<'a> Btf<'a> {
     /// pointer unchecked (no BPF leg reads it), and the return
     /// EXACTLY a signed 32-bit int ([`Btf::int_return_exact`]).
     pub(crate) fn shash_proto_id(&self, name: &str, arity: u32) -> Result<(u32, u32), BtfError> {
+        self.shash_root_proto_id(name, arity, "shash_desc")
+    }
+
+    /// [`Btf::shash_proto_id`] for a function whose first argument is a
+    /// pointer to the STRUCT `root`.
+    fn shash_root_proto_id(
+        &self,
+        name: &str,
+        arity: u32,
+        root: &str,
+    ) -> Result<(u32, u32), BtfError> {
         let bad_proto = |reason: String| BtfError::BadPrototype {
             name: name.to_owned(),
             reason,
@@ -701,14 +712,14 @@ impl<'a> Btf<'a> {
         let pointee = self.rec(pointee_id)?;
         if pointee.kind != KIND_STRUCT {
             return Err(bad_proto(format!(
-                "arg0 points at kind {}, not STRUCT shash_desc",
+                "arg0 points at kind {}, not STRUCT {root}",
                 pointee.kind
             )));
         }
-        if !self.name_is(pointee, "shash_desc")? {
-            return Err(bad_proto(
-                "arg0 points at the wrong STRUCT, not shash_desc".to_owned(),
-            ));
+        if !self.name_is(pointee, root)? {
+            return Err(bad_proto(format!(
+                "arg0 points at the wrong STRUCT, not {root}"
+            )));
         }
         let arg1 = read_u32(self.bytes, proto.aux_at + 12, "proto arg1 type")?;
         let buf = self.rec(self.chase_wrappers(arg1)?)?;
@@ -993,6 +1004,10 @@ impl<'a> Btf<'a> {
             | "crypto_ahash_update" => {
                 let (id, pointee) = self.lifecycle_proto_id(name, "ahash_request")?;
                 (id, pointee, "ahash_request")
+            }
+            "crypto_shash_tfm_digest" => {
+                let (id, pointee) = self.shash_root_proto_id(name, 4, "crypto_shash")?;
+                (id, pointee, "crypto_shash")
             }
             "crypto_shash_update" => {
                 let (id, pointee) = self.shash_proto_id(name, 3)?;
@@ -1903,6 +1918,16 @@ impl<'a> Btf<'a> {
         let elem = read_u32(self.bytes, arr.aux_at, "array elem_type")?;
         let nelems = read_u32(self.bytes, arr.aux_at + 8, "array nelems")?;
         Ok((elem, nelems))
+    }
+
+    /// Id of the kernel variable `name`.
+    pub(crate) fn find_variable(&self, name: &str) -> Result<Option<u32>, BtfError> {
+        for (i, rec) in self.types.iter().enumerate() {
+            if rec.kind == KIND_VAR && self.name_is(rec, name)? {
+                return Ok(Some(i as u32 + 1));
+            }
+        }
+        Ok(None)
     }
 
     /// Struct/union id for `name`, directly or through one TYPEDEF.

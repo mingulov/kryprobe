@@ -770,9 +770,8 @@ mod tests {
                             "spike BPF must carry no {section} section"
                         );
                     }
-                    let attach = format!(r#"function = "{name}""#);
                     assert!(
-                        !src.contains(&attach),
+                        !src.contains(&format!("\"{name}\"")),
                         "spike BPF must attach no probe to {name}"
                     );
                 }

@@ -8,7 +8,7 @@
 //!
 //! K1 adds [`parse_kcrypto_object`]: same machinery, fexit shape — the
 //! section allowlist is the `fexit/` prefix (Task-1 fentry migrated per
-//! ruling C1), 1..=22 programs, `.text` optional (stripped objects lack
+//! ruling C1), 1..=47 programs, `.text` optional (stripped objects lack
 //! it per R4), dims asserted against
 //! [`KCRYPTO_MAPS`](crate::bpfloader::KCRYPTO_MAPS).
 
@@ -106,12 +106,28 @@ pub struct ParsedKcrypto {
     pub map_relocs: Vec<MapReloc>,
 }
 
-/// Section-name allowlist for kcrypto objects: the section name must
-/// start with `fexit/` (K1 Task 2, C1; the Task-1 `fentry/` shape is
-/// rejected — K0 G1 re-proven for the exit edge).
+/// Section prefix of the programs that the kernel calls through a trampoline.
+pub(crate) const FEXIT_PREFIX: &str = "fexit/";
+/// Section prefix of the same programs in the `kprobe.session` form.
+pub(crate) const SESSION_PREFIX: &str = "kprobe.session/";
+
+/// Section prefix of a program that runs when a call starts, next to the
+/// trampoline form of the hook.
+pub(crate) const FENTRY_PREFIX: &str = "fentry/";
+
+/// The hook of a kcrypto program section, or `None` for another section.
+pub(crate) fn kcrypto_hook(section: &str) -> Option<&str> {
+    section
+        .strip_prefix(FEXIT_PREFIX)
+        .or_else(|| section.strip_prefix(SESSION_PREFIX))
+        .or_else(|| section.strip_prefix(FENTRY_PREFIX))
+}
+
+/// Section-name allowlist for kcrypto objects: both forms of a hook, and what
+/// runs at the start of a call.
 #[must_use]
 pub fn valid_kcrypto_section(name: &str) -> bool {
-    name.starts_with("fexit/")
+    kcrypto_hook(name).is_some()
 }
 
 /// Dims gate for kcrypto objects: exactly [`KCRYPTO_MAPS`], no missing
@@ -234,20 +250,19 @@ pub fn parse_spine_object(bytes: &[u8]) -> Result<ParsedSpine, LoaderError> {
     })
 }
 
-/// Maximum kcrypto programs in one object (1..=22: the D3 M4 batch outgrew the brief's
-/// 16; v0.5.0 P2/P3 adds the 2 setkey legs + the 2 AEAD lengths twins; v0.5.0
-/// Issue 5 adds the RNG reset leg).
-const KCRYPTO_PROG_MAX: usize = 22;
+/// Maximum kcrypto programs in one object: 23 hooks in two forms, and one
+/// start program.
+const KCRYPTO_PROG_MAX: usize = 47;
 
 /// Parse a kcrypto object: license, KCRYPTO dims, one insn stream per
-/// `fexit/*` section (main section ++ `.text` when present), relocs
+/// program section (main section ++ `.text` when present), relocs
 /// applied, reachability gated. No syscalls.
 ///
 /// `.text` is optional: R4-stripped fexit objects lack it
 /// (`evidence/k0/P1-attach-matrix.txt` R4); when present it must decode
 /// and every stream is gated exactly like the spine path. Program names
 /// come from the first function symbol in each section; the attach id
-/// lookup keys on the section suffix after `fexit/` (see `load_kcrypto`).
+/// lookup keys on the section suffix after the prefix (see `load_kcrypto`).
 pub fn parse_kcrypto_object(bytes: &[u8]) -> Result<ParsedKcrypto, LoaderError> {
     let elf = Elf::parse(bytes).map_err(|err| bad(format!("ELF parse: {err}")))?;
     if elf.header.e_machine != EM_BPF {
@@ -271,7 +286,8 @@ pub fn parse_kcrypto_object(bytes: &[u8]) -> Result<ParsedKcrypto, LoaderError> 
     }
     if sections.is_empty() || sections.len() > KCRYPTO_PROG_MAX {
         return Err(bad(format!(
-            "want 1..=22 programs in `fexit/*` sections, found {}",
+            "want 1..={KCRYPTO_PROG_MAX} programs in `fexit/*`, `kprobe.session/*` and \
+             `fentry/*` sections, found {}",
             sections.len()
         )));
     }
@@ -290,7 +306,7 @@ pub fn parse_kcrypto_object(bytes: &[u8]) -> Result<ParsedKcrypto, LoaderError> 
     let mut programs: Vec<ParsedProg> = Vec::with_capacity(sections.len());
     let mut bases: Vec<(usize, usize)> = Vec::new();
     for (sec_idx, sec_name) in &sections {
-        let symbol = sec_name.strip_prefix("fexit/").unwrap_or_default();
+        let symbol = kcrypto_hook(sec_name).unwrap_or_default();
         if symbol.is_empty() {
             return Err(bad(format!(
                 "section '{sec_name}' has an empty target symbol"
@@ -565,15 +581,18 @@ mod tests {
         use super::valid_kcrypto_section;
         assert!(valid_kcrypto_section("fexit/crypto_alloc_tfm_node"));
         assert!(valid_kcrypto_section("fexit/x"));
+        assert!(valid_kcrypto_section(
+            "kprobe.session/crypto_alloc_tfm_node"
+        ));
+        assert!(!valid_kcrypto_section("kprobe.multi/crypto_alloc_tfm_node"));
         assert!(!valid_kcrypto_section("uprobe.multi"));
         assert!(!valid_kcrypto_section("uretprobe.multi"));
         assert!(!valid_kcrypto_section("fexit"));
         assert!(!valid_kcrypto_section(""));
         assert!(!valid_kcrypto_section("maps"));
         assert!(!valid_kcrypto_section(".text"));
-        // The Task-1 fentry shape no longer parses (C1 migration).
-        assert!(!valid_kcrypto_section("fentry/crypto_alloc_tfm_node"));
-        assert!(!valid_kcrypto_section("fentry/x"));
+        // What runs at the start of a call.
+        assert!(valid_kcrypto_section("fentry/crypto_shash_tfm_digest"));
     }
 
     #[test]
@@ -591,8 +610,9 @@ mod tests {
         // setkey-length map) + KDROPS (fix wave) +
         // 5 ctx-v1 maps (KCTX, KCTX_DROPS, KCTLCLOSED, KCTLCOUNT,
         // KCTXOVF; ADR-0009) + KATTRLOSS (F02 WHO-loss flag) +
-        // KQSKIP (tier-2 C5 queued-omission counter).
-        assert_eq!(good.len(), 18);
+        // KQSKIP (tier-2 C5 queued-omission counter) + KCALL and KOUTER
+        // (calls that run now) + KFAILED (names that do not exist).
+        assert_eq!(good.len(), 21);
         assert!(valid_kcrypto_dims(&good));
         for ctx in ["KCTX", "KCTX_DROPS", "KCTLCLOSED", "KCTLCOUNT", "KCTXOVF"] {
             assert!(

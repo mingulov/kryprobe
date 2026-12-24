@@ -19,7 +19,7 @@
 //! Honest limitations (single exit edge only):
 //! - `lat` stays 0 (no duration from one edge; C4). `first_ns`/`last_ns`
 //!   stamp the first/last SEEN exit edge (C4).
-//! - `ctx` is never `SOFTIRQ` (no stable in-BPF softirq detector).
+//! - A call in a softirq names no process, user or cgroup.
 //! - Identity chase failures (null/exotic inputs) skip the observation
 //!   entirely (including `KTOT`): `KTOT` counts attributed observations,
 //!   so it equals the `KAGG` sum whenever `KAGG` does not overflow.
@@ -56,21 +56,22 @@
 #![no_main]
 
 use aya_ebpf::{
-    EbpfContext as _,
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_pid_tgid, bpf_get_current_task,
         bpf_get_current_uid_gid, bpf_get_stackid, bpf_ktime_get_ns, bpf_probe_read_kernel,
         bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
     },
-    macros::{fexit, map},
+    macros::map,
     maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf, StackTrace},
-    programs::FExitContext,
 };
 // Raw `bpf_get_current_comm` (the safe wrapper's `Result<[u8; 16]>`
 // copies do not fit the 512B frame; `current_comm` below keeps one
 // 16B buffer). Reached via `generated` because the safe wrapper
 // shadows the raw name in `helpers`.
-use aya_ebpf::helpers::generated::bpf_get_current_comm as bpf_get_current_comm_raw;
+use aya_ebpf::helpers::generated::{
+    bpf_get_current_comm as bpf_get_current_comm_raw, bpf_this_cpu_ptr,
+};
+use core::ffi::c_void;
 use core::mem::MaybeUninit;
 // Shared verdict decisions (single source in kryprobe-bpf-shared,
 // the GPL-2.0-only crate — host truth-table-tested, NOT twinned:
@@ -112,7 +113,10 @@ const KRES_QUEUED: u8 = 2;
 
 const KCTX_PROC: u8 = 0;
 const KCTX_KTHREAD: u8 = 1;
+const KCTX_SOFTIRQ: u8 = 2;
 const KCTX_UNKNOWN: u8 = 3;
+/// User of a call that belongs to no process: the kernel's own "no user".
+const NO_USER: u32 = u32::MAX;
 
 const KCTL_IDENT: u8 = 1;
 const KCTL_OVERFLOW: u8 = 4;
@@ -192,7 +196,8 @@ const KPROG_SETKEY_AEAD: u32 = 18;
 const KPROG_AEADENC_LEN: u32 = 19;
 const KPROG_AEADDEC_LEN: u32 = 20;
 const KPROG_RNGRESET: u32 = 21;
-const N_KPROGS: u32 = 22;
+const KPROG_TFMDIGEST: u32 = 22;
+const N_KPROGS: u32 = 23;
 
 /// `BPF_NOEXIST` (`enum bpf_map_update_elem_flags`, UAPI `linux/bpf.h`).
 const BPF_NOEXIST: u64 = 1;
@@ -471,6 +476,16 @@ static KPARAMS: HashMap<u64, VParams> = HashMap::with_max_entries(KAGG_MAX_ENTRI
 // `KATTRLOSS` like any other caller-map insert failure).
 #[map]
 static KKEYLEN: PerCpuHashMap<u64, VKeyLen> = PerCpuHashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
+/// Two arguments of a call that runs now, from its start to its end. Only the
+/// `kprobe.session` programs use it.
+#[map]
+static KCALL: HashMap<u64, [u64; 2]> = HashMap::with_max_entries(16_384, 0);
+/// The transform of a `crypto_shash_tfm_digest` call that runs now, by task.
+#[map]
+static KOUTER: HashMap<u64, u64> = HashMap::with_max_entries(4096, 0);
+/// The number of names that could not be allocated and have a row of their own.
+#[map]
+static KFAILED: Array<u64> = Array::with_max_entries(1, 0);
 #[map]
 static KDROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(N_KPROGS * 8, 0);
 // ctx-v1 maps (ADR-0008): per-context accounting + fence + overflow gate.
@@ -639,14 +654,184 @@ fn current_comm(dst: *mut u8) {
     let _ = unsafe { bpf_get_current_comm_raw(dst as *mut _, 16) };
 }
 
-/// The typed return follows N single-word arguments on an fexit trampoline
-/// (Linux v5.14 selftests/bpf/progs/fexit_test.c). Userspace proves exact arity,
-/// scalar/pointer slot widths and the return type before attaching. The kernel
-/// verifier also validates each resulting constant-offset load. No buffer or
-/// argument contents are exposed. The void destroy hook never calls this.
+/// A call that has just ended: what its hook needs of it.
+struct Call {
+    /// The program's context. Only for the call stack.
+    ctx: *mut c_void,
+    /// The first argument, a pointer.
+    first: u64,
+    /// The other argument that this hook needs, or 0.
+    second: u64,
+    /// The result.
+    ret: u64,
+}
+
+/// Which arguments a hook needs, by position, and where an fexit program finds
+/// the result: after the arguments.
+struct Shape {
+    second: Option<usize>,
+    result: usize,
+}
+
+const fn shape(second: Option<usize>, result: usize) -> Shape {
+    Shape { second, result }
+}
+
+/// Only the request, the descriptor or the transform.
+const fn first_of(arguments: usize) -> Shape {
+    shape(None, arguments)
+}
+
+/// Reads word `index` of the program's context.
 #[inline(always)]
-fn single_word_return<const N: usize>(ctx: &FExitContext) -> u64 {
-    ctx.arg(N)
+fn context_word(ctx: *mut c_void, index: usize) -> u64 {
+    // SAFETY: the kernel checks each load at a constant offset. Userspace
+    // proves the number and the width of the arguments before it attaches.
+    unsafe { ctx.cast::<u64>().add(index).read_volatile() }
+}
+
+/// An fexit program: arguments and result are the words of its context.
+#[inline(always)]
+fn fexit_call(ctx: *mut c_void, shape: &Shape) -> Call {
+    Call {
+        ctx,
+        first: context_word(ctx, 0),
+        second: match shape.second {
+            Some(position) => context_word(ctx, position),
+            None => 0,
+        },
+        ret: context_word(ctx, shape.result),
+    }
+}
+
+/// `bpf_session_is_return` and `bpf_session_cookie`: the loader replaces these
+/// numbers by calls of the kernel functions. Twins:
+/// `kryprobe-privilege/src/bpfloader/kfunc.rs`.
+const KFUNC_IS_RETURN_SENTINEL: usize = 0x5F4B_0001;
+const KFUNC_COOKIE_SENTINEL: usize = 0x5F4B_0002;
+
+/// True at the end of the call, false at its start.
+#[inline(always)]
+fn session_is_return(ctx: *mut c_void) -> bool {
+    // SAFETY: the loader makes it a kernel function that takes the context.
+    unsafe {
+        let is_return: unsafe extern "C" fn(*mut c_void) -> u8 =
+            core::mem::transmute(KFUNC_IS_RETURN_SENTINEL);
+        is_return(ctx) != 0
+    }
+}
+
+/// Eight bytes that belong to this call, from its start to its end.
+#[inline(always)]
+fn session_cookie(ctx: *mut c_void) -> *mut u64 {
+    // SAFETY: as in `session_is_return`.
+    unsafe {
+        let cookie: unsafe extern "C" fn(*mut c_void) -> *mut u64 =
+            core::mem::transmute(KFUNC_COOKIE_SENTINEL);
+        cookie(ctx)
+    }
+}
+
+/// `struct pt_regs` of x86-64 in words: the registers of the first, second and
+/// third argument, and of the result.
+const REG_ARGUMENTS: [usize; 3] = [14, 13, 12];
+const REG_RESULT: usize = 10;
+
+/// A `kprobe.session` program at the start of a call: the registers change
+/// until its end, so it keeps the arguments. One fits into the cookie. Two go
+/// into a map, under the address of the cookie, which no other running call
+/// has.
+#[inline(always)]
+fn session_start(ctx: *mut c_void, shape: &Shape) {
+    let cookie = session_cookie(ctx);
+    let first = context_word(ctx, REG_ARGUMENTS[0]);
+    match shape.second {
+        // SAFETY: the kernel gives every run of the program this word.
+        None => unsafe { cookie.write(first) },
+        Some(position) => {
+            let kept = [first, context_word(ctx, REG_ARGUMENTS[position])];
+            // Without a free place the end of the call counts the drop.
+            let _ = KCALL.insert(cookie as u64, kept, 0);
+        }
+    }
+}
+
+/// The same program at the end of the call.
+#[inline(always)]
+fn session_end(ctx: *mut c_void, shape: &Shape) -> Call {
+    let cookie = session_cookie(ctx);
+    let mut call = Call {
+        ctx,
+        first: 0,
+        second: 0,
+        ret: context_word(ctx, REG_RESULT),
+    };
+    if shape.second.is_none() {
+        // SAFETY: written at the start of this call.
+        call.first = unsafe { cookie.read() };
+        return call;
+    }
+    let key = cookie as u64;
+    if let Some(kept) = KCALL.get_ptr(key) {
+        // SAFETY: a live element of two words; nobody else uses this key.
+        unsafe {
+            call.first = (*kept)[0];
+            call.second = (*kept)[1];
+        }
+        let _ = KCALL.remove(key);
+    }
+    call
+}
+
+/// One hook in two forms with the same body: fexit, and `kprobe.session` for
+/// kernels on which a paused fexit program makes others miss their calls. The
+/// loader picks one. Between admit and release of the ctx-v1 fence a body can
+/// write; a refused one touches nothing.
+///
+/// `$start` also runs when the call starts, and gets the first argument. Next to
+/// the fexit form it is a program of its own.
+macro_rules! hook {
+    ($(#[doc = $text:literal])* $symbol:literal, $name:ident, $prog:ident, $shape:expr, $body:expr $(, $start:expr)?) => {
+        $(#[doc = $text])*
+        #[unsafe(no_mangle)]
+        #[unsafe(link_section = concat!("fexit/", $symbol))]
+        extern "C" fn $name(ctx: *mut c_void) -> i32 {
+            const SHAPE: Shape = $shape;
+            if fence_admit($prog) {
+                $body(fexit_call(ctx, &SHAPE));
+                fence_release($prog);
+            }
+            0
+        }
+
+        const _: () = {
+            #[unsafe(export_name = concat!("session_", $symbol))]
+            #[unsafe(link_section = concat!("kprobe.session/", $symbol))]
+            extern "C" fn session(ctx: *mut c_void) -> i32 {
+                const SHAPE: Shape = $shape;
+                if !session_is_return(ctx) {
+                    session_start(ctx, &SHAPE);
+                    $($start(context_word(ctx, REG_ARGUMENTS[0]));)?
+                    return 0;
+                }
+                let call = session_end(ctx, &SHAPE);
+                if fence_admit($prog) {
+                    $body(call);
+                    fence_release($prog);
+                }
+                0
+            }
+
+            $(
+                #[unsafe(export_name = concat!(stringify!($name), "_start"))]
+                #[unsafe(link_section = concat!("fentry/", $symbol))]
+                extern "C" fn start(ctx: *mut c_void) -> i32 {
+                    $start(context_word(ctx, 0));
+                    0
+                }
+            )?
+        };
+    };
 }
 
 /// Classify an `int`-returning crypto call: 0 → ok; `-EINPROGRESS`/
@@ -678,13 +863,33 @@ fn classify_alloc_ptr(ret: u64) -> u8 {
     }
 }
 
-/// Context classifier: `PF_KTHREAD` on current task flags -> kthread,
-/// else process; a failed task read -> unknown. The flags read
+/// The per-CPU variable with the preempt counter, and the place of the counter
+/// in it: the loader puts in what the running kernel has. Twins:
+/// `kryprobe-privilege/src/bpfloader/kfunc.rs`.
+const PREEMPT_COUNT_SENTINEL: u64 = 0x5F4B_0003_5F4B_0003;
+const PREEMPT_COUNT_AT_SENTINEL: u64 = 0x5F4B_0004;
+/// This bit of the counter is set while the CPU works on a softirq.
+const SOFTIRQ_OFFSET: u32 = 0x100;
+
+/// True while the CPU works on a softirq, such as received packets. The task
+/// that seems to run has only been interrupted.
+#[inline(always)]
+fn in_softirq() -> bool {
+    // SAFETY: the loader makes the argument a per-CPU variable of the kernel,
+    // or the result 0.
+    let variable = unsafe { bpf_this_cpu_ptr(PREEMPT_COUNT_SENTINEL as *const c_void) };
+    read_u32((variable as u64).wrapping_add(PREEMPT_COUNT_AT_SENTINEL)) & SOFTIRQ_OFFSET != 0
+}
+
+/// Context classifier: softirq, else `PF_KTHREAD` on current task flags ->
+/// kthread, else process; a failed task read -> unknown. The flags read
 /// fail-opens to `PROC` (a skipped observation would break call
 /// exactness; the current task + flags read cannot realistically fail).
-/// `SOFTIRQ` is never returned (no stable detector).
 #[inline(always)]
 fn classify_ctx(task_flags: u32, pf_kthread: u32) -> u8 {
+    if in_softirq() {
+        return KCTX_SOFTIRQ;
+    }
     // SAFETY: helper with no pointer arguments.
     let task = unsafe { bpf_get_current_task() };
     if task == 0 {
@@ -1309,7 +1514,17 @@ fn ctx_overflow_path(prog: u32, kh: u64, head: u64, lens: u64, now: u64) {
 ///
 /// `key_slot` must span 32 exclusive, 8-aligned stack bytes.
 #[inline(always)]
-fn build_ctx_key(kh: u64, key_slot: *mut KCtxKey) {
+fn build_ctx_key(kh: u64, ctx_class: u8, key_slot: *mut KCtxKey) {
+    if ctx_class == KCTX_SOFTIRQ {
+        unsafe {
+            core::ptr::addr_of_mut!((*key_slot).kh).write(kh);
+            core::ptr::addr_of_mut!((*key_slot).cgroup).write_volatile(0);
+            core::ptr::addr_of_mut!((*key_slot).tgid).write_volatile(0);
+            core::ptr::addr_of_mut!((*key_slot).uid).write_volatile(NO_USER);
+            core::ptr::addr_of_mut!((*key_slot).start_ns).write_volatile(0);
+        }
+        return;
+    }
     let pid_tgid = bpf_get_current_pid_tgid();
     // SAFETY: raw helper, no pointer arguments (same call as `who_upsert`).
     let cgroup = unsafe { bpf_get_current_cgroup_id() };
@@ -1364,6 +1579,7 @@ fn build_ctx_key(kh: u64, key_slot: *mut KCtxKey) {
 fn ctx_record(
     prog: u32,
     kh: u64,
+    ctx_class: u8,
     now: u64,
     nbytes: u64,
     res: u8,
@@ -1374,7 +1590,7 @@ fn ctx_record(
     // SAFETY: `scratch` spans 144+ bytes; the carves below (0..112,
     // 112..144) are inside it, disjoint, and 8-aligned.
     let key_slot = unsafe { scratch.add(112) } as *mut KCtxKey;
-    build_ctx_key(kh, key_slot);
+    build_ctx_key(kh, ctx_class, key_slot);
     // SAFETY: fully initialized above.
     let key_ref: &KCtxKey = unsafe { &*key_slot };
     if let Some(found) = KCTX.get_ptr_mut(key_ref) {
@@ -1526,11 +1742,13 @@ unsafe fn chase_parent(base: *mut VWho) {
 /// `base` must span a writable `VWho` (the scratch head); `wkey` and
 /// `comm` must be live across the call.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn who_upsert(
     prog: u32,
     base: *mut VWho,
-    ctx: &FExitContext,
+    ctx: *mut c_void,
     wkey: &KWhoKey,
+    named: bool,
     tid: u32,
     comm: &[u8; 16],
     now: u64,
@@ -1550,8 +1768,13 @@ unsafe fn who_upsert(
         core::ptr::addr_of_mut!((*base).tid).write(tid);
         // SAFETY: helpers with no pointer arguments (results used
         // inline: no temporary survives to the frame).
-        core::ptr::addr_of_mut!((*base).uid).write(bpf_get_current_uid_gid() as u32);
-        core::ptr::addr_of_mut!((*base).cgroup).write(bpf_get_current_cgroup_id());
+        if named {
+            core::ptr::addr_of_mut!((*base).uid).write(bpf_get_current_uid_gid() as u32);
+            core::ptr::addr_of_mut!((*base).cgroup).write(bpf_get_current_cgroup_id());
+        } else {
+            core::ptr::addr_of_mut!((*base).uid).write_volatile(NO_USER);
+            core::ptr::addr_of_mut!((*base).cgroup).write_volatile(0);
+        }
         // Parent chase iff `parent_ok`, fail-soft zeros (`pcomm`
         // pre-zeroed: volatile, so no zero chain fuses into memset;
         // `ppid` likewise, overwritten on chase success).
@@ -1563,21 +1786,23 @@ unsafe fn who_upsert(
             j += 1;
         }
         core::ptr::addr_of_mut!((*base).ppid).write_volatile(0);
-        chase_parent(base);
+        if named {
+            chase_parent(base);
+        }
         // Stack id, first-seen only: the raw helper return (id, or
         // the negative errno when the helper refuses — no row).
         // The `&KSTACK` address is the same map-reference pattern
         // aya's own map methods emit (an `R_BPF_64_64` reloc the
-        // raw loader patches by symbol name); `ctx.as_ptr()` feeds
+        // raw loader patches by symbol name); `ctx` feeds
         // the `ARG_PTR_TO_CTX` slot (kernel-stack collection needs
         // no regs from it).
         let stack_map = &KSTACK as *const StackTrace as *mut _;
-        // SAFETY: (fexit ctx, stack-trace map, kernel-stack flags).
-        let mut stack = bpf_get_stackid(ctx.as_ptr(), stack_map, BPF_F_FAST_STACK_CMP);
+        // SAFETY: (own ctx, stack-trace map, kernel-stack flags).
+        let mut stack = bpf_get_stackid(ctx, stack_map, BPF_F_FAST_STACK_CMP);
         if stack == -EEXIST {
             // Another stack has this place in the table. Without its
             // first frame, which is this program, it gets another one.
-            stack = bpf_get_stackid(ctx.as_ptr(), stack_map, BPF_F_FAST_STACK_CMP | 1);
+            stack = bpf_get_stackid(ctx, stack_map, BPF_F_FAST_STACK_CMP | 1);
         }
         core::ptr::addr_of_mut!((*base).stack).write(stack as i32);
         // Zero tallies + stamps: the percpu insert lands this
@@ -1688,15 +1913,17 @@ fn record_kerr(prog: u32, kh: u64, kerr: i32) {
 #[allow(clippy::too_many_arguments)]
 fn who_record(
     prog: u32,
-    ctx: &FExitContext,
+    ctx: *mut c_void,
     kh: u64,
+    ctx_class: u8,
     now: u64,
     alg: u64,
     kerr: i32,
     scratch: *mut u8,
 ) {
+    let named = ctx_class != KCTX_SOFTIRQ;
     // SAFETY: helper with no pointer arguments.
-    let pid_tgid = bpf_get_current_pid_tgid();
+    let pid_tgid = if named { bpf_get_current_pid_tgid() } else { 0 };
     let tgid = (pid_tgid >> 32) as u32;
     let tid = pid_tgid as u32;
     // SAFETY: `scratch` spans 120 bytes; the key/comm carves below are
@@ -1709,7 +1936,15 @@ fn who_record(
     }
     // SAFETY: fully initialized above.
     let wkey: &KWhoKey = unsafe { &*wkey_ptr };
-    current_comm(unsafe { scratch.add(104) });
+    if named {
+        current_comm(unsafe { scratch.add(104) });
+    } else {
+        // SAFETY: the comm carve, 16 bytes, 8-aligned.
+        unsafe {
+            scratch.add(104).cast::<u64>().write_volatile(0);
+            scratch.add(112).cast::<u64>().write_volatile(0);
+        }
+    }
     // SAFETY: `current_comm` writes all 16 bytes.
     let comm: &[u8; 16] = unsafe { &*(scratch.add(104) as *const [u8; 16]) };
     if let Some(found) = KWHO.get_ptr_mut(wkey) {
@@ -1724,7 +1959,7 @@ fn who_record(
         // SAFETY: `base` is the scratch head (a writable `VWho`);
         // `wkey`/`comm` carves are live across the call.
         unsafe {
-            who_upsert(prog, base, ctx, wkey, tid, comm, now);
+            who_upsert(prog, base, ctx, wkey, named, tid, comm, now);
         }
         // SAFETY: scratch @ 0 spans 88 bytes; the who init value is
         // dead (copied into the map by the insert above).
@@ -1848,6 +2083,58 @@ fn fill_row_key(
     Some((alg_len, drv_len))
 }
 
+/// Any user can ask for names that do not exist, through `AF_ALG` sockets. More
+/// than this many share one row, or they would fill the table.
+const FAILED_NAMES: u64 = 128;
+/// The name of that row, in words: a table of bytes would need a data section.
+const OTHER_NAMES: [u32; 4] = [
+    u32::from_ne_bytes(*b"(oth"),
+    u32::from_ne_bytes(*b"er n"),
+    u32::from_ne_bytes(*b"ames"),
+    u32::from_ne_bytes(*b")\0\0\0"),
+];
+
+/// Whether the name of a failed allocation has a row, or may get one. `base` is
+/// a filled row key.
+#[inline(always)]
+fn may_have_row(base: *const u8) -> bool {
+    // SAFETY: `base` spans the 260 initialized bytes of a key; the struct is
+    // packed.
+    if KAGG.get_ptr(unsafe { &*base.cast::<KAgg>() }).is_some() {
+        return true;
+    }
+    let Some(names) = KFAILED.get_ptr_mut(0) else {
+        return false;
+    };
+    // SAFETY: a value of an array map. Two CPUs can count one name less.
+    unsafe {
+        let more = *names < FAILED_NAMES;
+        *names += u64::from(more);
+        more
+    }
+}
+
+/// Puts [`OTHER_NAMES`] into the row key at `base`; returns its length.
+#[inline(always)]
+fn forget_name(base: *mut u8) -> u32 {
+    let name = unsafe { base.add(4) }.cast::<u32>();
+    let mut i = 0usize;
+    while i < 32 {
+        // SAFETY: the name is 128 bytes long, and the key is aligned to 8.
+        unsafe { name.add(i).write_volatile(0) };
+        i += 1;
+    }
+    let [a, b, c, d] = OTHER_NAMES;
+    // SAFETY: as above.
+    unsafe {
+        name.write_volatile(a);
+        name.add(1).write_volatile(b);
+        name.add(2).write_volatile(c);
+        name.add(3).write_volatile(d);
+    }
+    13
+}
+
 /// Record one attributed observation: build the key (volatile-zeroed,
 /// then filled), update `KTOT` always, update-or-insert `KAGG` (overflow
 /// path on map-full), then the first-seen `KIDN` gate + `IDENT` event.
@@ -1881,7 +2168,7 @@ fn observe(
     cfg: &Cfg,
     alg: u64,
     kerr: i32,
-    ctx: &FExitContext,
+    ctx: *mut c_void,
 ) -> i32 {
     // 264B 8-aligned key slot (the 260B `KAgg` bytes + 4 slack):
     // every access below goes through byte pointers (as before),
@@ -1895,6 +2182,8 @@ fn observe(
     else {
         return 0;
     };
+    let named = op != KOP_ALLOC || res != KRES_ERR || may_have_row(base);
+    let alg_len = if named { alg_len } else { forget_name(base) };
     // Borrow the slot directly (no `assume_init` copy: a second 260B
     // key on the 512B frame overflows it).
     //
@@ -1957,6 +2246,7 @@ fn observe(
     ctx_record(
         prog,
         kh,
+        ctx_class,
         now,
         nbytes,
         res,
@@ -1989,7 +2279,16 @@ fn observe(
     // SAFETY: `aux` spans 120 exclusive stack bytes, 8-aligned; the
     // `VAgg` zero above is dead (copied into the map by the insert, or
     // never built on the hit path).
-    who_record(prog, ctx, kh, now, alg, kerr, aux.as_mut_ptr() as *mut u8);
+    who_record(
+        prog,
+        ctx,
+        kh,
+        ctx_class,
+        now,
+        alg,
+        kerr,
+        aux.as_mut_ptr() as *mut u8,
+    );
     0
 }
 
@@ -2050,38 +2349,34 @@ fn load_cfg() -> Option<Cfg> {
 }
 
 // ---------------------------------------------------------------------------
-// Programs (22 fexit points: 9 core + 11 route + 2 aeadlen twins;
+// Programs (23 fexit points: 9 core + 12 route + 2 aeadlen twins;
 // section suffix = attach entry; each twin carries its own
 // `_len`-suffixed section (same-named sections merge at link time),
 // matched to its main leg's validated symbol by the loader)
 // ---------------------------------------------------------------------------
 
-/// `crypto_alloc_tfm_node(alg_name, ...)` exit: requested-name identity
-/// (`drv` zeros — the driver is not chosen yet); result via `ERR_PTR`.
-#[fexit(function = "crypto_alloc_tfm_node")]
-pub fn kcrypto_alloc(ctx: FExitContext) -> i32 {
-    // ctx-v1 fence: admit first (refused entrants touch nothing),
-    // single release epilogue after the last write.
-    if !fence_admit(KPROG_ALLOC) {
-        return 0;
-    }
-    let rc = kcrypto_alloc_inner(ctx);
-    fence_release(KPROG_ALLOC);
-    rc
-}
+hook!(
+    /// `crypto_alloc_tfm_node(alg_name, ...)` exit: requested-name identity
+    /// (`drv` zeros — the driver is not chosen yet); result via `ERR_PTR`.
+    "crypto_alloc_tfm_node",
+    kcrypto_alloc,
+    KPROG_ALLOC,
+    shape(Some(1), 5),
+    kcrypto_alloc_inner
+);
 
 #[inline(always)]
-fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_alloc_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_ALLOC, KDROPS_CFG);
         return 0;
     };
-    let name: u64 = ctx.arg(0);
+    let name: u64 = call.first;
     if name == 0 {
         drop_inc(KPROG_ALLOC, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<5>(&ctx);
+    let ret = call.ret;
     let res = classify_alloc_ptr(ret);
     // First-errno input: the decoded negative errno of an `ERR_PTR`
     // (else 0 = no record); the params chase runs on the returned tfm
@@ -2119,7 +2414,7 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
     let alg = if res == KRES_ERR || !params_ok {
         0
     } else {
-        let frontend: u64 = ctx.arg(1);
+        let frontend: u64 = call.second;
         // Checked read (tier-2 C2 BLOCKER): a faulted `tfmsize`
         // read skips enrichment (`alg` 0 — `record_params` needs a
         // nonzero alg) instead of degrading to a `ret + 0` chase —
@@ -2140,29 +2435,27 @@ fn kcrypto_alloc_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         kerr,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_destroy_tfm(mem, tfm)` exit cannot establish a live transform.
-/// A final release already freed it; even a successful probe read could
-/// return recycled storage. Zeroing before free does not preserve zeroes
-/// after free (6.12 reproduced a nonzero chase followed by a name fault).
-/// Retain the attached boundary and its explicit skip count, without
-/// reading either argument or target memory. C1 remains fexit-only; C7
-/// supplies no destroy identity or return-value observation.
-#[fexit(function = "crypto_destroy_tfm")]
-pub fn kcrypto_destroy(_ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_DESTROY) {
-        return 0;
-    }
-    let rc = kcrypto_destroy_inner();
-    fence_release(KPROG_DESTROY);
-    rc
-}
+hook!(
+    /// `crypto_destroy_tfm(mem, tfm)` exit cannot establish a live transform.
+    /// A final release already freed it; even a successful probe read could
+    /// return recycled storage. Zeroing before free does not preserve zeroes
+    /// after free (6.12 reproduced a nonzero chase followed by a name fault).
+    /// Retain the attached boundary and its explicit skip count, without
+    /// reading either argument or target memory. C1 remains fexit-only; C7
+    /// supplies no destroy identity or return-value observation.
+    "crypto_destroy_tfm",
+    kcrypto_destroy,
+    KPROG_DESTROY,
+    first_of(0),
+    kcrypto_destroy_inner
+);
 
 #[inline(always)]
-fn kcrypto_destroy_inner() -> i32 {
+fn kcrypto_destroy_inner(_call: Call) -> i32 {
     if load_cfg().is_none() {
         drop_inc(KPROG_DESTROY, KDROPS_CFG);
         return 0;
@@ -2172,32 +2465,30 @@ fn kcrypto_destroy_inner() -> i32 {
     0
 }
 
-/// `crypto_skcipher_encrypt(req)` exit: `cryptlen` @ 0 bytes (first member
-/// — host-BTF-verified: `skcipher_request.cryptlen` @ 0 on
-/// `/sys/kernel/btf/vmlinux`; C3: the loader asserts 0-ness from live BTF
-/// at resolve time and the suite re-verifies).
-#[fexit(function = "crypto_skcipher_encrypt")]
-pub fn kcrypto_skenc(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_SKENC) {
-        return 0;
-    }
-    let rc = kcrypto_skenc_inner(ctx);
-    fence_release(KPROG_SKENC);
-    rc
-}
+hook!(
+    /// `crypto_skcipher_encrypt(req)` exit: `cryptlen` @ 0 bytes (first member
+    /// — host-BTF-verified: `skcipher_request.cryptlen` @ 0 on
+    /// `/sys/kernel/btf/vmlinux`; C3: the loader asserts 0-ness from live BTF
+    /// at resolve time and the suite re-verifies).
+    "crypto_skcipher_encrypt",
+    kcrypto_skenc,
+    KPROG_SKENC,
+    first_of(1),
+    kcrypto_skenc_inner
+);
 
 #[inline(always)]
-fn kcrypto_skenc_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_skenc_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_SKENC, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_SKENC, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     // Classify FIRST (tier-2 C5 MAJOR): these are raw APIs
     // returning the provider status directly (`crypto/skcipher.c`,
     // 7.4 tree) — on QUEUED the request lifetime at fexit is
@@ -2228,33 +2519,31 @@ fn kcrypto_skenc_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_skcipher_decrypt(req)` exit: `cryptlen` @ 0 bytes (first member).
-#[fexit(function = "crypto_skcipher_decrypt")]
-pub fn kcrypto_skdec(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_SKDEC) {
-        return 0;
-    }
-    let rc = kcrypto_skdec_inner(ctx);
-    fence_release(KPROG_SKDEC);
-    rc
-}
+hook!(
+    /// `crypto_skcipher_decrypt(req)` exit: `cryptlen` @ 0 bytes (first member).
+    "crypto_skcipher_decrypt",
+    kcrypto_skdec,
+    KPROG_SKDEC,
+    first_of(1),
+    kcrypto_skdec_inner
+);
 
 #[inline(always)]
-fn kcrypto_skdec_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_skdec_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_SKDEC, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_SKDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     // Classify FIRST (tier-2 C5 MAJOR — same raw-API
     // argument as the encrypt leg): length and chase both run
     // only off-QUEUED via the shared lazy pins.
@@ -2281,34 +2570,32 @@ fn kcrypto_skdec_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_aead_encrypt(req)` exit: `base` @ 0 (first member); bytes from
-/// the KCFG `aead_cryptlen_off` (C2 — all families fill bytes).
-#[fexit(function = "crypto_aead_encrypt")]
-pub fn kcrypto_aeadenc(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AEADENC) {
-        return 0;
-    }
-    let rc = kcrypto_aeadenc_inner(ctx);
-    fence_release(KPROG_AEADENC);
-    rc
-}
+hook!(
+    /// `crypto_aead_encrypt(req)` exit: `base` @ 0 (first member); bytes from
+    /// the KCFG `aead_cryptlen_off` (C2 — all families fill bytes).
+    "crypto_aead_encrypt",
+    kcrypto_aeadenc,
+    KPROG_AEADENC,
+    first_of(1),
+    kcrypto_aeadenc_inner
+);
 
 #[inline(always)]
-fn kcrypto_aeadenc_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_aeadenc_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AEADENC, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_AEADENC, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     // Classify FIRST (tier-2 C5 MAJOR): raw API returning
     // the provider status directly (`crypto/aead.c`, 7.4 tree)
     // — an AEAD completion can free the allocation containing
@@ -2337,34 +2624,32 @@ fn kcrypto_aeadenc_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_aead_decrypt(req)` exit: `base` @ 0 (first member); bytes from
-/// the KCFG `aead_cryptlen_off` (C2).
-#[fexit(function = "crypto_aead_decrypt")]
-pub fn kcrypto_aeaddec(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AEADDEC) {
-        return 0;
-    }
-    let rc = kcrypto_aeaddec_inner(ctx);
-    fence_release(KPROG_AEADDEC);
-    rc
-}
+hook!(
+    /// `crypto_aead_decrypt(req)` exit: `base` @ 0 (first member); bytes from
+    /// the KCFG `aead_cryptlen_off` (C2).
+    "crypto_aead_decrypt",
+    kcrypto_aeaddec,
+    KPROG_AEADDEC,
+    first_of(1),
+    kcrypto_aeaddec_inner
+);
 
 #[inline(always)]
-fn kcrypto_aeaddec_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_aeaddec_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AEADDEC, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_AEADDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     // Classify FIRST (tier-2 C5 MAJOR — same raw-API
     // argument as the encrypt leg): length and chase both run
     // only off-QUEUED via the shared lazy pins.
@@ -2391,34 +2676,32 @@ fn kcrypto_aeaddec_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_ahash_digest(req)` exit: `base` @ 0 (first member); bytes from
-/// the KCFG `ahash_nbytes_off` (C2).
-#[fexit(function = "crypto_ahash_digest")]
-pub fn kcrypto_ahash(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AHASH) {
-        return 0;
-    }
-    let rc = kcrypto_ahash_inner(ctx);
-    fence_release(KPROG_AHASH);
-    rc
-}
+hook!(
+    /// `crypto_ahash_digest(req)` exit: `base` @ 0 (first member); bytes from
+    /// the KCFG `ahash_nbytes_off` (C2).
+    "crypto_ahash_digest",
+    kcrypto_ahash,
+    KPROG_AHASH,
+    first_of(1),
+    kcrypto_ahash_inner
+);
 
 #[inline(always)]
-fn kcrypto_ahash_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_ahash_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AHASH, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_AHASH, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     let res = classify_ret(ret as i32);
     // Queued length is unavailable (tier-2 C5 MAJOR): a digest
     // completion can free the request storage, and a probe read
@@ -2451,43 +2734,44 @@ fn kcrypto_ahash_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_shash_digest(desc, data, len, out)` exit: `tfm` @ 0 in the desc
-/// (first member — C3); the `crypto_shash`→`crypto_tfm` step adds the
-/// KCFG `shash_base` (loader-resolved: @0 on 7.0, @8 on 6.12);
-/// `len` = `arg2`.
-#[fexit(function = "crypto_shash_digest")]
-pub fn kcrypto_shash(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_SHASH) {
-        return 0;
-    }
-    let rc = kcrypto_shash_inner(ctx);
-    fence_release(KPROG_SHASH);
-    rc
-}
+hook!(
+    /// `crypto_shash_digest(desc, data, len, out)` exit: `tfm` @ 0 in the desc
+    /// (first member — C3); the `crypto_shash`→`crypto_tfm` step adds the
+    /// KCFG `shash_base` (loader-resolved: @0 on 7.0, @8 on 6.12);
+    /// `len` = `arg2`.
+    "crypto_shash_digest",
+    kcrypto_shash,
+    KPROG_SHASH,
+    shape(Some(2), 4),
+    kcrypto_shash_inner
+);
 
 #[inline(always)]
-fn kcrypto_shash_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_shash_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_SHASH, KDROPS_CFG);
         return 0;
     };
-    let desc: u64 = ctx.arg(0);
+    let desc: u64 = call.first;
     if desc == 0 {
         drop_inc(KPROG_SHASH, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<4>(&ctx);
+    let ret = call.ret;
     // Low 32 bits are the `unsigned int` len whatever the caller
     // extension did (R2-M2: the full 64-bit slot would let upper
     // register bits pollute byte totals).
-    let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    let len: u64 = call.second & 0xffff_ffff;
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_SHASH, KDROPS_CHASE);
+        return 0;
+    }
+    if part_of_tfm_digest(shash) {
         return 0;
     }
     let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
@@ -2506,35 +2790,109 @@ fn kcrypto_shash_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_shash_finup(desc, data, len, out)` exit: same chase as digest.
-#[fexit(function = "crypto_shash_finup")]
-pub fn kcrypto_finup(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_FINUP) {
-        return 0;
-    }
-    let rc = kcrypto_finup_inner(ctx);
-    fence_release(KPROG_FINUP);
-    rc
+/// The task that runs now, and apart from it the softirq that interrupted it.
+#[inline(always)]
+fn running() -> u64 {
+    // SAFETY: helper with no arguments; the address is only a key.
+    let task = unsafe { bpf_get_current_task() } as u64;
+    task | in_softirq() as u64
 }
 
 #[inline(always)]
-fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
+fn tfm_digest_starts(shash: u64) {
+    // Without a free place this digest can count twice.
+    let _ = KOUTER.insert(running(), shash, 0);
+}
+
+/// True once for the digest that `crypto_shash_tfm_digest` makes itself.
+#[inline(always)]
+fn part_of_tfm_digest(shash: u64) -> bool {
+    let task = running();
+    let Some(outer) = KOUTER.get_ptr(task) else {
+        return false;
+    };
+    // SAFETY: a live element; only this task writes it.
+    if unsafe { outer.read() } != shash {
+        return false;
+    }
+    let _ = KOUTER.remove(task);
+    true
+}
+
+hook!(
+    /// `crypto_shash_tfm_digest(tfm, data, len, out)` exit: one digest. Up to
+    /// 6.1 it calls `crypto_shash_digest`, and newer kernels have the compiler
+    /// put that function into this one. Its start leaves a mark, so that the
+    /// inner call does not count as well.
+    "crypto_shash_tfm_digest",
+    kcrypto_tfmdigest,
+    KPROG_TFMDIGEST,
+    shape(Some(2), 4),
+    kcrypto_tfmdigest_inner,
+    tfm_digest_starts
+);
+
+#[inline(always)]
+fn kcrypto_tfmdigest_inner(call: Call) -> i32 {
+    let _ = KOUTER.remove(running());
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_TFMDIGEST, KDROPS_CFG);
+        return 0;
+    };
+    let shash: u64 = call.first;
+    if shash == 0 {
+        drop_inc(KPROG_TFMDIGEST, KDROPS_ARGNULL);
+        return 0;
+    }
+    let ret = call.ret;
+    let len: u64 = call.second & 0xffff_ffff;
+    let alg = chase_tfm(shash.wrapping_add(cfg.shash_base as u64), cfg.tfm_alg);
+    if alg == 0 {
+        drop_inc(KPROG_TFMDIGEST, KDROPS_CHASE);
+        return 0;
+    }
+    observe(
+        KPROG_TFMDIGEST,
+        KFAM_SHASH,
+        KOP_DIGEST,
+        classify_sync_ret(ret as i32),
+        len,
+        alg.wrapping_add(cfg.alg_name as u64),
+        alg.wrapping_add(cfg.alg_drv as u64),
+        &cfg,
+        alg,
+        ret as i32,
+        call.ctx,
+    )
+}
+
+hook!(
+    /// `crypto_shash_finup(desc, data, len, out)` exit: same chase as digest.
+    "crypto_shash_finup",
+    kcrypto_finup,
+    KPROG_FINUP,
+    shape(Some(2), 4),
+    kcrypto_finup_inner
+);
+
+#[inline(always)]
+fn kcrypto_finup_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_FINUP, KDROPS_CFG);
         return 0;
     };
-    let desc: u64 = ctx.arg(0);
+    let desc: u64 = call.first;
     if desc == 0 {
         drop_inc(KPROG_FINUP, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<4>(&ctx);
+    let ret = call.ret;
     // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
-    let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    let len: u64 = call.second & 0xffff_ffff;
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_FINUP, KDROPS_CHASE);
@@ -2556,37 +2914,35 @@ fn kcrypto_finup_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_ahash_final(req)` exit: same chase as digest, but zero
-/// bytes — finalization consumes prior state and ignores
-/// `req->nbytes` (whatever it retains belongs to the last update,
-/// whose leg carries the bytes; charging it here would double-count
-/// once the update hook lands).
-#[fexit(function = "crypto_ahash_final")]
-pub fn kcrypto_ahashfinal(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AHASHFINAL) {
-        return 0;
-    }
-    let rc = kcrypto_ahashfinal_inner(ctx);
-    fence_release(KPROG_AHASHFINAL);
-    rc
-}
+hook!(
+    /// `crypto_ahash_final(req)` exit: same chase as digest, but zero
+    /// bytes — finalization consumes prior state and ignores
+    /// `req->nbytes` (whatever it retains belongs to the last update,
+    /// whose leg carries the bytes; charging it here would double-count
+    /// once the update hook lands).
+    "crypto_ahash_final",
+    kcrypto_ahashfinal,
+    KPROG_AHASHFINAL,
+    first_of(1),
+    kcrypto_ahashfinal_inner
+);
 
 #[inline(always)]
-fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_ahashfinal_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AHASHFINAL, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_AHASHFINAL, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     let res = classify_ret(ret as i32);
     // Queued identity is unavailable (tier-2 C4 MAJOR — the
     // shared `chase_for_res` pin; final is a finup passthrough
@@ -2610,33 +2966,31 @@ fn kcrypto_ahashfinal_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_ahash_finup(req)` exit: same chase as digest.
-#[fexit(function = "crypto_ahash_finup")]
-pub fn kcrypto_ahashfinup(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AHASHFINUP) {
-        return 0;
-    }
-    let rc = kcrypto_ahashfinup_inner(ctx);
-    fence_release(KPROG_AHASHFINUP);
-    rc
-}
+hook!(
+    /// `crypto_ahash_finup(req)` exit: same chase as digest.
+    "crypto_ahash_finup",
+    kcrypto_ahashfinup,
+    KPROG_AHASHFINUP,
+    first_of(1),
+    kcrypto_ahashfinup_inner
+);
 
 #[inline(always)]
-fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_ahashfinup_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AHASHFINUP, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_AHASHFINUP, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     let res = classify_ret(ret as i32);
     // Queued input length is unavailable (tier-2 MAJOR#3 — same
     // shared `nbytes_for_res` as the update leg):
@@ -2670,34 +3024,32 @@ fn kcrypto_ahashfinup_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_ahash_init(req)` exit: per-request setup; no byte count
-/// exists at init, so `nbytes` is 0 (never guessed).
-#[fexit(function = "crypto_ahash_init")]
-pub fn kcrypto_ahashinit(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AHASHINIT) {
-        return 0;
-    }
-    let rc = kcrypto_ahashinit_inner(ctx);
-    fence_release(KPROG_AHASHINIT);
-    rc
-}
+hook!(
+    /// `crypto_ahash_init(req)` exit: per-request setup; no byte count
+    /// exists at init, so `nbytes` is 0 (never guessed).
+    "crypto_ahash_init",
+    kcrypto_ahashinit,
+    KPROG_AHASHINIT,
+    first_of(1),
+    kcrypto_ahashinit_inner
+);
 
 #[inline(always)]
-fn kcrypto_ahashinit_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_ahashinit_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AHASHINIT, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_AHASHINIT, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     let res = classify_ret(ret as i32);
     // Queued identity is unavailable (tier-2 C4 MAJOR — the
     // shared `chase_for_res` pin; init returns the alg verdict
@@ -2721,36 +3073,34 @@ fn kcrypto_ahashinit_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_shash_update(desc, data, len)` exit: same chase as digest;
-/// `len` = `arg2`.
-#[fexit(function = "crypto_shash_update")]
-pub fn kcrypto_shashupdate(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_SHASHUPDATE) {
-        return 0;
-    }
-    let rc = kcrypto_shashupdate_inner(ctx);
-    fence_release(KPROG_SHASHUPDATE);
-    rc
-}
+hook!(
+    /// `crypto_shash_update(desc, data, len)` exit: same chase as digest;
+    /// `len` = `arg2`.
+    "crypto_shash_update",
+    kcrypto_shashupdate,
+    KPROG_SHASHUPDATE,
+    shape(Some(2), 3),
+    kcrypto_shashupdate_inner
+);
 
 #[inline(always)]
-fn kcrypto_shashupdate_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_shashupdate_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_SHASHUPDATE, KDROPS_CFG);
         return 0;
     };
-    let desc: u64 = ctx.arg(0);
+    let desc: u64 = call.first;
     if desc == 0 {
         drop_inc(KPROG_SHASHUPDATE, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<3>(&ctx);
+    let ret = call.ret;
     // Low 32 bits are the `unsigned int` len (R2-M2 — see above).
-    let len: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    let len: u64 = call.second & 0xffff_ffff;
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_SHASHUPDATE, KDROPS_CHASE);
@@ -2772,34 +3122,32 @@ fn kcrypto_shashupdate_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_shash_final(desc, out)` exit: same chase as digest; no
-/// length argument exists, so `nbytes` is 0 (never guessed).
-#[fexit(function = "crypto_shash_final")]
-pub fn kcrypto_shashfinal(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_SHASHFINAL) {
-        return 0;
-    }
-    let rc = kcrypto_shashfinal_inner(ctx);
-    fence_release(KPROG_SHASHFINAL);
-    rc
-}
+hook!(
+    /// `crypto_shash_final(desc, out)` exit: same chase as digest; no
+    /// length argument exists, so `nbytes` is 0 (never guessed).
+    "crypto_shash_final",
+    kcrypto_shashfinal,
+    KPROG_SHASHFINAL,
+    first_of(2),
+    kcrypto_shashfinal_inner
+);
 
 #[inline(always)]
-fn kcrypto_shashfinal_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_shashfinal_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_SHASHFINAL, KDROPS_CFG);
         return 0;
     };
-    let desc: u64 = ctx.arg(0);
+    let desc: u64 = call.first;
     if desc == 0 {
         drop_inc(KPROG_SHASHFINAL, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<2>(&ctx);
+    let ret = call.ret;
     let shash = read_u64(desc);
     if shash == 0 {
         drop_inc(KPROG_SHASHFINAL, KDROPS_CHASE);
@@ -2821,34 +3169,32 @@ fn kcrypto_shashfinal_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_ahash_update(req)` exit: same chase as finup; `nbytes`
-/// from the request (the update length lives in `req->nbytes`).
-#[fexit(function = "crypto_ahash_update")]
-pub fn kcrypto_ahashupdate(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AHASHUPDATE) {
-        return 0;
-    }
-    let rc = kcrypto_ahashupdate_inner(ctx);
-    fence_release(KPROG_AHASHUPDATE);
-    rc
-}
+hook!(
+    /// `crypto_ahash_update(req)` exit: same chase as finup; `nbytes`
+    /// from the request (the update length lives in `req->nbytes`).
+    "crypto_ahash_update",
+    kcrypto_ahashupdate,
+    KPROG_AHASHUPDATE,
+    first_of(1),
+    kcrypto_ahashupdate_inner
+);
 
 #[inline(always)]
-fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_ahashupdate_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AHASHUPDATE, KDROPS_CFG);
         return 0;
     };
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(KPROG_AHASHUPDATE, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     let res = classify_ret(ret as i32);
     // Queued input length is unavailable (tier-2 MAJOR#3): on the
     // `-EINPROGRESS`/`-EBUSY` path `crypto_ahash_update` returns
@@ -2888,40 +3234,38 @@ fn kcrypto_ahashupdate_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_akcipher_sync_encrypt(tfm, src, slen, dst, dlen)` exit:
-/// `nbytes` is the `slen` input word (low 32 bits, R2-M2 — same
-/// u32-arg rule as the shash update leg); the alg chase adds the
-/// KCFG `akcipher_base` first (`crypto_akcipher.base` is @ 8 on
-/// 7.3 — `reqsize` + alignment pad lead — NOT a first member;
-/// loader-resolved like `shash_base`).
-#[fexit(function = "crypto_akcipher_sync_encrypt")]
-pub fn kcrypto_akcipherenc(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AKCIPHERENC) {
-        return 0;
-    }
-    let rc = kcrypto_akcipherenc_inner(ctx);
-    fence_release(KPROG_AKCIPHERENC);
-    rc
-}
+hook!(
+    /// `crypto_akcipher_sync_encrypt(tfm, src, slen, dst, dlen)` exit:
+    /// `nbytes` is the `slen` input word (low 32 bits, R2-M2 — same
+    /// u32-arg rule as the shash update leg); the alg chase adds the
+    /// KCFG `akcipher_base` first (`crypto_akcipher.base` is @ 8 on
+    /// 7.3 — `reqsize` + alignment pad lead — NOT a first member;
+    /// loader-resolved like `shash_base`).
+    "crypto_akcipher_sync_encrypt",
+    kcrypto_akcipherenc,
+    KPROG_AKCIPHERENC,
+    shape(Some(2), 5),
+    kcrypto_akcipherenc_inner
+);
 
 #[inline(always)]
-fn kcrypto_akcipherenc_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_akcipherenc_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AKCIPHERENC, KDROPS_CFG);
         return 0;
     };
-    let tfm: u64 = ctx.arg(0);
+    let tfm: u64 = call.first;
     if tfm == 0 {
         drop_inc(KPROG_AKCIPHERENC, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<5>(&ctx);
+    let ret = call.ret;
     // Low 32 bits are the `unsigned int` slen (R2-M2).
-    let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    let slen: u64 = call.second & 0xffff_ffff;
     let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AKCIPHERENC, KDROPS_CHASE);
@@ -2938,36 +3282,34 @@ fn kcrypto_akcipherenc_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_akcipher_sync_decrypt(tfm, src, slen, dst, dlen)` exit:
-/// same shape as the encrypt twin (`nbytes` = `slen`).
-#[fexit(function = "crypto_akcipher_sync_decrypt")]
-pub fn kcrypto_akcipherdec(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AKCIPHERDEC) {
-        return 0;
-    }
-    let rc = kcrypto_akcipherdec_inner(ctx);
-    fence_release(KPROG_AKCIPHERDEC);
-    rc
-}
+hook!(
+    /// `crypto_akcipher_sync_decrypt(tfm, src, slen, dst, dlen)` exit:
+    /// same shape as the encrypt twin (`nbytes` = `slen`).
+    "crypto_akcipher_sync_decrypt",
+    kcrypto_akcipherdec,
+    KPROG_AKCIPHERDEC,
+    shape(Some(2), 5),
+    kcrypto_akcipherdec_inner
+);
 
 #[inline(always)]
-fn kcrypto_akcipherdec_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_akcipherdec_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_AKCIPHERDEC, KDROPS_CFG);
         return 0;
     };
-    let tfm: u64 = ctx.arg(0);
+    let tfm: u64 = call.first;
     if tfm == 0 {
         drop_inc(KPROG_AKCIPHERDEC, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<5>(&ctx);
+    let ret = call.ret;
     // Low 32 bits are the `unsigned int` slen (R2-M2).
-    let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    let slen: u64 = call.second & 0xffff_ffff;
     let alg = chase_tfm(tfm.wrapping_add(cfg.akcipher_base as u64), cfg.tfm_alg);
     if alg == 0 {
         drop_inc(KPROG_AKCIPHERDEC, KDROPS_CHASE);
@@ -2984,43 +3326,41 @@ fn kcrypto_akcipherdec_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
-/// `crypto_rng_reset(tfm, seed, slen)` exit (v0.5.0 Issue 5):
-/// `nbytes` is the `slen` input word (low 32 bits, R2-M2 — same
-/// u32-arg rule as the akcipher legs); the alg chase reads the
-/// `tfm` argument as a `crypto_tfm` with NO added offset — the
-/// loader's route gate admits this hook only on a proven
-/// `crypto_rng.base` first-member link (@0 on 6.12 and 7.3, where
-/// `crypto_rng` is a bare single-member frontend). The seed
-/// buffer (arg1) is never read: only arg0 (identity) and arg2
-/// (scalar length) enter the observation.
-#[fexit(function = "crypto_rng_reset")]
-pub fn kcrypto_rngreset(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_RNGRESET) {
-        return 0;
-    }
-    let rc = kcrypto_rngreset_inner(ctx);
-    fence_release(KPROG_RNGRESET);
-    rc
-}
+hook!(
+    /// `crypto_rng_reset(tfm, seed, slen)` exit (v0.5.0 Issue 5):
+    /// `nbytes` is the `slen` input word (low 32 bits, R2-M2 — same
+    /// u32-arg rule as the akcipher legs); the alg chase reads the
+    /// `tfm` argument as a `crypto_tfm` with NO added offset — the
+    /// loader's route gate admits this hook only on a proven
+    /// `crypto_rng.base` first-member link (@0 on 6.12 and 7.3, where
+    /// `crypto_rng` is a bare single-member frontend). The seed
+    /// buffer (arg1) is never read: only arg0 (identity) and arg2
+    /// (scalar length) enter the observation.
+    "crypto_rng_reset",
+    kcrypto_rngreset,
+    KPROG_RNGRESET,
+    shape(Some(2), 3),
+    kcrypto_rngreset_inner
+);
 
 #[inline(always)]
-fn kcrypto_rngreset_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_rngreset_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_RNGRESET, KDROPS_CFG);
         return 0;
     };
-    let tfm: u64 = ctx.arg(0);
+    let tfm: u64 = call.first;
     if tfm == 0 {
         drop_inc(KPROG_RNGRESET, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<3>(&ctx);
+    let ret = call.ret;
     // Low 32 bits are the `unsigned int` slen (R2-M2).
-    let slen: u64 = ctx.arg::<u64>(2) & 0xffff_ffff;
+    let slen: u64 = call.second & 0xffff_ffff;
     // First-member link, proven by the route gate (a nonzero or
     // unproven `crypto_rng.base` darkens this hook, so the direct
     // chase below cannot misread a moved frontend).
@@ -3040,7 +3380,7 @@ fn kcrypto_rngreset_inner(ctx: FExitContext) -> i32 {
         &cfg,
         alg,
         ret as i32,
-        &ctx,
+        call.ctx,
     )
 }
 
@@ -3107,23 +3447,21 @@ fn setkey_observe(
     0
 }
 
-/// `crypto_skcipher_setkey(tfm, key, keylen)` exit: capture ONLY the
-/// scalar length (arg2) + the return status, attributed to the
-/// frontend's algorithm identity. The key buffer (arg1) is never
-/// read, stored, or hashed — the leg references arg0 (identity) and
-/// arg2 (length) only (pinned by the `setkey_legs_*` source test).
-#[fexit(function = "crypto_skcipher_setkey")]
-pub fn kcrypto_setkey_sk(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_SETKEY_SK) {
-        return 0;
-    }
-    let rc = kcrypto_setkey_sk_inner(ctx);
-    fence_release(KPROG_SETKEY_SK);
-    rc
-}
+hook!(
+    /// `crypto_skcipher_setkey(tfm, key, keylen)` exit: capture ONLY the
+    /// scalar length (arg2) + the return status, attributed to the
+    /// frontend's algorithm identity. The key buffer (arg1) is never
+    /// read, stored, or hashed — the leg references arg0 (identity) and
+    /// arg2 (length) only (pinned by the `setkey_legs_*` source test).
+    "crypto_skcipher_setkey",
+    kcrypto_setkey_sk,
+    KPROG_SETKEY_SK,
+    shape(Some(2), 3),
+    kcrypto_setkey_sk_inner
+);
 
 #[inline(always)]
-fn kcrypto_setkey_sk_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_setkey_sk_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_SETKEY_SK, KDROPS_CFG);
         return 0;
@@ -3132,13 +3470,13 @@ fn kcrypto_setkey_sk_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SETKEY_SK, KDROPS_CHASE);
         return 0;
     };
-    let frontend: u64 = ctx.arg(0);
+    let frontend: u64 = call.first;
     if frontend == 0 {
         drop_inc(KPROG_SETKEY_SK, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<3>(&ctx);
-    let keylen_arg: u64 = ctx.arg(2);
+    let ret = call.ret;
+    let keylen_arg: u64 = call.second;
     let keylen: u32 = keylen_arg as u32;
     setkey_observe(
         KPROG_SETKEY_SK,
@@ -3151,21 +3489,19 @@ fn kcrypto_setkey_sk_inner(ctx: FExitContext) -> i32 {
     )
 }
 
-/// `crypto_aead_setkey(tfm, key, keylen)` exit: same discipline as
-/// the skcipher twin (scalar length + status only, never the key
-/// buffer).
-#[fexit(function = "crypto_aead_setkey")]
-pub fn kcrypto_setkey_aead(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_SETKEY_AEAD) {
-        return 0;
-    }
-    let rc = kcrypto_setkey_aead_inner(ctx);
-    fence_release(KPROG_SETKEY_AEAD);
-    rc
-}
+hook!(
+    /// `crypto_aead_setkey(tfm, key, keylen)` exit: same discipline as
+    /// the skcipher twin (scalar length + status only, never the key
+    /// buffer).
+    "crypto_aead_setkey",
+    kcrypto_setkey_aead,
+    KPROG_SETKEY_AEAD,
+    shape(Some(2), 3),
+    kcrypto_setkey_aead_inner
+);
 
 #[inline(always)]
-fn kcrypto_setkey_aead_inner(ctx: FExitContext) -> i32 {
+fn kcrypto_setkey_aead_inner(call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(KPROG_SETKEY_AEAD, KDROPS_CFG);
         return 0;
@@ -3174,13 +3510,13 @@ fn kcrypto_setkey_aead_inner(ctx: FExitContext) -> i32 {
         drop_inc(KPROG_SETKEY_AEAD, KDROPS_CHASE);
         return 0;
     };
-    let frontend: u64 = ctx.arg(0);
+    let frontend: u64 = call.first;
     if frontend == 0 {
         drop_inc(KPROG_SETKEY_AEAD, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<3>(&ctx);
-    let keylen_arg: u64 = ctx.arg(2);
+    let ret = call.ret;
+    let keylen_arg: u64 = call.second;
     let keylen: u32 = keylen_arg as u32;
     setkey_observe(
         KPROG_SETKEY_AEAD,
@@ -3201,7 +3537,7 @@ fn kcrypto_setkey_aead_inner(ctx: FExitContext) -> i32 {
 /// every refusal exactly, so a twin insert failure is never a new
 /// loss; either attach order is exact, see the program docs).
 #[inline(always)]
-fn aeadlen_observe(prog: u32, op: u8, ctx: FExitContext) -> i32 {
+fn aeadlen_observe(prog: u32, op: u8, call: Call) -> i32 {
     let Some(cfg) = load_cfg() else {
         drop_inc(prog, KDROPS_CFG);
         return 0;
@@ -3216,12 +3552,12 @@ fn aeadlen_observe(prog: u32, op: u8, ctx: FExitContext) -> i32 {
         drop_inc(prog, KDROPS_CHASE);
         return 0;
     }
-    let req: u64 = ctx.arg(0);
+    let req: u64 = call.first;
     if req == 0 {
         drop_inc(prog, KDROPS_ARGNULL);
         return 0;
     }
-    let ret = single_word_return::<1>(&ctx);
+    let ret = call.ret;
     // Classify FIRST (same tier-2 C5 rule as the main legs): the
     // request lifetime at fexit is unproven on the queued path, so
     // the twin chases and reads nothing there. The main leg records
@@ -3275,7 +3611,7 @@ fn aeadlen_observe(prog: u32, op: u8, ctx: FExitContext) -> i32 {
     // inside it, disjoint, and 8-aligned.
     vctx_zero_slot(base as *mut VCtx);
     let key_slot = unsafe { base.add(112) } as *mut KCtxKey;
-    build_ctx_key(kh, key_slot);
+    build_ctx_key(kh, ctx_class, key_slot);
     // SAFETY: fully initialized above.
     let ctx_ref: &KCtxKey = unsafe { &*key_slot };
     if let Some(found) = KCTX.get_ptr_mut(ctx_ref) {
@@ -3300,40 +3636,36 @@ fn aeadlen_observe(prog: u32, op: u8, ctx: FExitContext) -> i32 {
     0
 }
 
-/// `crypto_aead_encrypt(req)` exit, lengths twin (v0.5.0 P3): fold
-/// one observation's AEAD lengths into the row the main leg owns.
-/// Separate program because no 512B frame carries the lengths
-/// through `observe` (LLVM-proven), in its own `_len`-suffixed
-/// section (same-named link sections MERGE — the twin code would
-/// land dead after the main leg's exit and trip the loader's
-/// reachability gate — so the loader matches the twin section to
-/// the main leg's validated entry per-program). EITHER attach order is
-/// exact: both ends use update-or-insert, the twin inserts zero-head
-/// rows (head words stay the main leg's exclusive property — no
-/// order double-counts `calls`), and twin insert refusals stay
-/// silent (the main leg counts every refusal exactly in
-/// `KCTX_DROPS` — the twin counting again would double-charge).
-#[fexit(function = "crypto_aead_encrypt_len")]
-pub fn kcrypto_aeadenc_len(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AEADENC_LEN) {
-        return 0;
-    }
-    let rc = aeadlen_observe(KPROG_AEADENC_LEN, KOP_ENC, ctx);
-    fence_release(KPROG_AEADENC_LEN);
-    rc
-}
+hook!(
+    /// `crypto_aead_encrypt(req)` exit, lengths twin (v0.5.0 P3): fold
+    /// one observation's AEAD lengths into the row the main leg owns.
+    /// Separate program because no 512B frame carries the lengths
+    /// through `observe` (LLVM-proven), in its own `_len`-suffixed
+    /// section (same-named link sections MERGE — the twin code would
+    /// land dead after the main leg's exit and trip the loader's
+    /// reachability gate — so the loader matches the twin section to
+    /// the main leg's validated entry per-program). EITHER attach order is
+    /// exact: both ends use update-or-insert, the twin inserts zero-head
+    /// rows (head words stay the main leg's exclusive property — no
+    /// order double-counts `calls`), and twin insert refusals stay
+    /// silent (the main leg counts every refusal exactly in
+    /// `KCTX_DROPS` — the twin counting again would double-charge).
+    "crypto_aead_encrypt_len",
+    kcrypto_aeadenc_len,
+    KPROG_AEADENC_LEN,
+    first_of(1),
+    |call| aeadlen_observe(KPROG_AEADENC_LEN, KOP_ENC, call)
+);
 
-/// `crypto_aead_decrypt(req)` exit, lengths twin (v0.5.0 P3): same
-/// discipline as the encrypt twin.
-#[fexit(function = "crypto_aead_decrypt_len")]
-pub fn kcrypto_aeaddec_len(ctx: FExitContext) -> i32 {
-    if !fence_admit(KPROG_AEADDEC_LEN) {
-        return 0;
-    }
-    let rc = aeadlen_observe(KPROG_AEADDEC_LEN, KOP_DEC, ctx);
-    fence_release(KPROG_AEADDEC_LEN);
-    rc
-}
+hook!(
+    /// `crypto_aead_decrypt(req)` exit, lengths twin (v0.5.0 P3): same
+    /// discipline as the encrypt twin.
+    "crypto_aead_decrypt_len",
+    kcrypto_aeaddec_len,
+    KPROG_AEADDEC_LEN,
+    first_of(1),
+    |call| aeadlen_observe(KPROG_AEADDEC_LEN, KOP_DEC, call)
+);
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {

@@ -54,18 +54,18 @@ extern "C" fn sigint_flag(sig: libc::c_int) {
     SIGINT_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The `stop_reason` word for a signal-cut window: `sigterm` after a
-/// SIGTERM taken by [`install_sigterm_flag`], else `sigint`.
+/// The `stop_reason` word for a signal-cut window: `sigterm` or `sighup`
+/// after a signal taken by [`install_sigterm_flag`], else `sigint`.
 #[must_use]
 pub fn stop_signal_reason() -> &'static str {
-    if STOP_SIGNAL.load(std::sync::atomic::Ordering::Relaxed) == libc::SIGTERM {
-        "sigterm"
-    } else {
-        "sigint"
+    match STOP_SIGNAL.load(std::sync::atomic::Ordering::Relaxed) {
+        libc::SIGTERM => "sigterm",
+        libc::SIGHUP => "sighup",
+        _ => "sigint",
     }
 }
 
-/// The same signal as people write it: `SIGTERM` or `SIGINT`.
+/// The same signal as people write it, such as `SIGTERM`.
 #[must_use]
 pub fn stop_signal_name() -> String {
     stop_signal_reason().to_uppercase()
@@ -87,8 +87,32 @@ pub fn install_sigint_flag() -> std::io::Result<()> {
 /// Makes SIGTERM end the window like SIGINT does: the capture
 /// finalizes and keeps its evidence instead of dying with it. Separate
 /// from SIGINT because `boot capture` arms it only once live.
+///
+/// SIGHUP does the same: it comes when the terminal or the SSH session
+/// closes. A program started with `nohup` goes on.
+///
+/// A write over the file size limit becomes an error like any other, instead
+/// of the signal that kills the process.
 pub fn install_sigterm_flag() -> std::io::Result<()> {
+    if !is_ignored(libc::SIGHUP)? {
+        install_stop_flag(libc::SIGHUP)?;
+    }
+    // SAFETY: a valid signal and the constant for "ignore".
+    if unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) } == libc::SIG_ERR {
+        return Err(std::io::Error::last_os_error());
+    }
     install_stop_flag(libc::SIGTERM)
+}
+
+fn is_ignored(signal: libc::c_int) -> std::io::Result<bool> {
+    // SAFETY: reads the present action into a zeroed `sigaction`.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(signal, std::ptr::null(), &mut action) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(action.sa_sigaction == libc::SIG_IGN)
+    }
 }
 
 fn install_stop_flag(signal: libc::c_int) -> std::io::Result<()> {
@@ -106,10 +130,74 @@ fn install_stop_flag(signal: libc::c_int) -> std::io::Result<()> {
 }
 
 /// Writes one diagnostic line to stderr. Unlike `eprintln!` it never
-/// panics: a closed pipe or a full disk behind stderr must not end a
-/// running capture, whose evidence goes somewhere else.
+/// panics and never blocks for long: a closed or full pipe or a full disk
+/// behind stderr must not end or stop a running capture, whose evidence goes
+/// somewhere else.
 pub fn note_line(line: std::fmt::Arguments<'_>) {
-    write_note(&mut std::io::stderr().lock(), line);
+    write_note(&mut messages(), line);
+}
+
+/// Standard error for messages, one line at a time.
+#[must_use]
+pub fn messages() -> std::io::LineWriter<Messages> {
+    std::io::LineWriter::new(Messages {
+        fd: libc::STDERR_FILENO,
+        stalled: &STDERR_STALLED,
+    })
+}
+
+/// Nobody reads standard error.
+static STDERR_STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long the first message waits for a reader. The next ones do not wait
+/// until there is room again.
+const MESSAGE_WAIT_MS: i32 = 1000;
+
+/// A file for messages. What nobody reads is left out: a message must not stop
+/// the program.
+#[derive(Debug)]
+pub struct Messages {
+    fd: std::os::fd::RawFd,
+    stalled: &'static std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Write for Messages {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let wait = if self.stalled.load(Relaxed) {
+            0
+        } else {
+            MESSAGE_WAIT_MS
+        };
+        if !writable_within(self.fd, wait) {
+            self.stalled.store(true, Relaxed);
+            return Ok(buf.len());
+        }
+        self.stalled.store(false, Relaxed);
+        let len = buf.len().min(WRITE_LEN);
+        // SAFETY: the file is open; `buf` is a valid read of `len` bytes.
+        let wrote = unsafe { libc::write(self.fd, buf.as_ptr().cast::<libc::c_void>(), len) };
+        usize::try_from(wrote).map_err(|_| std::io::Error::last_os_error())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Waits until a write to `fd` will not block, or will fail.
+fn writable_within(fd: std::os::fd::RawFd, wait_ms: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid `pollfd`. The timeout bounds the wait also under
+    // `SA_RESTART`.
+    unsafe { libc::poll(&mut pfd, 1, wait_ms) > 0 }
 }
 
 fn write_note(stderr: &mut dyn std::io::Write, line: std::fmt::Arguments<'_>) {
@@ -166,6 +254,15 @@ pub fn process_is_gone(tgid: u32) -> bool {
 #[must_use]
 pub fn in_initial_pid_namespace() -> bool {
     std::fs::read_link("/proc/self/ns/pid").is_ok_and(|link| link.as_os_str() == "pid:[4026531836]")
+}
+
+/// Whether this process is in the initial user namespace, the only one in which
+/// a capability allows BPF tracing. The inode number is a kernel constant
+/// (`PROC_USER_INIT_INO`).
+#[must_use]
+pub fn in_initial_user_namespace() -> bool {
+    std::fs::read_link("/proc/self/ns/user")
+        .is_ok_and(|link| link.as_os_str() == "user:[4026531837]")
 }
 
 /// Splits one `st_dev` device number into `(major, minor)` (the
@@ -297,18 +394,21 @@ impl InterruptibleWriter {
     pub fn stdout() -> Self {
         Self::new(libc::STDOUT_FILENO)
     }
+}
 
-    /// Waits one slice. True when a write will not block, or will fail.
-    fn ready(&self) -> bool {
-        let mut pfd = libc::pollfd {
-            fd: self.fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: one valid `pollfd`. The timeout bounds the wait also under
-        // `SA_RESTART`.
-        unsafe { libc::poll(&mut pfd, 1, INTERRUPT_POLL_MS) > 0 }
-    }
+/// Output that nobody reads for this long is given up once the capture was told
+/// to stop.
+pub const STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// See [`stop_waiting_for_readers`].
+static READERS_MAY_BE_GONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// From now on a write of [`InterruptibleWriter`] fails when nobody reads for
+/// [`STALL_LIMIT`]. For the output of a capture that a signal ended: whoever
+/// sent it waits for the end of this process.
+pub fn stop_waiting_for_readers() {
+    READERS_MAY_BE_GONE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl std::io::Write for InterruptibleWriter {
@@ -317,8 +417,9 @@ impl std::io::Write for InterruptibleWriter {
             return Ok(0);
         }
         let len = buf.len().min(WRITE_LEN);
+        let start = std::time::Instant::now();
         loop {
-            if self.ready() {
+            if writable_within(self.fd, INTERRUPT_POLL_MS) {
                 // SAFETY: the fd is open (caller contract); `buf` is a valid
                 // read of `len` bytes.
                 let wrote =
@@ -341,6 +442,14 @@ impl std::io::Write for InterruptibleWriter {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::Interrupted,
                     "stdout emit interrupted by SIGINT",
+                ));
+            }
+            if READERS_MAY_BE_GONE.load(std::sync::atomic::Ordering::Relaxed)
+                && start.elapsed() >= STALL_LIMIT
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "nobody reads it, and the capture was told to stop",
                 ));
             }
         }
@@ -616,7 +725,11 @@ mod tests {
         let _guard = SIGINT_TEST_LOCK.lock().expect("sigint serial");
         super::install_sigint_flag().expect("installs");
         super::install_sigterm_flag().expect("installs");
-        for (signal, reason) in [(libc::SIGTERM, "sigterm"), (libc::SIGINT, "sigint")] {
+        for (signal, reason) in [
+            (libc::SIGTERM, "sigterm"),
+            (libc::SIGHUP, "sighup"),
+            (libc::SIGINT, "sigint"),
+        ] {
             super::SIGINT_SEEN.store(false, Ordering::Relaxed);
             // SAFETY: raises a signal whose handler was just installed.
             assert_eq!(unsafe { libc::raise(signal) }, 0);
@@ -624,8 +737,19 @@ mod tests {
             assert_eq!(super::stop_signal_reason(), reason);
         }
         super::SIGINT_SEEN.store(false, Ordering::Relaxed);
-        // SAFETY: restores the default action for the test process.
-        unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
+        // `nohup` starts a program like this.
+        // SAFETY: a valid signal and the constant for "ignore".
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        super::install_sigterm_flag().expect("installs");
+        // SAFETY: raises an ignored signal.
+        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        assert!(!super::SIGINT_SEEN.load(Ordering::Relaxed));
+        // SAFETY: restores the default actions for the test process.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+        }
     }
 
     /// P7-N1 host proof: 256 KiB into a full 64 KiB pipe whose
@@ -831,5 +955,43 @@ mod tests {
         assert!(!process_is_gone(id));
         child.wait().expect("reap");
         assert!(process_is_gone(id));
+    }
+
+    /// A pipe that is full, and both of its ends.
+    fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        while writable_within(writer.as_raw_fd(), 0) {
+            writer.write_all(&[0; WRITE_LEN]).expect("fill");
+        }
+        (reader, writer)
+    }
+
+    /// `Popen(..., stderr=PIPE)` and nobody reads until the end.
+    #[test]
+    fn messages_that_nobody_reads_are_left_out() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        static STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (mut reader, writer) = full_pipe();
+        let mut messages = std::io::LineWriter::new(Messages {
+            fd: writer.as_raw_fd(),
+            stalled: &STALLED,
+        });
+        let start = std::time::Instant::now();
+        for line in 0..100 {
+            writeln!(messages, "line {line}").expect("left out");
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "only the first line waits"
+        );
+        reader.read_exact(&mut [0; 2 * WRITE_LEN]).expect("read");
+        writeln!(messages, "read again").expect("written");
+        drop((messages, writer));
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).expect("read");
+        assert!(rest.ends_with(b"\0read again\n"));
     }
 }

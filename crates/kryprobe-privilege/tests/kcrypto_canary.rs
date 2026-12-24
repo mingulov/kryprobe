@@ -1020,11 +1020,11 @@ fn configured_entry_writes_kcfg_from_resolver() {
     // tables): configured points ride the staged per-program
     // statuses, and the twins share their mains' BTF ids with
     // no symbol-table row (`KCRYPTO_TWIN_SECTIONS`), so
-    // 22 = 9 + 11 + 2 — the symbol tables alone sum to 20.
+    // 23 = 9 + 12 + 2 — the symbol tables alone sum to 21.
     assert_eq!(
         points.len(),
-        22,
-        "the matrix is 9 core + 11 route + 2 AEAD twins = 22 programs"
+        23,
+        "the matrix is 9 core + 12 route + 2 AEAD twins = 23 programs"
     );
     // R2-m3: exact identity sets BEFORE outcome checks — duplicates
     // rejected first (a duplicate must never substitute for an

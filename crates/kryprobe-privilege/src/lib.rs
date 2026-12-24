@@ -41,6 +41,7 @@ pub mod nofollow;
 pub mod op_coverage;
 pub mod perf_fields;
 pub mod probe;
+pub mod probe_kind;
 pub mod refused;
 pub mod spike_timestamps;
 pub mod spike_verdicts;

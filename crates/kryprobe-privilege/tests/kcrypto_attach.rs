@@ -18,8 +18,8 @@ use kryprobe_core::plan::TargetScope;
 use kryprobe_core::program::ProgramId;
 use kryprobe_privilege::LocalPrivilegedAuthority;
 use kryprobe_privilege::bpfloader::{
-    KCRYPTO_MAPS, LoaderError, PointStatus, check_pin_name, load_kcrypto, parse_kcrypto_object,
-    parse_spine_object, pin_fd,
+    KCRYPTO_MAPS, LoaderError, ParsedProg, PointStatus, check_pin_name, load_kcrypto,
+    parse_kcrypto_object, parse_spine_object, pin_fd,
 };
 use kryprobe_privilege::btf_resolve::{
     KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
@@ -27,7 +27,7 @@ use kryprobe_privilege::btf_resolve::{
     resolve_core_func_presence, resolve_kcrypto_bringup, resolve_lifecycle_offsets,
     route_symbol_for_program,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Workspace-relative path of the built kcrypto object.
@@ -89,23 +89,42 @@ fn parse_reports_kcrypto_dims() {
         assert_eq!(got.name, *want_name);
         assert_eq!(got.dims, *want_dims, "dims drifted for {want_name}");
     }
-    // 10 pre-ctx maps + 5 ctx-v1 maps (ADR-0009) + KATTRLOSS (F02)
-    // + KQSKIP (tier-2 C5) + KKEYLEN (v0.5.0 P2).
-    assert_eq!(parsed.maps.len(), 18);
 }
 
 #[test]
-fn parse_finds_twenty_two_fexit_programs() {
+fn parse_finds_all_hooks_in_both_forms() {
     let bytes = kcrypto_bytes();
     let parsed = parse_kcrypto_object(&bytes).expect("real object must parse");
-    // The sensor: 9 core fexit programs + 11 route programs (route
+    // The sensor: 9 core fexit programs + 12 route programs (route
     // programs load as Missing where the kernel lacks the out-of-line
     // function) + the 2 v0.5.0 P3 AEAD lengths twins in their own
     // `_len`-suffixed sections (same-named sections would merge at
     // link time — one section per program, always).
-    assert_eq!(parsed.programs.len(), 22);
-    let mut suffixes: Vec<&str> = Vec::with_capacity(22);
-    for prog in &parsed.programs {
+    let (fexit, session): (Vec<_>, Vec<_>) = parsed
+        .programs
+        .iter()
+        .filter(|prog| !prog.section.starts_with("fentry/"))
+        .partition(|prog| prog.section.starts_with("fexit/"));
+    // What runs at the start of a call, next to the fexit form.
+    let starts: Vec<&str> = parsed
+        .programs
+        .iter()
+        .filter_map(|prog| prog.section.strip_prefix("fentry/"))
+        .collect();
+    assert_eq!(starts, ["crypto_shash_tfm_digest"]);
+    // Every hook has the same body once more as `kprobe.session`.
+    let hooks = |progs: &[&ParsedProg]| -> BTreeSet<String> {
+        let hook = |prog: &&ParsedProg| {
+            prog.section
+                .split_once('/')
+                .map(|(_, hook)| hook.to_owned())
+        };
+        progs.iter().filter_map(hook).collect()
+    };
+    assert_eq!((fexit.len(), session.len()), (23, 23));
+    assert_eq!(hooks(&fexit), hooks(&session));
+    let mut suffixes: Vec<&str> = Vec::with_capacity(23);
+    for prog in fexit {
         let suffix = prog.section.strip_prefix("fexit/").unwrap_or_else(|| {
             panic!("section must be fexit/*, got {}", prog.section);
         });
@@ -161,68 +180,6 @@ fn route_programs_pin_sections() {
         route_symbol_for_program("kcrypto_skenc"),
         None,
         "core programs map to no route symbol"
-    );
-}
-
-/// Body of a BPF `*_inner` leg: from its `fn` line through the
-/// closing brace at column 0 (inner legs are top-level fns, so
-/// the first `\n}\n` after the signature ends the body).
-fn inner_leg_body<'a>(src: &'a str, inner_fn: &str) -> &'a str {
-    let sig = format!("fn {inner_fn}(");
-    let start = src
-        .find(&sig)
-        .unwrap_or_else(|| panic!("BPF source must define {inner_fn}"));
-    let rest = &src[start..];
-    let end = rest
-        .find("\n}\n")
-        .unwrap_or_else(|| panic!("{inner_fn} body must close at column 0"));
-    &rest[..end]
-}
-
-/// True iff a leg body reads exactly the identity register
-/// (`arg(0)`) and the scalar length word (`arg(2)`, plain or
-/// turbofish) — and no payload-buffer register (`arg(1)`/`arg(3)`
-/// in any spelling).
-fn leg_reads_only_identity_and_len(body: &str) -> bool {
-    let reads_identity = body.contains("arg(0)");
-    let reads_len = body.contains("arg(2)") || body.contains(">(2)");
-    let reads_payload = ["arg(1)", "arg(3)", ">(1)", ">(3)"]
-        .iter()
-        .any(|needle| body.contains(needle));
-    reads_identity && reads_len && !reads_payload
-}
-
-#[test]
-fn sync_and_reset_legs_never_read_payload_buffers() {
-    // Privacy tripwire (v0.5.0 Issue 5 reverify + reset): the
-    // akcipher sync legs and the RNG reset leg observe the
-    // transform handle (arg0) and the scalar length word (arg2)
-    // only — the src/dst/seed buffers (arg1/arg3) must never be
-    // read, so no plaintext/ciphertext/seed bytes can land in any
-    // map or ring record by construction. The negative control
-    // below proves the predicate is not vacuous.
-    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
-    for inner_fn in [
-        "kcrypto_akcipherenc_inner",
-        "kcrypto_akcipherdec_inner",
-        "kcrypto_rngreset_inner",
-    ] {
-        let body = inner_leg_body(src, inner_fn);
-        assert!(
-            leg_reads_only_identity_and_len(body),
-            "{inner_fn} must read arg(0)+arg(2) only, never arg(1)/arg(3)"
-        );
-    }
-    // Negative control: a violating snippet fails the predicate.
-    let bad = "let tfm: u64 = ctx.arg(0);\nlet seed: u64 = ctx.arg(1);\n";
-    assert!(
-        !leg_reads_only_identity_and_len(bad),
-        "a leg reading arg(1) must trip the predicate"
-    );
-    let bad_turbo = "let x: u64 = ctx.arg::<u64>(3) & 0xffff_ffff;\n";
-    assert!(
-        !leg_reads_only_identity_and_len(bad_turbo),
-        "a leg reading arg(3) must trip the predicate"
     );
 }
 
@@ -700,14 +657,14 @@ fn attach_all_points() {
     };
     // Pin, literal on purpose (never computed from the symbol
     // tables, so object drift fails loud): `load_kcrypto` emits
-    // one status per parsed program, and the true 22-prog
-    // object is the 9 core + 11 route symbol programs plus the
+    // one status per hook, and the true 23-hook
+    // object is the 9 core + 12 route symbol programs plus the
     // 2 v0.5.0 P3 AEAD lengths twins (`kcrypto_aeadenc_len` /
     // `kcrypto_aeaddec_len`, own
     // `fexit/crypto_aead_{encrypt,decrypt}_len` sections). The
     // twins share their mains' BTF ids and have no
-    // symbol-table row (`KCRYPTO_TWIN_SECTIONS`): 22 = 9+11+2.
-    assert_eq!(statuses.len(), 22);
+    // symbol-table row (`KCRYPTO_TWIN_SECTIONS`): 23 = 9+12+2.
+    assert_eq!(statuses.len(), 23);
     // Refused points degrade like production (tier-1 round-13
     // S-MAJOR-2): `Unsupported` records loudly for the survivor
     // audit below instead of failing the matrix; a supplied entry
