@@ -42,7 +42,8 @@ def sha(path):
 OPERATOR_DOCS = (
     "README.md", "CHANGELOG.md", "ROADMAP.md", "SECURITY.md", "docs/commands.md",
     "docs/decisions/ADR-0015.md", "docs/decisions/ADR-0016.md", "docs/decisions/ADR-0017.md",
-    "docs/dependencies/pins.md", "docs/deployment.md", "docs/interval-capture.md", "docs/json.md",
+    "docs/call-origin.md", "docs/dependencies/pins.md", "docs/deployment.md", "docs/interval-capture.md",
+    "docs/json.md",
     "docs/kcrypto-boot-capture.md", "docs/kcrypto-boot-recipes.md",
     "docs/kcrypto-dracut-module.md", "docs/kcrypto-drbg-field-guide.md",
     "docs/kcrypto-evidence.md", "docs/kcrypto-quickstart.md",

@@ -102,6 +102,7 @@ def intervals(binary, directory):
                 and r["operation"] == "encrypt"]
         got = (sum(r["calls"] for r in mine), sum(r["bytes"] for r in mine))
         assert got == (calls, calls * BYTES), (pid, got, mine)
+        assert {r["origin"] for r in mine} == {"af_alg"}, mine
     assert len({r["seq"] for r in rows if r["tgid"] in expected}) > 1, "one interval only"
     replay = subprocess.run([binary, "report", path], capture_output=True, text=True)
     assert replay.returncode == status, (replay.returncode, replay.stderr)
