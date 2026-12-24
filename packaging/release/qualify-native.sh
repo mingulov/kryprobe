@@ -38,7 +38,7 @@ test "${standalone%% *}" = "${installed%% *}"
 # Do not silently skip a missing page: print its name before failing.
 qualify_manual() {
     for page in README.md SECURITY.md docs/commands.md docs/kcrypto-support.md \
-        docs/kcrypto-quickstart.md docs/interval-capture.md docs/releases/v0.10.0.md \
+        docs/kcrypto-quickstart.md docs/interval-capture.md docs/releases/v0.11.0.md \
         docs/decisions/ADR-0016.md schemas/intervals-v1.schema.json \
         schemas/library-entry-counts-v1.schema.json \
         schemas/library-entry-counts-v2.schema.json; do

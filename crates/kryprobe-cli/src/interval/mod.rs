@@ -18,8 +18,8 @@ use kryprobe_privilege::kcrypto_backend::{
 use kryprobe_privilege::kcrypto_lifecycle::proc_crypto::ProcCryptoEntry;
 use kryprobe_privilege::places::{container_of, service_of};
 use kryprobe_report::intervals::{
-    Calls, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Loss, LossReason, Missed,
-    Rotated, Start, View, render_interval,
+    Calls, Driver, End, Filter, INTERVALS_V2, Interval, IntervalRecord, Library, LibraryTotals,
+    Loss, LossReason, Missed, Rotated, Start, View, render_interval,
 };
 use ledger::{Change, Ledger};
 use sink::{Destination, Sink};
@@ -83,6 +83,9 @@ struct Setup<'a> {
     probes: Option<String>,
     origins_known: bool,
     softirqs_known: bool,
+    /// Observed functions of the crypto library, and those that cannot be
+    /// observed. `None`: the library is not observed.
+    library: Option<(u64, Vec<String>)>,
     /// Loss that every interval has because hooks are not attached.
     hook_loss: Option<Loss>,
     caller_rows_max: u64,
@@ -137,6 +140,7 @@ struct Output<'a, 'out> {
     part: u64,
     monotonic_ns: u64,
     calls_before_start: u64,
+    library_calls_before_start: u64,
     waiting: &'a mut Waiting,
     /// The user knows that the capture goes on in a file with another name.
     noted_old_file: bool,
@@ -170,6 +174,11 @@ impl Output<'_, '_> {
             arch: Some(std::env::consts::ARCH.to_owned()),
             fips: setup.fips.clone(),
             filters: (!setup.filter.is_empty()).then(|| setup.filter.describe()),
+            library: (setup.library.as_ref()).map(|(observed, unavailable)| Library {
+                functions_observed: *observed,
+                functions_unavailable: unavailable.clone(),
+                calls_before_start: self.library_calls_before_start,
+            }),
         })
     }
 
@@ -408,6 +417,7 @@ fn capture(
         part: 1,
         monotonic_ns: begin_ns,
         calls_before_start: first.total_calls,
+        library_calls_before_start: first.library_calls,
         waiting,
         noted_old_file: false,
     };
@@ -425,7 +435,7 @@ fn capture(
     let mut start_ns = begin_ns;
     let mut last_reading_ns = begin_ns;
     let mut collected = Collected::default();
-    let mut calls = 0u64;
+    let (mut calls, mut library_calls) = (0u64, 0u64);
     let mut incomplete = 0;
     loop {
         // Boundaries stay on a fixed grid, however long a reading takes.
@@ -488,19 +498,28 @@ fn capture(
         }
         let mut loss = std::mem::take(&mut whole.loss);
         let missed = std::mem::take(&mut whole.missed);
-        let mut rows = rows(setup, seq, whole, counters)?;
+        let (mut library_rows, mut rows): (Vec<_>, Vec<_>) = (rows(setup, seq, whole, counters)?
+            .into_iter())
+        .partition(|row| row.function.is_some());
         let (filtered_calls, unknown) = setup.filter.apply(&mut rows);
+        let (filtered_library_calls, more_unknown) = setup.filter.apply(&mut library_rows);
+        let unknown = unknown.saturating_add(more_unknown);
         if unknown > 0 {
             loss.push(Loss {
                 reason: LossReason::NotKnownToFilter,
                 count: Some(unknown),
             });
         }
-        let sum = |inner: bool| {
+        let sum = |rows: &[Calls], inner: bool| {
             let rows = rows.iter().filter(|row| !inner || !row.is_outer());
             rows.fold(0u64, |sum, row| sum.saturating_add(row.calls))
         };
-        let (interval_calls, inner_calls) = (sum(false), sum(true));
+        let library = setup.library.as_ref().map(|_| LibraryTotals {
+            rows: library_rows.len() as u64,
+            calls: sum(&library_rows, false),
+            inner_calls: sum(&library_rows, true),
+            filtered_calls: filtered_library_calls,
+        });
         let interval = Interval {
             schema: INTERVALS_V2.to_owned(),
             session: setup.session.clone(),
@@ -511,28 +530,32 @@ fn capture(
             end_ns: reading.read_start_ns,
             read_ns: reading.read_end_ns.saturating_sub(reading.read_start_ns),
             rows: rows.len() as u64,
-            calls: interval_calls,
+            calls: sum(&rows, false),
             complete: loss.is_empty(),
             loss,
             missed: missed
                 .into_iter()
                 .map(|(function, count)| Missed { function, count })
                 .collect(),
-            inner_calls,
+            inner_calls: sum(&rows, true),
             filtered_calls,
+            library,
         };
         calls = calls.saturating_add(interval.calls);
+        library_calls = library_calls
+            .saturating_add((interval.library.as_ref()).map_or(0, |library| library.calls));
         incomplete += u64::from(!interval.complete);
         time = end_time;
         start_ns = interval.end_ns;
         if let Some(view) = output.human {
             output
                 .sink
-                .write(&render_interval(&interval, &rows, view))
+                .write(&render_interval(&interval, &rows, &library_rows, view))
                 .map_err(LiveError::Internal)?;
         } else {
             let mut records = output.new_drivers(&rows, seq, counters);
             records.extend(rows.into_iter().map(IntervalRecord::Calls));
+            records.extend(library_rows.into_iter().map(IntervalRecord::LibraryCalls));
             records.push(IntervalRecord::Interval(interval));
             output
                 .write(&records, seq, &time)
@@ -556,6 +579,7 @@ fn capture(
                     intervals: seq,
                     incomplete_intervals: incomplete,
                     calls,
+                    library_calls: setup.library.is_some().then_some(library_calls),
                     unexplained_calls: outcome.unexplained_calls,
                 });
                 output
@@ -631,6 +655,7 @@ fn rows(
             algorithm: identity.algorithm.clone(),
             driver: identity.driver.clone(),
             operation: identity.operation.to_owned(),
+            function: identity.library_function.map(str::to_owned),
             result: identity.result.to_owned(),
             context: identity.context.to_owned(),
             calls: row.calls,

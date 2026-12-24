@@ -283,6 +283,9 @@ impl KCryptoBackend {
             )
             .map_err(|err| err.to_string()),
         );
+        if let Some(library) = &mut state.sensor.library {
+            library.end_counting();
+        }
         state.sensor.links.clear();
         let close = crate::kcrypto_fence::close_kernel_fence(&state.sensor.loaded.maps);
         Ok((ended_ns, close.map_err(fence)?))

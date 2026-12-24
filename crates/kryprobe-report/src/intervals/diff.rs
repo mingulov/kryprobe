@@ -2,7 +2,7 @@
 //! What one capture has and another has not.
 
 use super::reader::{IntervalSummary, InvalidStream};
-use super::table::{Column, Totals, aligned, head};
+use super::table::{Column, LIBRARY_HEADING, Totals, aligned, head};
 use super::{Filter, INTERVALS_V2, Start, View};
 use crate::sanitize_cell;
 use std::collections::BTreeMap;
@@ -97,10 +97,10 @@ impl Comparison {
         view: View,
         filter: &Filter,
     ) -> Result<Self, (Side, InvalidStream)> {
-        let totals = || Totals::with_columns(COLUMNS);
-        let old = IntervalSummary::read_into(totals(), old, view, filter.clone())
+        let tables = || (Totals::with_columns(COLUMNS), Totals::with_columns(COLUMNS));
+        let old = IntervalSummary::read_into(tables(), old, view, filter.clone())
             .map_err(|invalid| (Side::Old, invalid))?;
-        let new = IntervalSummary::read_into(totals(), new, view, filter.clone())
+        let new = IntervalSummary::read_into(tables(), new, view, filter.clone())
             .map_err(|invalid| (Side::New, invalid))?;
         let all = |is: fn(&Start) -> bool| {
             (old.captures.iter().chain(&new.captures)).all(|capture| is(&capture.start))
@@ -123,12 +123,12 @@ impl Comparison {
     }
 
     /// The rows of one file, by the cells that they are compared by.
-    fn rows(&self, file: &IntervalSummary) -> Rows {
+    fn rows(&self, totals: &Totals) -> Rows {
         let place = |wanted: &Column| COLUMNS.iter().position(|column| column == wanted);
         let places: Vec<_> = self.key.iter().filter_map(place).collect();
         let layer = place(&Column::Layer).unwrap_or_default();
         let mut rows = Rows::new();
-        for (cells, calls) in file.totals.cells_and_calls() {
+        for (cells, calls) in totals.cells_and_calls() {
             if self.all || cells[layer] == "outer" {
                 let key = places.iter().map(|place| cells[*place].clone());
                 let sum = rows.entry(key.collect()).or_default();
@@ -177,10 +177,30 @@ impl Comparison {
                  and with the calls that the kernel makes inside others.\n",
             );
         }
-        let (old, new) = (self.rows(&self.old), self.rows(&self.new));
+        self.compare(&mut out, &self.old.totals, &self.new.totals);
+        match (self.old.has_library(), self.new.has_library()) {
+            (true, true) => {
+                let _ = writeln!(out, "\n{LIBRARY_HEADING}");
+                self.compare(&mut out, &self.old.library, &self.new.library);
+            }
+            (false, false) => {}
+            (old, _) => {
+                let name = if old { "NEW" } else { "OLD" };
+                let _ = writeln!(
+                    out,
+                    "\n{name} does not have the calls to the crypto library: not compared"
+                );
+            }
+        }
+        out
+    }
+
+    /// The differences between two tables.
+    fn compare(&self, out: &mut String, old: &Totals, new: &Totals) {
+        let (old, new) = (self.rows(old), self.rows(new));
         if old.is_empty() && new.is_empty() {
             out.push_str("\nno calls in either of them\n");
-            return out;
+            return;
         }
         let only = |rows: &Rows, others: &Rows| {
             let rows = rows
@@ -189,20 +209,19 @@ impl Comparison {
             rows.map(|(cells, calls)| (cells.clone(), vec![*calls]))
                 .collect()
         };
-        self.table(&mut out, "only in OLD", only(&old, &new), &["CALLS"]);
-        self.table(&mut out, "only in NEW", only(&new, &old), &["CALLS"]);
+        self.table(out, "only in OLD", only(&old, &new), &["CALLS"]);
+        self.table(out, "only in NEW", only(&new, &old), &["CALLS"]);
         let both = old.iter().filter_map(|(cells, calls)| {
             let new = new.get(cells)?;
             Some((cells.clone(), vec![*calls, *new]))
         });
         let both: Vec<_> = both.collect();
         if self.view.all {
-            self.table(&mut out, "in both", both, &["OLD CALLS", "NEW CALLS"]);
+            self.table(out, "in both", both, &["OLD CALLS", "NEW CALLS"]);
         } else if !both.is_empty() {
             let rows = if both.len() == 1 { "row" } else { "rows" };
             let _ = writeln!(out, "\nin both: {} {rows} (--all shows them)", both.len());
         }
-        out
     }
 
     fn table(
@@ -230,7 +249,7 @@ impl Comparison {
 
 #[cfg(test)]
 mod tests {
-    use super::super::reader::tests::{row, whole_with};
+    use super::super::reader::tests::{row, whole_with, whole_with_library};
     use super::super::{Calls, INTERVALS_V1};
     use super::*;
 
@@ -388,5 +407,26 @@ mod tests {
         let text = compare(&good, &cut, View::default());
         assert!(!text.is_complete());
         assert!(text.render().contains("incomplete: rows can be missing"));
+    }
+
+    #[test]
+    fn the_crypto_library_is_compared_only_when_both_files_have_it() {
+        let mut library = row("ima", 3);
+        (library.algorithm, library.function) = ("sha256".to_owned(), Some("sha256".to_owned()));
+        let with = |rows: &[Calls]| {
+            let records = whole_with_library(rows);
+            let line = |record| serde_json::to_string(record).expect("record") + "\n";
+            records.iter().map(line).collect::<String>()
+        };
+        let text = compare(&with(&[library]), &with(&[]), View::default()).render();
+        let (api, library) = text.split_once(LIBRARY_HEADING).expect("two parts");
+        assert!(api.contains("in both: 1 row"), "{text}");
+        assert!(library.contains(" sha256 "), "{text}");
+        let text = compare(&with(&[]), &whole_with(&[row("curl", 5)]), View::default()).render();
+        assert!(!text.contains(LIBRARY_HEADING), "{text}");
+        assert!(
+            text.contains("NEW does not have the calls to the crypto library"),
+            "{text}"
+        );
     }
 }

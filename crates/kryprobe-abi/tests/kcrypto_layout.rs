@@ -175,11 +175,11 @@ fn kattrloss_flag_pins() {
     // lost-call count. The fold units below pin the cap contract the
     // BPF lane increment and the host reader both mirror.
     assert_eq!(KATTRLOSS_SLOTS, N_KPROGS);
-    assert_eq!(KATTRLOSS_SLOTS, 25);
+    assert_eq!(KATTRLOSS_SLOTS, 26);
     // Tier-2 C5 twin: the separate omission counter sizes
     // identically (one slot per program ordinal).
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
-    assert_eq!(KQSKIP_SLOTS, 25);
+    assert_eq!(KQSKIP_SLOTS, 26);
     assert_eq!(KATTRLOSS_CAP, 255);
     assert_eq!(kattrloss_fold(&[]), 0);
     assert_eq!(kattrloss_fold(&[0, 0, 0]), 0);

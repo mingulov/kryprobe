@@ -37,6 +37,8 @@ pub(super) enum Column {
     Family,
     Algorithm,
     Driver,
+    /// Of the crypto library.
+    Function,
     Key,
     Operation,
     /// With the name of the error.
@@ -60,6 +62,7 @@ impl Column {
             Self::Family => "FAMILY",
             Self::Algorithm => "ALGORITHM",
             Self::Driver => "DRIVER",
+            Self::Function => "FUNCTION",
             Self::Key => "KEY",
             Self::Operation => "OPERATION",
             Self::Result | Self::Outcome => "RESULT",
@@ -81,6 +84,24 @@ fn columns(view: View) -> &'static [Column] {
     }
 }
 
+/// The same for the crypto library.
+fn library_columns(view: View) -> &'static [Column] {
+    use Column::{
+        Algorithm, Command, Family, Function, Key, Operation, Origin, Place, Result, Uid,
+    };
+    if view.wide {
+        &[
+            Command, Uid, Place, Family, Algorithm, Function, Key, Operation, Result, Origin,
+        ]
+    } else {
+        columns(view)
+    }
+}
+
+/// The heading of a table with calls to the crypto library.
+pub(super) const LIBRARY_HEADING: &str =
+    "Crypto library and public keys, not included in the calls above:";
+
 /// Rows added up for a table.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Totals {
@@ -94,6 +115,8 @@ pub(super) struct Totals {
     /// Those of `calls` that can be inside others: nobody knows.
     unsorted_calls: u64,
     inner_calls: u64,
+    /// Calls that do not match the filter.
+    filtered_calls: u64,
 }
 
 /// What rows of the table differ in.
@@ -124,6 +147,14 @@ impl Totals {
         }
     }
 
+    /// For the crypto library, which has no drivers.
+    pub(super) fn of_library(view: View) -> Self {
+        Self {
+            columns: library_columns(view),
+            ..Self::new(view)
+        }
+    }
+
     /// All rows, with these columns.
     pub(super) fn with_columns(columns: &'static [Column]) -> Self {
         Self {
@@ -131,6 +162,11 @@ impl Totals {
             with_inner: true,
             ..Self::default()
         }
+    }
+
+    /// Mentions so many calls that are in no row.
+    pub(super) fn leave_out(&mut self, calls: u64) {
+        self.filtered_calls = self.filtered_calls.saturating_add(calls);
     }
 
     /// Cells and calls of each row.
@@ -203,6 +239,13 @@ impl Totals {
                 self.inner_calls
             );
         }
+        if self.filtered_calls > 0 {
+            let _ = writeln!(
+                out,
+                "  {} other calls do not match the filter",
+                self.filtered_calls
+            );
+        }
         out
     }
 }
@@ -232,6 +275,7 @@ fn cells(row: &Calls, columns: &[Column], view: View) -> Vec<String> {
         Column::Family => row.family.clone(),
         Column::Algorithm => row.algorithm.clone(),
         Column::Driver => row.driver.clone().unwrap_or_else(|| "-".to_owned()),
+        Column::Function => row.function.clone().unwrap_or_else(|| "-".to_owned()),
         Column::Key => key_bits(row),
         Column::Operation => row.operation.clone(),
         Column::Result => row.error.as_ref().unwrap_or(&row.result).clone(),
@@ -347,11 +391,18 @@ pub(crate) fn aligned(table: &[Vec<String>], numbers: usize) -> String {
     out
 }
 
-/// One interval as text: a heading and its rows, busiest first.
+/// One interval as text: a heading and its rows, busiest first. Then those of
+/// the crypto library, if it is observed.
 #[must_use]
-pub fn render_interval(interval: &Interval, rows: &[Calls], view: View) -> String {
+pub fn render_interval(
+    interval: &Interval,
+    rows: &[Calls],
+    library_rows: &[Calls],
+    view: View,
+) -> String {
     let mut totals = Totals::new(view);
     totals.add(rows);
+    totals.leave_out(interval.filtered_calls);
     let mut out = format!(
         "{} .. {}  {} calls{}\n",
         interval.start_time,
@@ -367,12 +418,12 @@ pub fn render_interval(interval: &Interval, rows: &[Calls], view: View) -> Strin
         let _ = writeln!(out, "  missing: {}", loss_text(&loss.reason, loss.count));
     }
     out.push_str(&totals.render());
-    if interval.filtered_calls > 0 {
-        let _ = writeln!(
-            out,
-            "  {} other calls do not match the filter",
-            interval.filtered_calls
-        );
+    if let Some(library) = &interval.library {
+        let mut totals = Totals::of_library(view);
+        totals.add(library_rows);
+        totals.leave_out(library.filtered_calls);
+        let _ = writeln!(out, "{LIBRARY_HEADING}");
+        out.push_str(&totals.render());
     }
     out
 }

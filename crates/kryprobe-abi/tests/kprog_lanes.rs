@@ -15,9 +15,10 @@ use kryprobe_abi::kcrypto_agg::{
     KATTRLOSS_SLOTS, KDROPS_SITES_PER_PROG, KDROPS_SLOTS, KPROG_AEADDEC, KPROG_AEADDEC_LEN,
     KPROG_AEADENC, KPROG_AEADENC_LEN, KPROG_AHASH, KPROG_AHASHFINAL, KPROG_AHASHFINUP,
     KPROG_AHASHINIT, KPROG_AHASHUPDATE, KPROG_AKCIPHERDEC, KPROG_AKCIPHERENC, KPROG_ALLOC,
-    KPROG_DESTROY, KPROG_FINUP, KPROG_RNGRESET, KPROG_SETKEY_AEAD, KPROG_SETKEY_AHASH,
-    KPROG_SETKEY_SHASH, KPROG_SETKEY_SK, KPROG_SHASH, KPROG_SHASHFINAL, KPROG_SHASHUPDATE,
-    KPROG_SKDEC, KPROG_SKENC, KPROG_TFMDIGEST, KQSKIP_SLOTS, KTOT_SLOTS, N_KPROGS,
+    KPROG_DESTROY, KPROG_FINUP, KPROG_LIBRARY, KPROG_RNGRESET, KPROG_SETKEY_AEAD,
+    KPROG_SETKEY_AHASH, KPROG_SETKEY_SHASH, KPROG_SETKEY_SK, KPROG_SHASH, KPROG_SHASHFINAL,
+    KPROG_SHASHUPDATE, KPROG_SKDEC, KPROG_SKENC, KPROG_TFMDIGEST, KQSKIP_SLOTS, KTOT_SLOTS,
+    N_KPROGS,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS};
 
@@ -49,7 +50,8 @@ fn program_ordinals_pinned_in_declaration_order() {
     assert_eq!(KPROG_TFMDIGEST, 22);
     assert_eq!(KPROG_SETKEY_SHASH, 23);
     assert_eq!(KPROG_SETKEY_AHASH, 24);
-    assert_eq!(N_KPROGS, 25);
+    assert_eq!(KPROG_LIBRARY, 25);
+    assert_eq!(N_KPROGS, 26);
 }
 
 #[test]
@@ -61,7 +63,7 @@ fn per_program_slot_counts_pinned() {
     assert_eq!(KQSKIP_SLOTS, N_KPROGS);
     assert_eq!(KDROPS_SITES_PER_PROG, 8);
     assert_eq!(KDROPS_SLOTS, N_KPROGS * KDROPS_SITES_PER_PROG);
-    assert_eq!(KDROPS_SLOTS, 200);
+    assert_eq!(KDROPS_SLOTS, 208);
 }
 
 /// BPF twin backstop: the sensor source must declare the same
@@ -96,7 +98,8 @@ fn bpf_twin_matches_abi_consts() {
         ("KPROG_TFMDIGEST", 22),
         ("KPROG_SETKEY_SHASH", 23),
         ("KPROG_SETKEY_AHASH", 24),
-        ("N_KPROGS", 25),
+        ("KPROG_LIBRARY", 25),
+        ("N_KPROGS", 26),
     ] {
         let decl = format!("const {name}: u32 = {val};");
         assert!(src.contains(&decl), "BPF twin missing `{decl}`");

@@ -69,6 +69,7 @@ pub(crate) use object::{PINNED_DIGESTS, PINNED_OBJECTS, pin_skip_warning, verify
 #[cfg(test)]
 pub(crate) use observe::{name_from_words, symbol_for, unpack_head};
 pub(crate) use observe::{observation_for_agg, observation_for_ident, observation_for_totals};
+pub(crate) use snapshot_misses::{link_misses, program_misses};
 pub(crate) use snapshot_who::read_kqskip;
 #[cfg(test)]
 pub(crate) use snapshot_who::{fold_vwho, stack_ips_from_bytes};
@@ -1542,16 +1543,21 @@ mod tests {
                     ctl_count: fd(),
                     attr_loss: fd(),
                     qskip: fd(),
+                    library: fd(),
+                    library_who: fd(),
+                    library_functions: fd(),
                 },
                 progs: Vec::new(),
                 symbols: Vec::new(),
                 starts: Vec::new(),
+                library: crate::bpfloader::LibraryCode::default(),
                 kind: crate::probe_kind::ProbeKind::Trampoline,
                 softirqs_known: true,
             },
             links: Vec::new(),
             start_links: Vec::new(),
             points: Vec::new(),
+            library: None,
             counting_since_ns: 0,
         }
     }

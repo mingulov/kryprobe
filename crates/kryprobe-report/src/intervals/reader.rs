@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Reads captures back, checks them and adds them up.
 
-use super::table::{Totals, aligned};
+use super::table::{LIBRARY_HEADING, Totals, aligned};
 use super::{
     Calls, Driver, End, Filter, INTERVALS_V1, INTERVALS_V2, Interval, IntervalRecord, LossReason,
     Rotated, Start, View, loss_text,
@@ -41,9 +41,9 @@ pub struct IntervalSummary {
     /// Record types of a newer KryProbe.
     unknown_records: u64,
     pub(super) totals: Totals,
+    /// Calls to the crypto library.
+    pub(super) library: Totals,
     filter: Filter,
-    /// Calls that do not pass `filter`.
-    filtered_calls: u64,
     view: View,
     /// Facts about drivers, by name.
     drivers: BTreeMap<String, Driver>,
@@ -61,10 +61,14 @@ pub(super) struct Capture {
     calls: u64,
     /// Those that pass the filter and were not made inside other calls.
     own_calls: u64,
+    /// The same for the crypto library.
+    library_calls: u64,
+    own_library_calls: u64,
     /// The part before this one is not in the stream.
     alone: bool,
     /// Calls that the filters of the capture left out.
     filtered_calls: u64,
+    filtered_library_calls: u64,
     pub(super) last_time: String,
     /// First and last interval between the part before this one and this one.
     skipped: Option<(u64, u64)>,
@@ -101,18 +105,21 @@ impl IntervalSummary {
     ///
     /// The first line that contradicts the format or the lines before it.
     pub fn read(reader: impl BufRead, view: View, filter: Filter) -> Result<Self, InvalidStream> {
-        Self::read_into(Totals::new(view), reader, view, filter)
+        let tables = (Totals::new(view), Totals::of_library(view));
+        Self::read_into(tables, reader, view, filter)
     }
 
-    /// Like `read`, with another table.
+    /// Like `read`, with other tables: one for the crypto API, one for the
+    /// library.
     pub(super) fn read_into(
-        totals: Totals,
+        (totals, library): (Totals, Totals),
         mut reader: impl BufRead,
         view: View,
         filter: Filter,
     ) -> Result<Self, InvalidStream> {
         let mut state = Reader::default();
         state.summary.totals = totals;
+        state.summary.library = library;
         state.summary.view = view;
         state.summary.filter = filter;
         let mut line_number = 0;
@@ -149,6 +156,11 @@ impl IntervalSummary {
             && self.captures.iter().all(Capture::is_whole)
     }
 
+    /// Whether some capture in the stream observed the crypto library.
+    pub(super) fn has_library(&self) -> bool {
+        (self.captures.iter()).any(|capture| capture.start.library.is_some())
+    }
+
     /// The summary as text.
     #[must_use]
     pub fn render(&self) -> String {
@@ -180,12 +192,9 @@ impl IntervalSummary {
         }
         out.push('\n');
         out.push_str(&self.totals.render());
-        if self.filtered_calls > 0 {
-            let _ = writeln!(
-                out,
-                "  {} other calls do not match the filter",
-                self.filtered_calls
-            );
+        if self.has_library() {
+            let _ = writeln!(out, "\n{LIBRARY_HEADING}");
+            out.push_str(&self.library.render());
         }
         if self.view.verbose {
             self.render_drivers(&mut out);
@@ -279,6 +288,15 @@ impl Capture {
         }
     }
 
+    /// Calls to the crypto API and, when it was observed, to the library. They are
+    /// different things and have no sum.
+    fn counted(&self, calls: u64, library: u64, name: &str) -> String {
+        match self.start.library {
+            Some(_) => format!("{calls} {name} to the crypto API and {library} to its library"),
+            None => format!("{calls} {name}"),
+        }
+    }
+
     /// The number of the interval after those in this part.
     fn next_seq(&self) -> u64 {
         let unreadable = self.unreadable.map_or(0, |some| some.count);
@@ -327,8 +345,12 @@ impl Capture {
         if let Some(filters) = self.filters() {
             let _ = writeln!(
                 out,
-                "  captured only: {filters}; {} other calls were left out",
-                self.filtered_calls
+                "  captured only: {filters}; {} were left out",
+                self.counted(
+                    self.filtered_calls,
+                    self.filtered_library_calls,
+                    "other calls"
+                )
             );
         }
         let hooks_missing = start.hooks_attached < start.hooks_expected;
@@ -352,15 +374,15 @@ impl Capture {
                 start.part
             );
         }
-        let calls = self.own_calls;
+        let calls = self.counted(self.own_calls, self.own_library_calls, "calls");
         let _ = match self.incomplete {
             0 if clean && self.is_whole() => {
-                writeln!(out, "  {calls} calls, nothing is missing{}", self.extent())
+                writeln!(out, "  {calls}, nothing is missing{}", self.extent())
             }
-            0 => writeln!(out, "  {calls} calls"),
+            0 => writeln!(out, "  {calls}"),
             some => writeln!(
                 out,
-                "  {calls} calls; incomplete intervals: {some} of {}",
+                "  {calls}; incomplete intervals: {some} of {}",
                 self.intervals
             ),
         };
@@ -395,12 +417,31 @@ impl Capture {
         if !start.removes_ended_processes {
             out.push_str("  captured in a container: process IDs are those of the host\n");
         }
-        if view.verbose && !start.hooks_unavailable.is_empty() {
+        let hidden_library = (start.library.as_ref())
+            .map(|library| library.functions_unavailable.as_slice())
+            .unwrap_or_default();
+        if !view.verbose && !hidden_library.is_empty() {
             let _ = writeln!(
                 out,
-                "  not observable on this kernel: {}",
-                sanitize_cell(&start.hooks_unavailable.join(", "))
+                "  functions of the crypto library that this kernel hides: {} (-v names them)",
+                hidden_library.len()
             );
+        }
+        if view.verbose {
+            if let Some(library) = &start.library {
+                let observed = library.functions_observed;
+                let _ = writeln!(out, "  functions of the crypto library: {observed}");
+            }
+            let hidden: Vec<_> = (start.hooks_unavailable.iter().chain(hidden_library))
+                .map(String::as_str)
+                .collect();
+            if !hidden.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  not observable on this kernel: {}",
+                    sanitize_cell(&hidden.join(", "))
+                );
+            }
         }
         match &self.finish {
             Finish::Open => out.push_str("  no end record: still running, or stopped by force\n"),
@@ -426,6 +467,8 @@ struct Reader {
     summary: IntervalSummary,
     /// Rows of the interval that is not sealed yet.
     pending: Vec<Calls>,
+    /// Those of the crypto library.
+    pending_library: Vec<Calls>,
     next_seq: u64,
     /// There were damaged lines after the last finished interval.
     damaged: bool,
@@ -455,7 +498,8 @@ impl Reader {
         }
         match record {
             IntervalRecord::Start(start) => self.start(start),
-            IntervalRecord::Calls(row) => self.calls(row),
+            IntervalRecord::Calls(row) => self.calls(row, false),
+            IntervalRecord::LibraryCalls(row) => self.calls(row, true),
             IntervalRecord::Interval(interval) => self.interval(&interval),
             IntervalRecord::Rotated(rotated) => self.rotated(&rotated),
             IntervalRecord::End(end) => self.end(end),
@@ -473,7 +517,7 @@ impl Reader {
         let session = match record {
             IntervalRecord::Start(_) | IntervalRecord::Unknown => return true,
             IntervalRecord::Driver(driver) => &driver.session,
-            IntervalRecord::Calls(row) => &row.session,
+            IntervalRecord::Calls(row) | IntervalRecord::LibraryCalls(row) => &row.session,
             IntervalRecord::Interval(interval) => &interval.session,
             IntervalRecord::Rotated(rotated) => &rotated.session,
             IntervalRecord::End(end) => &end.session,
@@ -489,7 +533,7 @@ impl Reader {
             if let Some(capture) = self.summary.captures.last_mut() {
                 capture.lose(self.next_seq, seq - 1);
             }
-            self.pending.clear();
+            self.forget_pending();
             self.next_seq = seq;
         }
         seq == self.next_seq
@@ -539,7 +583,7 @@ impl Reader {
             skipped = (start.next_seq > next).then_some((next, start.next_seq - 1));
         }
         // Rows without a seal: their interval was never finished.
-        self.pending.clear();
+        self.forget_pending();
         self.damaged = false;
         self.next_seq = start.next_seq;
         let part = self.summary.captures.len();
@@ -551,8 +595,11 @@ impl Reader {
             incomplete: 0,
             calls: 0,
             own_calls: 0,
+            library_calls: 0,
+            own_library_calls: 0,
             alone,
             filtered_calls: 0,
+            filtered_library_calls: 0,
             skipped,
             unreadable: None,
             loss: BTreeMap::new(),
@@ -567,7 +614,12 @@ impl Reader {
         self.damaged && seq < self.next_seq
     }
 
-    fn calls(&mut self, row: Calls) -> Result<(), String> {
+    fn forget_pending(&mut self) {
+        self.pending.clear();
+        self.pending_library.clear();
+    }
+
+    fn calls(&mut self, row: Calls, of_library: bool) -> Result<(), String> {
         self.open(&row.schema, &row.session)?;
         if self.is_repeated(row.seq) {
             return Ok(());
@@ -576,7 +628,10 @@ impl Reader {
             let expected = self.next_seq;
             return Err(format!("calls of interval {}, not {expected}", row.seq));
         }
-        self.pending.push(row);
+        match of_library {
+            true => self.pending_library.push(row),
+            false => self.pending.push(row),
+        }
         Ok(())
     }
 
@@ -591,17 +646,13 @@ impl Reader {
         }
         let next_seq = (interval.seq.checked_add(1)).ok_or("the interval number does not fit")?;
         let mut rows = std::mem::take(&mut self.pending);
+        let mut library_rows = std::mem::take(&mut self.pending_library);
         let damaged = std::mem::take(&mut self.damaged);
-        if damaged {
-            // Rows before the damaged line came again behind it.
-            let all = usize::try_from(interval.rows).unwrap_or(usize::MAX);
-            rows.drain(..rows.len().saturating_sub(all));
-        }
+        let library = interval.library.clone().unwrap_or_default();
         let capture = self.open(&interval.schema, &interval.session)?;
-        let calls = rows
-            .iter()
-            .try_fold(0u64, |sum, row| sum.checked_add(row.calls));
-        if interval.rows != rows.len() as u64 || Some(interval.calls) != calls {
+        if !add_up(&mut rows, damaged, interval.rows, interval.calls)
+            || !add_up(&mut library_rows, damaged, library.rows, library.calls)
+        {
             if damaged {
                 capture.lose(interval.seq, interval.seq);
                 self.next_seq = next_seq;
@@ -618,7 +669,10 @@ impl Reader {
         capture.intervals += 1;
         capture.incomplete += u64::from(!interval.complete);
         capture.calls = capture.calls.saturating_add(interval.calls);
+        capture.library_calls = capture.library_calls.saturating_add(library.calls);
         capture.filtered_calls = (capture.filtered_calls).saturating_add(interval.filtered_calls);
+        capture.filtered_library_calls =
+            (capture.filtered_library_calls).saturating_add(library.filtered_calls);
         capture.last_time.clone_from(&interval.end_time);
         for loss in &interval.loss {
             capture
@@ -633,20 +687,29 @@ impl Reader {
                 })
                 .or_insert(loss.count);
         }
-        let (filtered, unknown) = self.summary.filter.apply(&mut rows);
+        let summary = &mut self.summary;
+        let (filtered, unknown) = summary.filter.apply(&mut rows);
+        summary.totals.leave_out(filtered);
+        summary.totals.add(&rows);
+        let (filtered, more_unknown) = summary.filter.apply(&mut library_rows);
+        summary.library.leave_out(filtered);
+        summary.library.add(&library_rows);
+        let unknown = unknown.saturating_add(more_unknown);
         // `open` lends the whole reader.
-        if let Some(capture) = self.summary.captures.last_mut() {
-            let own = rows.iter().filter(|row| row.is_outer());
-            let own = own.fold(0, |sum: u64, row| sum.saturating_add(row.calls));
-            capture.own_calls = capture.own_calls.saturating_add(own);
+        if let Some(capture) = summary.captures.last_mut() {
+            let own = |rows: &[Calls]| {
+                let own = rows.iter().filter(|row| row.is_outer());
+                own.fold(0, |sum: u64, row| sum.saturating_add(row.calls))
+            };
+            capture.own_calls = capture.own_calls.saturating_add(own(&rows));
+            capture.own_library_calls =
+                (capture.own_library_calls).saturating_add(own(&library_rows));
             if unknown > 0 {
                 let loss = capture.loss.entry(LossReason::NotKnownToFilter);
                 let count = loss.or_insert(Some(0));
                 *count = count.map(|sum| sum.saturating_add(unknown));
             }
         }
-        self.summary.filtered_calls = self.summary.filtered_calls.saturating_add(filtered);
-        self.summary.totals.add(&rows);
         if self.summary.view.verbose {
             let drivers = rows.iter().filter_map(|row| row.driver.as_ref());
             for driver in drivers {
@@ -678,10 +741,10 @@ impl Reader {
         let capture = self.open(&end.schema, &end.session)?;
         // Only a capture that is whole in this file can be added up.
         let whole = capture.start.part == 1 && capture.unreadable.is_none();
-        if !reached
-            || (whole
-                && (end.calls != capture.calls || end.incomplete_intervals != capture.incomplete))
-        {
+        let totals = (end.calls, end.library_calls, end.incomplete_intervals);
+        let observed = capture.start.library.is_some();
+        let library_calls = observed.then_some(capture.library_calls);
+        if !reached || (whole && totals != (capture.calls, library_calls, capture.incomplete)) {
             return Err("end: its totals do not match the intervals".to_owned());
         }
         capture.finish = Finish::Ended(end);
@@ -689,12 +752,23 @@ impl Reader {
     }
 
     fn sealed(&self, record: &str) -> Result<(), String> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.pending_library.is_empty() {
             Ok(())
         } else {
             Err(format!("{record}: calls without an interval before it"))
         }
     }
+}
+
+/// Whether these are the rows that an interval was sealed with. After damaged
+/// lines, those before them can be there twice; only the later ones are kept.
+fn add_up(rows: &mut Vec<Calls>, damaged: bool, count: u64, calls: u64) -> bool {
+    if damaged {
+        let all = usize::try_from(count).unwrap_or(usize::MAX);
+        rows.drain(..rows.len().saturating_sub(all));
+    }
+    let sum = (rows.iter()).try_fold(0u64, |sum, row| sum.checked_add(row.calls));
+    rows.len() as u64 == count && sum == Some(calls)
 }
 
 fn check_schema(schema: &str) -> Result<(), String> {

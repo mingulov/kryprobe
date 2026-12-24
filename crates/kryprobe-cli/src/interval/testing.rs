@@ -37,26 +37,55 @@ pub(super) fn caller(tgid: u32, calls: u64) -> CtxSnapshot {
     }
 }
 
-/// A reading without loss; its total matches its rows.
+/// The same for a function of the crypto library.
+pub(super) fn library_caller(tgid: u32, calls: u64) -> CtxSnapshot {
+    let mut row = caller(tgid, calls);
+    row.key.kh = LIBRARY_ROW;
+    row
+}
+
+const LIBRARY_ROW: u64 = 2;
+
+/// A reading without loss; its totals match its rows.
 pub(super) fn reading(callers: &[CtxSnapshot]) -> CumulativeReading {
+    let calls = |of_library: bool| {
+        let rows = callers.iter();
+        rows.filter(|row| (row.key.kh == LIBRARY_ROW) == of_library)
+            .map(|row| row.val.calls)
+            .sum()
+    };
+    let library = CallIdentity {
+        family: "library",
+        operation: "digest",
+        result: "ok",
+        context: "process",
+        algorithm: "sha256".to_owned(),
+        driver: None,
+        library_function: Some("sha256"),
+    };
     CumulativeReading {
         read_start_ns: 0,
         read_end_ns: 0,
         callers: callers.to_vec(),
-        identities: HashMap::from([(
-            1,
-            CallIdentity {
-                family: "skcipher",
-                operation: "encrypt",
-                result: "ok",
-                context: "process",
-                algorithm: "cbc(aes)".to_owned(),
-                driver: Some("cbc-aes-aesni".to_owned()),
-            },
-        )]),
+        identities: HashMap::from([
+            (
+                1,
+                CallIdentity {
+                    family: "skcipher",
+                    operation: "encrypt",
+                    result: "ok",
+                    context: "process",
+                    algorithm: "cbc(aes)".to_owned(),
+                    driver: Some("cbc-aes-aesni".to_owned()),
+                    library_function: None,
+                },
+            ),
+            (LIBRARY_ROW, library),
+        ]),
         identity_table_full: false,
         identity_overflows: 0,
-        total_calls: callers.iter().map(|row| row.val.calls).sum(),
+        total_calls: calls(false),
+        library_calls: calls(true),
         losses: LossTotals {
             skipped_runs: Some(0),
             ..LossTotals::default()

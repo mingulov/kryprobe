@@ -776,7 +776,7 @@ fn core_buckets_partition_live_btf() {
 #[test]
 fn ktot_slot_count_pinned() {
     assert_eq!(
-        KTOT_SLOTS, 25,
+        KTOT_SLOTS, 26,
         "KTOT per-program slot count drifted; update dump_ktot"
     );
 }

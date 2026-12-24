@@ -14,7 +14,7 @@
 //!
 //! K1 adds a second, independent load path for fexit/kcrypto objects
 //! ([`parse_kcrypto_object`], [`load_kcrypto`]): `fexit/*` sections,
-//! 1..=47 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
+//! at most 64 programs, optional `.text`, the frozen [`KCRYPTO_MAPS`] dims,
 //! `TRACING`/`FEXIT` loads with per-prog `attach_btf_id` (R1), and a
 //! dot-free pin gate (R3). The spine path above is byte-identical.
 
@@ -38,6 +38,7 @@ use kryprobe_abi::kcrypto_agg::{
     KAGG_MAX_ENTRIES, KATTRLOSS_SLOTS, KDROPS_SLOTS, KQSKIP_SLOTS, KTOT_SLOTS,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTLCOUNT_SLOTS, KCTX_DROPS_SLOTS, KCTX_MAX_ENTRIES};
+use kryprobe_abi::kcrypto_library::{KLIBFN_MAX, LibraryFunction};
 use kryprobe_core::ProgramId;
 
 /// Frozen dims of one spine map (ground truth: the built object).
@@ -346,6 +347,33 @@ pub const KCRYPTO_MAPS: &[(&str, MapDims)] = &[
             max_entries: KQSKIP_SLOTS,
         },
     ),
+    (
+        "KLIB",
+        MapDims {
+            map_type: 5,
+            key_size: 48,
+            value_size: 112,
+            max_entries: 1,
+        },
+    ),
+    (
+        "KLIBWHO",
+        MapDims {
+            map_type: 5,
+            key_size: 48,
+            value_size: 112,
+            max_entries: 1,
+        },
+    ),
+    (
+        "KLIBFN",
+        MapDims {
+            map_type: 2,
+            key_size: 4,
+            value_size: size_of::<LibraryFunction>() as u32,
+            max_entries: KLIBFN_MAX,
+        },
+    ),
 ];
 
 /// Entry counts for the two tables that hold one row per process and
@@ -357,6 +385,8 @@ pub struct ContextCapacity {
     pub ctx: u32,
     /// `KWHO` entries.
     pub who: u32,
+    /// Entries of `KLIB` and of `KLIBWHO`: callers of the crypto library.
+    pub library: u32,
 }
 
 impl ContextCapacity {
@@ -364,6 +394,7 @@ impl ContextCapacity {
     pub const OBJECT: Self = Self {
         ctx: KCTX_MAX_ENTRIES,
         who: 2 * KCTX_MAX_ENTRIES,
+        library: 1,
     };
 
     /// Most bytes both tables may take, unless the object's own sizes
@@ -383,9 +414,20 @@ impl ContextCapacity {
             .map(|rows| Self {
                 ctx: rows,
                 who: rows,
+                library: 1,
             })
             .find(|size| size.bytes(cpus) <= Self::BUDGET_BYTES)
             .unwrap_or(Self::OBJECT)
+    }
+
+    /// The same with room for callers of the crypto library: a quarter, because
+    /// few programs cause calls there, and nothing on kernels without it.
+    #[must_use]
+    pub fn with_library(self) -> Self {
+        Self {
+            library: self.ctx / 4,
+            ..self
+        }
     }
 
     /// Bytes of keys and per-CPU values when both tables are full.
@@ -401,6 +443,9 @@ impl ContextCapacity {
         match name {
             "KCTX" => self.ctx,
             "KWHO" => self.who,
+            "KLIB" | "KLIBWHO" => self.library,
+            // The library has other call stacks than the API.
+            "KSTACK" if self.library > 1 => 4 * dims.max_entries,
             _ => dims.max_entries,
         }
     }
@@ -617,6 +662,25 @@ pub struct KcryptoMaps {
     /// per-CPU u64 lane per program — ADR-0013; the host folds
     /// lanes × slots exactly for conservation + integrity).
     pub qskip: OwnedFd,
+    /// `KLIB` (callers of the crypto library; size: [`ContextCapacity`]).
+    pub library: OwnedFd,
+    /// `KLIBWHO` (their names and call stacks).
+    pub library_who: OwnedFd,
+    /// `KLIBFN` (what the hooks know about each library function).
+    pub library_functions: OwnedFd,
+}
+
+/// The program that observes the functions of the crypto library, ready to be
+/// loaded. It belongs to the maps that were created with it.
+#[derive(Debug, Default)]
+pub struct LibraryCode {
+    /// One program for each function; the number of the function is missing.
+    pub(crate) fexit: Vec<BpfInsn>,
+    /// One program for all of them, when this kernel has such programs.
+    pub(crate) session: Option<Vec<BpfInsn>>,
+    /// Maps that only programs use. The code names them by their number, so
+    /// they stay open as long as a program can still be loaded.
+    pub(crate) _maps: Vec<OwnedFd>,
 }
 
 /// Fully loaded kcrypto object: maps + per-program fds, all RAII-owned.
@@ -635,6 +699,8 @@ pub struct LoadedKcrypto {
     /// Programs that run when a call starts, with the name of their hook's
     /// program. Only in the trampoline form: a session program does both.
     pub starts: Vec<(String, OwnedFd)>,
+    /// Not loaded yet.
+    pub library: LibraryCode,
     /// The form in which all programs were loaded.
     pub kind: ProbeKind,
     /// They can tell a softirq from the process that it interrupts.
@@ -789,11 +855,14 @@ mod capacity_tests {
         let big = ContextCapacity {
             ctx: 8192,
             who: 16_384,
+            library: 2048,
         };
         for (name, d) in KCRYPTO_MAPS {
             let want = match *name {
                 "KCTX" => 8192,
                 "KWHO" => 16_384,
+                "KLIB" | "KLIBWHO" => 2048,
+                "KSTACK" => 4 * d.max_entries,
                 _ => d.max_entries,
             };
             assert_eq!(big.entries(name, *d), want, "{name}");

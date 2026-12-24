@@ -5,6 +5,7 @@
   "oneOf": [
     {"$ref": "#/$defs/start"},
     {"$ref": "#/$defs/calls"},
+    {"$ref": "#/$defs/library_calls"},
     {"$ref": "#/$defs/driver"},
     {"$ref": "#/$defs/interval"},
     {"$ref": "#/$defs/rotated"},
@@ -87,6 +88,16 @@
           "description": "What the capture was limited to: names of filters with their values; `null` means everything",
           "type": ["object", "null"],
           "additionalProperties": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+        },
+        "library": {
+          "description": "The crypto library of the kernel; `null` when it is not observed. Since 0.11",
+          "type": ["object", "null"],
+          "required": ["functions_observed", "functions_unavailable", "calls_before_start"],
+          "properties": {
+            "functions_observed": {"$ref": "#/$defs/count"},
+            "functions_unavailable": {"type": "array", "items": {"type": "string"}},
+            "calls_before_start": {"$ref": "#/$defs/count"}
+          }
         }
       }
     },
@@ -187,6 +198,76 @@
         }
       }
     },
+    "library_calls": {
+      "description": "Like `calls`, for a function of the crypto library that was called without the crypto API. Since 0.11",
+      "type": "object",
+      "required": [
+        "record",
+        "schema",
+        "session",
+        "seq",
+        "family",
+        "algorithm",
+        "driver",
+        "operation",
+        "function",
+        "result",
+        "context",
+        "calls",
+        "bytes",
+        "tgid",
+        "comm",
+        "uid",
+        "cgroup_id",
+        "process_start_ns",
+        "last_ns",
+        "origin",
+        "origin_function",
+        "inner",
+        "error",
+        "key_bytes",
+        "iv_bytes",
+        "tag_bytes",
+        "process",
+        "program",
+        "cgroup_path",
+        "service",
+        "container"
+      ],
+      "properties": {
+        "record": {"const": "library_calls"},
+        "schema": {"$ref": "#/$defs/calls/properties/schema"},
+        "session": {"$ref": "#/$defs/calls/properties/session"},
+        "seq": {"$ref": "#/$defs/calls/properties/seq"},
+        "family": {"$ref": "#/$defs/calls/properties/family"},
+        "algorithm": {"$ref": "#/$defs/calls/properties/algorithm"},
+        "driver": {"description": "Always `null`: the library has no drivers", "type": "null"},
+        "operation": {"$ref": "#/$defs/calls/properties/operation"},
+        "function": {"description": "The function that was called", "type": "string"},
+        "result": {"$ref": "#/$defs/calls/properties/result"},
+        "context": {"$ref": "#/$defs/calls/properties/context"},
+        "calls": {"$ref": "#/$defs/calls/properties/calls"},
+        "bytes": {"$ref": "#/$defs/calls/properties/bytes"},
+        "tgid": {"$ref": "#/$defs/calls/properties/tgid"},
+        "comm": {"$ref": "#/$defs/calls/properties/comm"},
+        "uid": {"$ref": "#/$defs/calls/properties/uid"},
+        "cgroup_id": {"$ref": "#/$defs/calls/properties/cgroup_id"},
+        "process_start_ns": {"$ref": "#/$defs/calls/properties/process_start_ns"},
+        "last_ns": {"$ref": "#/$defs/calls/properties/last_ns"},
+        "origin": {"$ref": "#/$defs/calls/properties/origin"},
+        "origin_function": {"$ref": "#/$defs/calls/properties/origin_function"},
+        "inner": {"$ref": "#/$defs/calls/properties/inner"},
+        "error": {"$ref": "#/$defs/calls/properties/error"},
+        "key_bytes": {"$ref": "#/$defs/calls/properties/key_bytes"},
+        "iv_bytes": {"$ref": "#/$defs/calls/properties/iv_bytes"},
+        "tag_bytes": {"$ref": "#/$defs/calls/properties/tag_bytes"},
+        "process": {"$ref": "#/$defs/calls/properties/process"},
+        "program": {"$ref": "#/$defs/calls/properties/program"},
+        "cgroup_path": {"$ref": "#/$defs/calls/properties/cgroup_path"},
+        "service": {"$ref": "#/$defs/calls/properties/service"},
+        "container": {"$ref": "#/$defs/calls/properties/container"}
+      }
+    },
     "driver": {
       "description": "Facts from /proc/crypto, once in each file for each driver in the rows",
       "type": "object",
@@ -273,7 +354,18 @@
           }
         },
         "inner_calls": {"description": "Those of `calls` that are in rows with `inner`", "$ref": "#/$defs/count"},
-        "filtered_calls": {"description": "Calls that do not match the filters; not in `calls`, and without inner calls", "$ref": "#/$defs/count"}
+        "filtered_calls": {"description": "Calls that do not match the filters; not in `calls`, and without inner calls", "$ref": "#/$defs/count"},
+        "library": {
+          "description": "The same totals of the `library_calls` records; `null` when the crypto library is not observed. `complete` and `loss` are about both. Since 0.11",
+          "type": ["object", "null"],
+          "required": ["rows", "calls", "inner_calls", "filtered_calls"],
+          "properties": {
+            "rows": {"$ref": "#/$defs/count"},
+            "calls": {"$ref": "#/$defs/count"},
+            "inner_calls": {"$ref": "#/$defs/count"},
+            "filtered_calls": {"$ref": "#/$defs/count"}
+          }
+        }
       },
       "if": {"properties": {"complete": {"const": true}}},
       "then": {"properties": {"loss": {"maxItems": 0}}},
@@ -333,6 +425,10 @@
         "intervals": {"$ref": "#/$defs/count"},
         "incomplete_intervals": {"$ref": "#/$defs/count"},
         "calls": {"$ref": "#/$defs/count"},
+        "library_calls": {
+          "description": "Calls to the crypto library; `null` when it is not observed. Since 0.11",
+          "oneOf": [{"$ref": "#/$defs/count"}, {"type": "null"}]
+        },
         "unexplained_calls": {"type": ["integer", "null"]}
       }
     }

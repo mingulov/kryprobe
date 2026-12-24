@@ -105,6 +105,35 @@ pub(crate) enum PreemptCount {
     Symbol { cpu_offsets: u64, address: u64 },
 }
 
+/// Stands for the number of a library function, in both halves of an `ld_imm64`
+/// (BPF twin: `LIBRARY_FUNCTION_SENTINEL`).
+const LIBRARY_FUNCTION_SENTINEL: i32 = 0x5F4B_0006;
+
+/// Fills in which library function a program observes.
+pub(crate) fn rewrite_library_function(
+    insns: &mut [BpfInsn],
+    number: u32,
+) -> Result<(), LoaderError> {
+    let marked = |insn: &BpfInsn| insn.imm == LIBRARY_FUNCTION_SENTINEL && insn.dst_src >> 4 == 0;
+    let mut places = Vec::new();
+    for (at, pair) in insns.windows(2).enumerate() {
+        if pair[0].code == OP_LD_IMM64 && marked(&pair[0]) && marked(&pair[1]) {
+            places.push(at);
+        }
+    }
+    let left = |insns: &[BpfInsn]| (insns.iter()).any(|insn| insn.imm == LIBRARY_FUNCTION_SENTINEL);
+    for at in &places {
+        insns[*at].imm = number as i32;
+        insns[at + 1].imm = 0;
+    }
+    if places.is_empty() || left(insns) {
+        return Err(LoaderError::BadObject {
+            reason: "unknown use of the number of a library function".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Fills in where the preempt counter is. Without a place the program gets
 /// the address 0, whose reading fails, and sees no softirq.
 pub(crate) fn rewrite_preempt_count(
@@ -186,6 +215,23 @@ mod tests {
             off: 0,
             imm,
         }
+    }
+
+    #[test]
+    fn a_program_gets_the_number_of_its_library_function() {
+        let mut insns = vec![
+            insn(OP_LD_IMM64, 6, LIBRARY_FUNCTION_SENTINEL),
+            insn(0, 0, LIBRARY_FUNCTION_SENTINEL),
+            insn(OP_MOV64_K, 0, 0),
+        ];
+        rewrite_library_function(&mut insns, 41).expect("one place");
+        assert_eq!((insns[0].imm, insns[1].imm), (41, 0));
+        assert!(
+            rewrite_library_function(&mut insns, 42).is_err(),
+            "no place"
+        );
+        let mut odd = vec![insn(OP_MOV64_K, 0, LIBRARY_FUNCTION_SENTINEL)];
+        assert!(rewrite_library_function(&mut odd, 1).is_err());
     }
 
     /// What the compiler makes of `bpf_this_cpu_ptr(VARIABLE) + PLACE`, and

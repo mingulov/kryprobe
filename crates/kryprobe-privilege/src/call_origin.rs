@@ -6,7 +6,8 @@
 //! random number generator, and 27 % from the self-tests of the algorithms.
 
 use crate::kallsyms::{Frame, SymTable, read_kallsyms};
-use std::collections::HashMap;
+use crate::library_calls::functions::is_listed;
+use std::collections::{HashMap, HashSet};
 
 /// The code that made a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub enum CallOrigin {
     Ipsec,
     /// Network encryption with TLS in the kernel.
     Tls,
+    /// Network encryption with WireGuard.
+    WireGuard,
     /// A program uses `AF_ALG` sockets.
     AfAlg,
     /// Something else.
@@ -34,11 +37,12 @@ pub enum CallOrigin {
 pub struct Origin {
     /// The code that made the call.
     pub kind: CallOrigin,
-    /// The first function outside of the crypto API; `None` without a name.
+    /// The first function outside of the crypto API and library; `None` without
+    /// a name.
     pub function: Option<String>,
-    /// The crypto API made the call itself, as a part of another call: a
-    /// cipher mode calls the cipher. A layer that only passes a call on can
-    /// be missing in the stack.
+    /// The crypto API or library made the call itself, as a part of another call
+    /// that is counted too: a cipher mode calls the cipher. A layer that only
+    /// passes a call on can be missing in the stack.
     pub inner: bool,
 }
 
@@ -49,6 +53,8 @@ enum Function {
     Of(CallOrigin),
     /// The crypto API itself.
     Crypto,
+    /// The crypto library itself.
+    Library,
     /// The part of the kernel that calls the `sendmsg` of any socket.
     Socket,
     /// What follows did not make the call: it was interrupted by a device, a
@@ -65,15 +71,28 @@ enum Function {
 ///
 /// A kernel with frame pointers leaves the direct caller of the crypto API out
 /// of the stack, so the callers of that function must be here too.
-const FUNCTIONS: [(Function, &[&str]); 10] = [
+const FUNCTIONS: [(Function, &[&str]); 11] = [
     (
         Function::Of(CallOrigin::SelfTest),
         &["alg_test", "cryptomgr_test"],
     ),
     (
         Function::Of(CallOrigin::Random),
-        &["drbg_*", "jent_*", "crypto_devrandom_*"],
+        &[
+            "drbg_*",
+            "jent_*",
+            "crypto_devrandom_*",
+            // `drivers/char/random.c`, which uses the crypto library.
+            "add_device_randomness",
+            "add_timer_randomness",
+            "mix_interrupt_randomness",
+            "extract_entropy",
+            "crng_*",
+            "_get_random_bytes",
+            "get_random_*",
+        ],
     ),
+    (Function::Of(CallOrigin::WireGuard), &["wg_*"]),
     (
         Function::Of(CallOrigin::Signature),
         &[
@@ -201,6 +220,29 @@ const FUNCTIONS: [(Function, &[&str]); 10] = [
     ),
 ];
 
+/// How the names of functions inside the crypto library begin, without the
+/// underscores before them.
+const INSIDE_THE_LIBRARY: [&str; 18] = [
+    "aes_",
+    "aesgcm_",
+    "blake2b",
+    "blake2s",
+    "chacha20poly1305_",
+    "chacha_",
+    "curve25519",
+    "hmac_md5",
+    "hmac_sha",
+    "md5_",
+    "mldsa_",
+    "poly1305_",
+    "polyval_",
+    "sha1",
+    "sha2",
+    "sha3",
+    "sha5",
+    "xchacha20poly1305_",
+];
+
 impl Function {
     fn of(name: Option<&str>) -> Self {
         name.map_or(Self::Nameless, Self::of_name)
@@ -208,6 +250,14 @@ impl Function {
 
     fn of_name(name: &str) -> Self {
         let name = name.split('.').next().unwrap_or(name);
+        let bare = name.trim_start_matches('_');
+        if is_listed(name)
+            || INSIDE_THE_LIBRARY
+                .iter()
+                .any(|start| bare.starts_with(start))
+        {
+            return Self::Library;
+        }
         let is = |pattern: &&str| match pattern.strip_suffix('*') {
             Some(start) => name.starts_with(start),
             None => name == *pattern,
@@ -216,6 +266,10 @@ impl Function {
             .iter()
             .find(|(_, functions)| functions.iter().any(is))
             .map_or(Self::Other, |(function, _)| *function)
+    }
+
+    fn is_crypto(self) -> bool {
+        matches!(self, Self::Crypto | Self::Library)
     }
 }
 
@@ -230,6 +284,7 @@ impl CallOrigin {
             Self::DmCrypt => "dm-crypt",
             Self::Ipsec => "ipsec",
             Self::Tls => "tls",
+            Self::WireGuard => "wireguard",
             Self::AfAlg => "af_alg",
             Self::Other => "other",
         }
@@ -260,9 +315,11 @@ impl CallOrigin {
                 // The function of the `AF_ALG` socket is missing. No other
                 // socket calls the crypto API directly.
                 Function::Socket if only_crypto => Self::AfAlg,
-                Function::Socket | Function::Crypto | Function::Other => Self::Other,
+                Function::Socket | Function::Crypto | Function::Library | Function::Other => {
+                    Self::Other
+                }
             };
-            only_crypto &= function == Function::Crypto;
+            only_crypto &= function.is_crypto();
             if matches!(origin, None | Some(Self::Other)) {
                 origin = Some(found);
             }
@@ -279,8 +336,9 @@ fn is_other_name(function: &str) -> bool {
 
 impl Origin {
     /// The origin of a call of `hook`; `stack` holds the function names,
-    /// innermost first.
-    fn of_stack(stack: &[Option<&str>], hook: &str) -> Option<Self> {
+    /// innermost first. Of the crypto library, only `observed` functions are
+    /// counted.
+    fn of_stack(stack: &[Option<&str>], hook: &str, observed: &Observed) -> Option<Self> {
         let kind = CallOrigin::of_stack(stack.iter().map(|name| Function::of(*name)))?;
         let names = stack.iter().flatten().map(|name| {
             // Without the suffix that a compiler adds to a copy.
@@ -290,11 +348,12 @@ impl Origin {
         let mut callers = names
             .enumerate()
             .filter(|(i, name)| (*i > 0 || *name != hook) && !is_other_name(name))
-            .map(|(_, name)| (Function::of_name(name), name))
-            .peekable();
-        let inner = matches!(callers.peek(), Some((Function::Crypto, _)));
+            .map(|(_, name)| (Function::of_name(name), name));
+        let inner = (callers.clone())
+            .take_while(|(function, _)| function.is_crypto())
+            .any(|(function, name)| function == Function::Crypto || observed.contains(name));
         let function = callers
-            .find(|(function, _)| *function != Function::Crypto)
+            .find(|(function, _)| !function.is_crypto())
             .filter(|(function, _)| *function != Function::End)
             .map(|(_, name)| name.to_owned());
         Some(Self {
@@ -304,6 +363,9 @@ impl Origin {
         })
     }
 }
+
+/// Functions of the crypto library.
+type Observed = HashSet<&'static str>;
 
 /// Finds the origins of call stacks. It can live as long as a capture: it
 /// reads the names of the kernel again only when the modules have changed.
@@ -318,6 +380,7 @@ pub struct Origins {
     /// The kernel keeps the stack of an ID. Only when two processors store the
     /// first stacks of an ID at the same moment, one of them gets the other's.
     by_id: HashMap<(i32, u64), Option<Origin>>,
+    observed: Observed,
 }
 
 impl Origins {
@@ -356,7 +419,13 @@ impl Origins {
         {
             names.insert(called + 1, Some(name));
         }
-        Origin::of_stack(&names, hook)
+        Origin::of_stack(&names, hook, &self.observed)
+    }
+
+    /// Calls of these functions of the crypto library are counted: what such a
+    /// function calls in turn is a part of its call.
+    pub(crate) fn observe(&mut self, functions: impl Iterator<Item = &'static str>) {
+        self.observed.extend(functions);
     }
 
     /// The origin of the stack with this ID, that of a call of the kernel
@@ -765,5 +834,52 @@ mod tests {
         };
         origins.by_id.insert((3, 0), Some(tls.clone()));
         assert_eq!(origins.of_id(3, 0, "", || Err(())), Ok(Some(tls)));
+    }
+
+    #[test]
+    fn a_call_inside_the_library_is_inner_only_when_the_outer_one_is_counted() {
+        let of = |stack: &[&str], hook: &str, observed: &[&'static str]| {
+            let stack: Vec<_> = stack.iter().map(|name| Some(*name)).collect();
+            let observed = observed.iter().copied().collect();
+            let origin = Origin::of_stack(&stack, hook, &observed).expect("names");
+            (
+                origin.kind,
+                origin.function.unwrap_or_default(),
+                origin.inner,
+            )
+        };
+        let packet = [
+            "chacha_crypt",
+            "chacha20poly1305_crypt_sg_inplace",
+            "chacha20poly1305_encrypt_sg_inplace",
+            "encrypt_packet",
+            "wg_packet_encrypt_worker",
+        ];
+        let expected = |inner| (CallOrigin::WireGuard, "encrypt_packet".to_owned(), inner);
+        let outer = "chacha20poly1305_encrypt_sg_inplace";
+        assert_eq!(
+            of(&packet, "chacha_crypt", &["chacha_crypt", outer]),
+            expected(true)
+        );
+        assert_eq!(
+            of(&packet, "chacha_crypt", &["chacha_crypt"]),
+            expected(false)
+        );
+        // Another function with a name of the library, inside the generator.
+        let entropy = ["blake2s_final", "blake2s", "extract_entropy", "crng_reseed"];
+        let (kind, function, inner) = of(&entropy, "blake2s_final", &["blake2s_final"]);
+        assert_eq!(
+            (kind, function.as_str(), inner),
+            (CallOrigin::Random, "extract_entropy", false)
+        );
+        // The driver of an algorithm of the crypto API.
+        let driver = [
+            "sha256",
+            "crypto_sha256_digest",
+            "crypto_shash_digest",
+            "ima_calc",
+        ];
+        let (_, function, inner) = of(&driver, "sha256", &["sha256"]);
+        assert_eq!((function.as_str(), inner), ("ima_calc", true));
     }
 }

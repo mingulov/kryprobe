@@ -245,6 +245,8 @@ pub struct CaptureArgs {
     pub out: Option<PathBuf>,
     /// Which rows.
     pub filter: Filter,
+    /// Also calls to the crypto library.
+    pub library: bool,
 }
 
 /// One `boot` leg with its parsed inputs.

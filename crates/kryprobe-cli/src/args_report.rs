@@ -65,7 +65,8 @@ const WITH_VALUE: [&[&str]; 10] = [
     &["--workload-metadata"],
     &["--compare-rng-reference"],
 ];
-const WITHOUT_VALUE: [&[&str]; 8] = [
+const WITHOUT_VALUE: [&[&str]; 9] = [
+    &["--no-library"],
     &["--system"],
     &["--wide"],
     &["--all"],
@@ -76,7 +77,8 @@ const WITHOUT_VALUE: [&[&str]; 8] = [
     &["--require-ready"],
 ];
 /// Options that only make sense for a capture.
-const OF_CAPTURES: [&str; 13] = [
+const OF_CAPTURES: [&str; 14] = [
+    "--no-library",
     "--system",
     "--duration",
     "--interval",
@@ -336,6 +338,7 @@ impl Options {
             tables: tables.then_some(self.view),
             out: self.out.clone(),
             filter: self.filter(command)?,
+            library: !self.given.contains(&"--no-library"),
         })
     }
 
@@ -519,6 +522,9 @@ fn older_report(
     if options.view.wide || options.view.all {
         return not_both("--wide and --all");
     }
+    if options.given.contains(&"--no-library") {
+        return not_both("--no-library");
+    }
     if options.duration > Some(MAX_DURATION_SECS) {
         return refuse(format!("with {because}, --duration can be at most 24h"));
     }
@@ -676,6 +682,7 @@ mod tests {
             tables: Some(View::default()),
             out: None,
             filter: Filter::default(),
+            library: true,
         }
     }
 
@@ -712,6 +719,25 @@ mod tests {
         };
         assert_eq!(capture(&["report", "--duration", "10"]), ten);
         assert_eq!(capture(&["report", "--system", "--duration=10s"]), ten);
+    }
+
+    #[test]
+    fn a_capture_can_leave_the_crypto_library_out() {
+        let without = CaptureArgs {
+            library: false,
+            ..one_report()
+        };
+        assert_eq!(capture(&["report", "--no-library"]), without);
+        assert!(capture(&["watch"]).library && capture(&["run", "ls"]).library);
+        assert!(!capture(&["watch", "--no-library"]).library);
+        assert!(!capture(&["run", "--no-library", "ls"]).library);
+        for words in [
+            &["report", "--no-library", "file"][..],
+            &["report", "--no-library", "--format", "json"],
+            &["diff", "--no-library", "a", "b"],
+        ] {
+            assert!(refused(words).contains("--no-library"), "{words:?}");
+        }
     }
 
     #[test]

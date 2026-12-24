@@ -159,7 +159,34 @@ fn hooks_with_data_buffers_read_only_the_object_and_the_length() {
     let form = ["fn fexit_call(", "fn session_start(", "fn session_end("]
         .map(|name| fn_body(src, name).matches("context_word(ctx, ").count());
     assert_eq!(form, [3, 2, 2]);
-    assert_eq!(reads, form.iter().sum::<usize>());
+    // The library: its stack, return address and result.
+    let library = fn_body(src, "fn library_session(");
+    let library = library.matches("context_word(ctx, ").count();
+    assert_eq!(library, 3);
+    assert_eq!(reads, form.iter().sum::<usize>() + library);
+}
+
+#[test]
+fn hooks_on_the_library_read_only_lengths() {
+    // The loader tells the place of three lengths, and of one structure that
+    // keeps two of them. Nothing else is asked for.
+    let src = include_str!("../../bpf-kcrypto/src/bin/kcrypto.rs");
+    let lengths = fn_body(src, "fn library_lengths");
+    let argument = |name: &str| lengths.matches(&format!("argument({name})")).count();
+    let asked = [
+        "position",
+        "function.key_len",
+        "function.tag_len",
+        "function.key_in",
+    ];
+    assert_eq!(asked.map(argument), [1; 4]);
+    assert_eq!(lengths.matches("argument(").count(), 4);
+    assert!(lengths.contains("match function.data_len"));
+    for read in ["key_in_offset", "tag_in_offset"] {
+        let one = format!("read_u32(structure.wrapping_add(function.{read} as u64))");
+        assert_eq!(lengths.matches(&one).count(), 1, "{read}");
+    }
+    assert_eq!(lengths.matches("read_").count(), 3, "and the pointer to it");
 }
 
 #[test]
@@ -261,7 +288,7 @@ fn aead_twins_fold_assoclen_and_authsize() {
         "aeadlen_observe must route reads through read_aead_lens"
     );
     assert!(
-        shared.contains("ctx_row(") && shared.contains("update_aead_tail("),
+        shared.contains("ctx_row::<OfApi>(") && shared.contains("update_aead_tail("),
         "aeadlen_observe must fold into the live lane"
     );
     let reader = fn_body(src, "fn read_aead_lens");

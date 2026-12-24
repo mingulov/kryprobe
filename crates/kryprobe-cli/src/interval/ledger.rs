@@ -157,7 +157,11 @@ impl Ledger {
             + i128::from(last.reading.losses.caller_table_full)
             + i128::from(last.reading.losses.unnamed_queued);
         last.quiescent
-            .then(|| i64::try_from(i128::from(last.reading.total_calls) - explained).ok())
+            .then(|| {
+                let counted =
+                    i128::from(last.reading.total_calls) + i128::from(last.reading.library_calls);
+                i64::try_from(counted - explained).ok()
+            })
             .flatten()
     }
 
@@ -198,6 +202,10 @@ impl Ledger {
                 (None, Some(new)) => Some(new),
                 (_, None) => None,
             },
+        );
+        lost(
+            LossReason::HooksNotAttached,
+            grown(old.late_hooks, new.late_hooks)?,
         );
         self.losses = LossTotals {
             // Keep the last known value, so that the next readable one

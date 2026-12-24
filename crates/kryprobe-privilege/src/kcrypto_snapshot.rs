@@ -35,8 +35,9 @@
 //! the ring reuses [`DrainThread`], time is unprivileged `clock_gettime`.
 
 use kryprobe_abi::kcrypto_agg::{
-    KAGG_MAX_ENTRIES, KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KDROPS_SLOTS, KIDN_DROPS, KTOT_SLOTS,
-    VAgg, fold_vagg, kagg_from_bytes, kctl_from_bytes, try_fold_vagg, vagg_from_bytes,
+    KAGG_MAX_ENTRIES, KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KDROPS_SLOTS, KIDN_DROPS,
+    KPROG_LIBRARY, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kctl_from_bytes, try_fold_vagg,
+    vagg_from_bytes,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTL_CTX_OVERFLOW, KCtxKey, VCtx, fold_vctx};
 use kryprobe_abi::{ABI_VERSION, BACKEND_KCRYPTO, EVENT_OBSERVATION, RawEventHeader};
@@ -44,6 +45,7 @@ use kryprobe_core::DrainConfig;
 use kryprobe_core::backend::RawEvent;
 use kryprobe_core::error::{BackendError, InputReason};
 use kryprobe_core::evidence::SharedLosses;
+use std::ops::Range;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
@@ -445,12 +447,15 @@ fn walk_kagg(sensor: &ConfiguredKcrypto) -> Result<Vec<RowBytes>, MapOpsError> {
     Ok(rows)
 }
 
-/// `KTOT` read + percpu fold over all per-program slots (`None` on
-/// slot-0 `ENOENT` only — any other errno fails the snapshot).
-pub(crate) fn read_ktot(sensor: &ConfiguredKcrypto) -> Result<Option<TotalsBytes>, MapOpsError> {
+/// The lanes of these per-program slots of `KTOT`, of all CPUs (`None` on
+/// `ENOENT` of the first one only — any other errno fails the snapshot).
+fn ktot_lanes(
+    sensor: &ConfiguredKcrypto,
+    slots: Range<u32>,
+) -> Result<Option<Vec<VAgg>>, MapOpsError> {
     let (ncpu, value_len) = percpu_buffer_len(size_of::<VAgg>())?;
-    let mut lanes = Vec::with_capacity(ncpu * KTOT_SLOTS as usize);
-    for prog in 0..KTOT_SLOTS {
+    let mut lanes = Vec::with_capacity(ncpu * slots.len());
+    for prog in slots.clone() {
         // SAFETY: KTOT is PerCpuArray<VAgg> with one slot per program
         // (ADR-0013); VAgg is 120B (vagg_to_bytes [u8; 120]); ncpu is
         // possible_cpus.
@@ -464,7 +469,7 @@ pub(crate) fn read_ktot(sensor: &ConfiguredKcrypto) -> Result<Option<TotalsBytes
         } {
             Ok(raw) => raw,
             Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => {
-                if prog == 0 {
+                if prog == slots.start {
                     return Ok(None);
                 }
                 return Err(MapOpsError::LookupFailed {
@@ -485,12 +490,23 @@ pub(crate) fn read_ktot(sensor: &ConfiguredKcrypto) -> Result<Option<TotalsBytes
             lanes.push(lane);
         }
     }
+    Ok(Some(lanes))
+}
+
+fn totals_row(folded: &VAgg) -> TotalsBytes {
     let mut bytes = Vec::with_capacity(TOTALS_BYTES_LEN);
     bytes.push(SNAPSHOT_VERSION);
     bytes.push(ROW_KIND_TOTALS);
-    bytes.extend_from_slice(&vagg_to_bytes(&fold_vagg(&lanes)));
+    bytes.extend_from_slice(&vagg_to_bytes(folded));
     debug_assert_eq!(bytes.len(), TOTALS_BYTES_LEN);
-    Ok(Some(TotalsBytes(bytes)))
+    TotalsBytes(bytes)
+}
+
+/// `KTOT` read + percpu fold over all per-program slots (`None` on
+/// slot-0 `ENOENT` only — any other errno fails the snapshot).
+pub(crate) fn read_ktot(sensor: &ConfiguredKcrypto) -> Result<Option<TotalsBytes>, MapOpsError> {
+    let lanes = ktot_lanes(sensor, 0..KTOT_SLOTS)?;
+    Ok(lanes.map(|lanes| totals_row(&fold_vagg(&lanes))))
 }
 
 /// Checked `KTOT` read + percpu fold over all per-program slots for
@@ -502,53 +518,16 @@ pub(crate) fn read_ktot(sensor: &ConfiguredKcrypto) -> Result<Option<TotalsBytes
 pub(crate) fn read_ktot_checked(
     sensor: &ConfiguredKcrypto,
 ) -> Result<Option<TotalsBytes>, MapOpsError> {
-    let (ncpu, value_len) = percpu_buffer_len(size_of::<VAgg>())?;
-    let mut lanes = Vec::with_capacity(ncpu * KTOT_SLOTS as usize);
-    for prog in 0..KTOT_SLOTS {
-        // SAFETY: KTOT is PerCpuArray<VAgg> with one slot per program
-        // (ADR-0013); VAgg is 120B (vagg_to_bytes [u8; 120]); ncpu is
-        // possible_cpus.
-        let raw = match unsafe {
-            map_lookup_bytes(
-                &sensor.loaded.maps.total,
-                &prog.to_le_bytes(),
-                value_len,
-                "snapshot/ktot",
-            )
-        } {
-            Ok(raw) => raw,
-            Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => {
-                if prog == 0 {
-                    return Ok(None);
-                }
-                return Err(MapOpsError::LookupFailed {
-                    stage: "snapshot/ktot-slot".to_owned(),
-                    errno,
-                });
-            }
-            Err(err) => return Err(err),
-        };
-        for c in 0..ncpu {
-            let lane = raw
-                .get(c * 120..(c + 1) * 120)
-                .and_then(vagg_from_bytes)
-                .ok_or_else(|| MapOpsError::LookupFailed {
-                    stage: "snapshot/ktot-lane".to_owned(),
-                    errno: libc::EBADMSG,
-                })?;
-            lanes.push(lane);
-        }
-    }
-    let folded = try_fold_vagg(&lanes).ok_or_else(|| MapOpsError::LookupFailed {
+    let lanes = ktot_lanes(sensor, 0..KTOT_SLOTS)?;
+    let folded = lanes.map(|lanes| fold_checked(&lanes)).transpose()?;
+    Ok(folded.as_ref().map(totals_row))
+}
+
+fn fold_checked(lanes: &[VAgg]) -> Result<VAgg, MapOpsError> {
+    try_fold_vagg(lanes).ok_or_else(|| MapOpsError::LookupFailed {
         stage: "snapshot/ktot-checked".to_owned(),
         errno: libc::EOVERFLOW,
-    })?;
-    let mut bytes = Vec::with_capacity(TOTALS_BYTES_LEN);
-    bytes.push(SNAPSHOT_VERSION);
-    bytes.push(ROW_KIND_TOTALS);
-    bytes.extend_from_slice(&vagg_to_bytes(&folded));
-    debug_assert_eq!(bytes.len(), TOTALS_BYTES_LEN);
-    Ok(Some(TotalsBytes(bytes)))
+    })
 }
 
 /// Read `KIDN[KIDN_DROPS]` (the ring-reserve counter) into
@@ -876,8 +855,10 @@ pub(crate) struct RunningTables {
     pub(crate) rows: Vec<RowBytes>,
     /// `KAGG` has no free entry.
     pub(crate) identity_table_full: bool,
-    /// `KTOT` calls, summed without saturation.
+    /// `KTOT` calls of the crypto API, summed without saturation.
     pub(crate) total_calls: u64,
+    /// The same for the crypto library.
+    pub(crate) library_calls: u64,
 }
 
 /// Read the aggregate maps of a running or finished session.
@@ -885,19 +866,20 @@ pub(crate) fn read_running_tables(
     sensor: &ConfiguredKcrypto,
 ) -> Result<RunningTables, MapOpsError> {
     let rows = walk_kagg(sensor)?;
-    let missing = |stage: &str| MapOpsError::LookupFailed {
-        stage: stage.to_owned(),
-        errno: libc::EBADMSG,
+    let calls = |slots| {
+        let lanes = ktot_lanes(sensor, slots)?.ok_or_else(|| MapOpsError::LookupFailed {
+            stage: "reading/total-calls".to_owned(),
+            errno: libc::EBADMSG,
+        })?;
+        fold_checked(&lanes).map(|sum| sum.calls)
     };
-    let totals = read_ktot_checked(sensor)?.ok_or_else(|| missing("reading/total-calls"))?;
-    let total_calls = match parse_snapshot_row(totals.as_bytes()) {
-        Ok(ParsedRow::Totals { vagg }) => vagg.calls,
-        _ => return Err(missing("reading/total-calls-row")),
-    };
+    let total_calls = calls(0..KPROG_LIBRARY)?;
+    let library_calls = calls(KPROG_LIBRARY..KTOT_SLOTS)?;
     Ok(RunningTables {
         identity_table_full: rows.len() >= KAGG_MAX_ENTRIES as usize,
         rows,
         total_calls,
+        library_calls,
     })
 }
 

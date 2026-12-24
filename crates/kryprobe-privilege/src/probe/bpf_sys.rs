@@ -219,7 +219,7 @@ pub struct LinkKprobeMulti {
     pub syms: u64,
     /// Pointer to addresses. Unused, zero: names and addresses exclude each other.
     pub addrs: u64,
-    /// Pointer to cookies. Unused, zero.
+    /// Pointer to `cnt` cookies, or zero.
     pub cookies: u64,
 }
 const _: () = assert!(size_of::<LinkKprobeMulti>() == 48);

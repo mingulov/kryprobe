@@ -6,6 +6,7 @@
 //! It never resets a counter.
 
 use super::session::{ConfiguredSession, SessionPhase, configured, protocol};
+use super::snapshot_ctx::caller_rows;
 use super::snapshot_who::{join_stack, read_kqskip};
 use super::{
     CtxSnapshot, KCryptoBackend, KDROP_DESTROY, MissTerminal, join_agg_miss_deltas,
@@ -13,14 +14,17 @@ use super::{
 };
 use crate::btf_resolve::{ConfiguredKcrypto, KCRYPTO_TWIN_SECTIONS};
 use crate::call_origin::{Origin, Origins};
+use crate::fd::OwnedFd;
 use crate::kcrypto_fence::CloseOutcome;
 use crate::kcrypto_snapshot::{ParsedRow, parse_snapshot_row, read_running_tables, take_overflows};
+use crate::library_calls::{self, LibraryHooks};
 use crate::mapops::{MapOpsError, map_delete, map_lookup_bytes, percpu_buffer_len};
 use crate::places::Places;
 use kryprobe_abi::kcrypto_agg::{NO_USER, VWho, kh_of, try_fold_vwho_bytes};
 use kryprobe_abi::kcrypto_ctx::{
     KCTX_KEY_SIZE, KCtxKey, VCTX_SIZE, VCtx, try_fold_vctx, vctx_from_bytes,
 };
+use kryprobe_abi::kcrypto_library::LibraryCall;
 use kryprobe_core::error::BackendError;
 use kryprobe_core::ids::PlanGeneration;
 use std::collections::{BTreeMap, HashMap};
@@ -74,14 +78,36 @@ pub struct CallIdentity {
     pub context: &'static str,
     /// Algorithm name as the kernel gives it.
     pub algorithm: String,
-    /// Driver name; `None` when no driver was chosen yet (allocation).
+    /// Driver name; `None` when no driver was chosen yet (allocation), and in
+    /// the crypto library, which has none.
     pub driver: Option<String>,
+    /// The function of the crypto library; `None` for the crypto API.
+    pub library_function: Option<&'static str>,
 }
 
 impl CallIdentity {
+    /// What a row of the crypto library is about, `None` when its number is
+    /// unknown.
+    fn of_library(kh: u64) -> Option<Self> {
+        let call = LibraryCall::of_hash(kh);
+        let function = library_calls::function(call.function)?;
+        Some(Self {
+            family: function.family,
+            operation: function.operation,
+            result: observe::result_name(call.result),
+            context: observe::context_name(call.context),
+            algorithm: function.algorithm.to_owned(),
+            driver: None,
+            library_function: Some(function.symbol),
+        })
+    }
+
     /// The kernel function that these calls were made of.
     #[must_use]
     pub fn hook(&self) -> String {
+        if let Some(function) = self.library_function {
+            return function.to_owned();
+        }
         match (self.family, self.operation) {
             (_, "alloc") => "crypto_alloc_tfm_node".to_owned(),
             ("akcipher", operation) => format!("crypto_akcipher_sync_{operation}"),
@@ -101,6 +127,9 @@ pub struct LossTotals {
     pub unnamed_queued: u64,
     /// Probe runs that the kernel skipped (`None`: counter unreadable).
     pub skipped_runs: Option<u64>,
+    /// Functions of the crypto library that got their hook only after their
+    /// module was loaded.
+    pub late_hooks: u64,
 }
 
 /// One reading of every counter an interval needs.
@@ -110,7 +139,7 @@ pub struct CumulativeReading {
     pub read_start_ns: u64,
     /// Monotonic time after the last counter was read.
     pub read_end_ns: u64,
-    /// Every caller row, summed over CPUs.
+    /// Every caller row, summed over CPUs. Those of the crypto library too.
     pub callers: Vec<CtxSnapshot>,
     /// Row hash to names. Read after `callers`, so every row has one.
     pub identities: HashMap<u64, CallIdentity>,
@@ -120,8 +149,10 @@ pub struct CumulativeReading {
     pub identity_table_full: bool,
     /// Rows refused by that table since the previous reading.
     pub identity_overflows: u64,
-    /// All counted calls (`KTOT`).
+    /// All counted calls of the crypto API (`KTOT`).
     pub total_calls: u64,
+    /// All counted calls of the crypto library.
+    pub library_calls: u64,
     /// Loss counters.
     pub losses: LossTotals,
     /// [`LossTotals::skipped_runs`] of each kernel function with some.
@@ -155,7 +186,9 @@ fn read_all(
     skipped: Option<BTreeMap<String, u64>>,
     identity_overflows: u64,
 ) -> Result<CumulativeReading, String> {
-    let (callers, caller_table_full) = snapshot_ctx_rows(sensor).map_err(|err| err.to_string())?;
+    let (mut callers, caller_table_full) =
+        snapshot_ctx_rows(sensor).map_err(|err| err.to_string())?;
+    let library = caller_rows(&sensor.loaded.maps.library).map_err(|err| err.to_string())?;
     let tables = read_running_tables(sensor).map_err(|err| err.to_string())?;
     let mut identities = HashMap::with_capacity(tables.rows.len());
     for row in &tables.rows {
@@ -166,8 +199,14 @@ fn read_all(
         };
         let (alg, drv) = (kagg.alg(), kagg.drv());
         let driver = observe::name_from_words(&drv);
+        let kh = kh_of(kagg.fam(), kagg.op(), kagg.res(), kagg.ctx(), &alg, &drv);
+        if is_of_library(kh) {
+            return Err(format!(
+                "algorithm row {kh:#x} looks like a library function"
+            ));
+        }
         identities.insert(
-            kh_of(kagg.fam(), kagg.op(), kagg.res(), kagg.ctx(), &alg, &drv),
+            kh,
             CallIdentity {
                 family: observe::family_name(kagg.fam()),
                 operation: observe::op_name(kagg.op()),
@@ -175,9 +214,17 @@ fn read_all(
                 context: observe::context_name(kagg.ctx()),
                 algorithm: observe::name_from_words(&alg),
                 driver: (!driver.is_empty()).then_some(driver),
+                library_function: None,
             },
         );
     }
+    for row in &library {
+        let kh = row.key.kh;
+        let identity = CallIdentity::of_library(kh)
+            .ok_or_else(|| format!("library row {kh:#x} has no function"))?;
+        identities.insert(kh, identity);
+    }
+    callers.extend(library);
     let drops = snapshot_drops(sensor).map_err(|err| err.to_string())?;
     let unnamed_queued = read_kqskip(sensor).map_err(|err| err.to_string())?;
     let read_end_ns = crate::host::monotonic_ns().map_err(|err| err.to_string())?;
@@ -189,6 +236,7 @@ fn read_all(
         identity_table_full: tables.identity_table_full,
         identity_overflows,
         total_calls: tables.total_calls,
+        library_calls: tables.library_calls,
         losses: LossTotals {
             caller_table_full,
             unreadable_calls: drops[..KDROP_DESTROY]
@@ -199,9 +247,16 @@ fn read_all(
                 runs.values()
                     .fold(0u64, |sum, more| sum.saturating_add(*more))
             }),
+            late_hooks: sensor.library.as_ref().map_or(0, LibraryHooks::late),
         },
         skipped_at: skipped.unwrap_or_default(),
     })
+}
+
+/// Whether a row with this hash is about the crypto library: its number, result
+/// and context need the lower half only.
+fn is_of_library(kh: u64) -> bool {
+    kh >> 32 == 0
 }
 
 fn clock() -> Result<u64, BackendError> {
@@ -223,7 +278,10 @@ fn skipped_runs(state: &ConfiguredSession) -> Option<BTreeMap<String, u64>> {
     });
     match miss_terminal_from_join(join_agg_miss_deltas(baseline, &current.ok()?)) {
         MissTerminal::Available(deltas) => {
-            let mut skipped = BTreeMap::new();
+            let mut skipped = match &state.sensor.library {
+                Some(library) => library.skipped_while_counting()?,
+                None => BTreeMap::new(),
+            };
             for delta in deltas.iter().filter(|delta| delta.miss_delta > 0) {
                 let runs: &mut u64 = skipped.entry(function_of(&delta.section)).or_default();
                 *runs = runs.saturating_add(delta.miss_delta);
@@ -256,6 +314,24 @@ impl KCryptoBackend {
             .softirqs_known)
     }
 
+    /// The functions of the crypto library that this session observes: how many,
+    /// and the names of those that it cannot. `None` when it was not asked to.
+    ///
+    /// # Errors
+    ///
+    /// No session is configured.
+    pub fn session_library(
+        &self,
+        generation: PlanGeneration,
+    ) -> Result<Option<(u64, Vec<String>)>, BackendError> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let library = &configured(&mut guard, generation)?.sensor.library;
+        Ok(library.as_ref().map(|library| {
+            let unavailable = library.unavailable();
+            (library.observed().len() as u64, unavailable)
+        }))
+    }
+
     /// Read every counter of a running session once.
     ///
     /// # Errors
@@ -276,6 +352,9 @@ impl KCryptoBackend {
                 .as_ref()
                 .ok_or_else(|| protocol("kcrypto_drain_missing", "open session first"))?;
             let read_start_ns = clock()?;
+            if let Some(library) = &mut state.sensor.library {
+                library.follow_modules(&state.sensor.loaded);
+            }
             let overflows = take_overflows(drain, barrier)
                 .map_err(|err| protocol("kcrypto_reading_events", &err.to_string()))?;
             read_all(&state.sensor, read_start_ns, skipped_runs(state), overflows)
@@ -334,6 +413,9 @@ impl KCryptoBackend {
     ) -> Result<Vec<Caller>, BackendError> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let state = configured(&mut guard, generation)?;
+        if let Some(library) = &state.sensor.library {
+            known.origins.observe(library.observed());
+        }
         callers
             .iter()
             .map(|(key, identity)| {
@@ -398,22 +480,18 @@ fn caller_of(
         ..Caller::default()
     };
     let (_, value_len) = percpu_buffer_len(size_of::<VWho>())?;
-    // SAFETY: KWHO is PerCpuHashMap<KCtxKey, VWho> with this key and
-    // a VWho per possible CPU; `value_len` covers all of them.
-    let raw = match unsafe {
-        map_lookup_bytes(
-            &sensor.loaded.maps.who,
-            &ctx_key_bytes(key),
-            value_len,
-            "interval/caller",
-        )
-    } {
-        Ok(raw) => raw,
-        Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => {
-            return Ok(unnamed);
-        }
-        Err(err) => return Err(err),
-    };
+    let (_, names) = tables_of(sensor, key);
+    // SAFETY: KWHO and KLIBWHO are PerCpuHashMap<KCtxKey, VWho> with this key
+    // and a VWho per possible CPU; `value_len` covers all of them.
+    let raw =
+        match unsafe { map_lookup_bytes(names, &ctx_key_bytes(key), value_len, "interval/caller") }
+        {
+            Ok(raw) => raw,
+            Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => {
+                return Ok(unnamed);
+            }
+            Err(err) => return Err(err),
+        };
     // A row that is just being inserted has no identity yet.
     let Some(who) = try_fold_vwho_bytes(&raw) else {
         return Ok(unnamed);
@@ -442,6 +520,15 @@ fn caller_of(
     })
 }
 
+/// The tables that hold this row and the names of its caller.
+fn tables_of<'a>(sensor: &'a ConfiguredKcrypto, key: &KCtxKey) -> (&'a OwnedFd, &'a OwnedFd) {
+    let maps = &sensor.loaded.maps;
+    match is_of_library(key.kh) {
+        true => (&maps.library, &maps.library_who),
+        false => (&maps.ctx, &maps.who),
+    }
+}
+
 /// One caller row, summed over CPUs.
 fn caller_row(
     sensor: &ConfiguredKcrypto,
@@ -449,16 +536,10 @@ fn caller_row(
     what: &'static str,
 ) -> Result<Option<VCtx>, MapOpsError> {
     let (ncpu, value_len) = percpu_buffer_len(VCTX_SIZE)?;
-    // SAFETY: KCTX is PerCpuHashMap<KCtxKey, VCtx> with this key and a
-    // VCTX_SIZE value per possible CPU; `value_len` covers all of them.
-    let raw = match unsafe {
-        map_lookup_bytes(
-            &sensor.loaded.maps.ctx,
-            &ctx_key_bytes(key),
-            value_len,
-            what,
-        )
-    } {
+    let (rows, _) = tables_of(sensor, key);
+    // SAFETY: KCTX and KLIB are PerCpuHashMap<KCtxKey, VCtx> with this key and
+    // a VCTX_SIZE value per possible CPU; `value_len` covers all of them.
+    let raw = match unsafe { map_lookup_bytes(rows, &ctx_key_bytes(key), value_len, what) } {
         Ok(raw) => raw,
         Err(MapOpsError::LookupFailed { errno, .. }) if errno == libc::ENOENT => return Ok(None),
         Err(err) => return Err(err),
@@ -477,8 +558,8 @@ fn command_text(comm: &[u8; 16]) -> String {
     String::from_utf8_lossy(&comm[..end]).into_owned()
 }
 
-/// Delete one caller row if its count did not move. The `KWHO` row of the
-/// same caller goes with it: it only holds names, never counts.
+/// Delete one caller row if its count did not move. The row with the names of
+/// the same caller goes with it: it never holds counts.
 fn retire_row(
     sensor: &ConfiguredKcrypto,
     candidate: &RetireCandidate,
@@ -488,10 +569,11 @@ fn retire_row(
     if current.is_none_or(|row| row.calls != candidate.calls) {
         return Ok(false);
     }
-    if !map_delete(&sensor.loaded.maps.ctx, &key, "interval/retire")? {
+    let (rows, names) = tables_of(sensor, &candidate.key);
+    if !map_delete(rows, &key, "interval/retire")? {
         return Ok(false);
     }
-    map_delete(&sensor.loaded.maps.who, &key, "interval/retire-name")?;
+    map_delete(names, &key, "interval/retire-name")?;
     Ok(true)
 }
 
@@ -529,6 +611,7 @@ mod tests {
                 context: "process",
                 algorithm: String::new(),
                 driver: None,
+                library_function: None,
             };
             assert_eq!(identity.hook(), function);
         }

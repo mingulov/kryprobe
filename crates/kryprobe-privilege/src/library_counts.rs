@@ -281,6 +281,17 @@ fn load_module(name: &'static str) -> Result<Option<Module>> {
     Ok(Some(Module { name, fd, image }))
 }
 type Modules = Vec<(&'static str, Result<Option<Module>>)>;
+/// The kernel object with the type information of a loaded module, and what is
+/// in it; `None` when there is no such object.
+pub(crate) fn module_btf(
+    name: &'static str,
+) -> std::result::Result<Option<(OwnedFd, Vec<u8>)>, String> {
+    match load_module(name) {
+        Ok(module) => Ok(module.map(|module| (module.fd, module.image))),
+        Err(Refusal(reason, Some(errno))) => Err(format!("{reason}: errno {errno}")),
+        Err(Refusal(reason, None)) => Err(reason.to_owned()),
+    }
+}
 /// Resolve `target` in the kernel image, else in its loaded modules.
 fn locate<'m>(
     target: &Target,
@@ -466,7 +477,7 @@ impl LibraryWindow {
 }
 
 /// Whether `name` is loaded as a module. Built-in code has no `initstate`.
-fn loaded_module(name: &str) -> bool {
+pub(crate) fn loaded_module(name: &str) -> bool {
     std::path::Path::new("/sys/module")
         .join(name)
         .join("initstate")

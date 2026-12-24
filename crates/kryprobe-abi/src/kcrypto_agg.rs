@@ -172,8 +172,10 @@ pub const KPROG_TFMDIGEST: u32 = 22;
 pub const KPROG_SETKEY_SHASH: u32 = 23;
 /// `crypto_ahash_setkey` exit (route hook): the length of the key only.
 pub const KPROG_SETKEY_AHASH: u32 = 24;
+/// All functions of the crypto library.
+pub const KPROG_LIBRARY: u32 = 25;
 /// Program count: sizes every per-program lane map.
-pub const N_KPROGS: u32 = 25;
+pub const N_KPROGS: u32 = 26;
 
 /// `KTOT` slots: one [`VAgg`] lane per program (was 1 shared slot —
 /// cross-program interleavings on one CPU lost increments).

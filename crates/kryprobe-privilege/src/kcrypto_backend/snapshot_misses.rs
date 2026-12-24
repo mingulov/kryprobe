@@ -286,18 +286,7 @@ pub fn snapshot_agg_misses(
             .ok_or_else(|| MissError::Unlabeled { name: name.clone() })?
             .replacen(FEXIT_PREFIX, kind, 1);
         let stage = format!("prog {section}");
-        let mut buf = [0u8; INFO_BUF];
-        let got = obj_get_info(fd.as_raw_fd(), &mut buf).map_err(|errno| MissError::GetInfo {
-            stage: stage.clone(),
-            errno,
-        })?;
-        if got < PROG_MISS_PREFIX {
-            return Err(MissError::InfoShort {
-                stage,
-                got,
-                want: PROG_MISS_PREFIX,
-            });
-        }
+        let buf = program_info(fd, &stage)?;
         let (section, link_misses) = match u32le(&buf, 0) {
             BPF_PROG_TYPE_TRACING => (section, 0),
             BPF_PROG_TYPE_KPROBE => (
@@ -320,11 +309,33 @@ pub fn snapshot_agg_misses(
     Ok(out)
 }
 
+/// `struct bpf_prog_info` up to the number of skipped runs.
+fn program_info(prog: &OwnedFd, stage: &str) -> Result<[u8; INFO_BUF], MissError> {
+    let mut buf = [0u8; INFO_BUF];
+    let got = obj_get_info(prog.as_raw_fd(), &mut buf).map_err(|errno| MissError::GetInfo {
+        stage: stage.to_owned(),
+        errno,
+    })?;
+    if got < PROG_MISS_PREFIX {
+        return Err(MissError::InfoShort {
+            stage: stage.to_owned(),
+            got,
+            want: PROG_MISS_PREFIX,
+        });
+    }
+    Ok(buf)
+}
+
+/// Runs of one program that the kernel skipped.
+pub(crate) fn program_misses(prog: &OwnedFd, stage: &str) -> Result<u64, MissError> {
+    Ok(u64le(&program_info(prog, stage)?, RECURSION_MISSES_OFF))
+}
+
 /// `kprobe_multi.missed` of `struct bpf_link_info`, behind the 16 bytes that
 /// all links have, an address and two numbers.
 const LINK_MISSED_OFF: usize = 32;
 
-fn link_misses(link: &OwnedLink, stage: &str) -> Result<u64, MissError> {
+pub(crate) fn link_misses(link: &OwnedLink, stage: &str) -> Result<u64, MissError> {
     let mut buf = [0u8; INFO_BUF];
     let got = obj_get_info(link.as_raw_fd(), &mut buf).map_err(|errno| MissError::GetInfo {
         stage: format!("link of {stage}"),

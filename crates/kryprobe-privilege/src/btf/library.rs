@@ -2,6 +2,37 @@
 //! Match a unique library function in kernel BTF. No runtime arguments are
 //! read. Split modules use their own concatenated ID/string space.
 use super::*;
+use kryprobe_abi::kcrypto_library::{LibraryFunction, RETURNS_BOOL, RETURNS_ERROR};
+use std::collections::HashMap;
+
+/// Names of arguments that say how long the data is.
+const DATA_LENGTHS: [&str; 9] = [
+    "len",
+    "data_len",
+    "src_len",
+    "crypt_len",
+    "inlen",
+    "in_len",
+    "msg_len",
+    "bytes",
+    "nbytes",
+];
+/// Names of arguments that say how long the key is.
+const KEY_LENGTHS: [&str; 5] = ["key_len", "raw_key_len", "keylen", "keysize", "pk_len"];
+/// Where a prepared key keeps its length.
+const KEY_LENGTH_IN: [(&str, &str); 2] = [("aes_enckey", "len"), ("crypto_aes_ctx", "key_length")];
+/// Names of arguments that say how long the tag is.
+const TAG_LENGTHS: [&str; 2] = ["authtag_len", "authsize"];
+/// Where a prepared key keeps the length of the tag.
+const TAG_LENGTH_IN: [(&str, &str); 3] = [
+    ("aes_gcm_key", "authtag_len"),
+    ("aes_ccm_key", "authtag_len"),
+    ("aesgcm_ctx", "authsize"),
+];
+/// Most arguments that a BPF program can read.
+const ARGUMENTS_MAX: u32 = 12;
+const INT_SIGNED: u32 = 1;
+const INT_BOOL: u32 = 4;
 
 /// Request and context types of the registered Crypto API. A function that
 /// takes one of these is an API implementation, even when it shares its
@@ -26,6 +57,9 @@ fn mismatch(name: &str, reason: &str) -> BtfError {
         reason: reason.to_owned(),
     }
 }
+
+/// The id and arguments of each function, or why it cannot be hooked.
+pub(crate) type LibraryFunctions = HashMap<&'static str, Result<(u32, LibraryFunction), BtfError>>;
 
 impl SplitBtf<'_, '_, '_, '_> {
     /// The one definition of `name` in the chosen image, as (function id,
@@ -90,6 +124,15 @@ impl SplitBtf<'_, '_, '_, '_> {
         let Some((id, proto)) = self.unique_function(name, module)? else {
             return Ok(None);
         };
+        if self.is_of_api(name, proto)? {
+            return Err(mismatch(name, "Crypto API implementation"));
+        }
+        Ok(Some(id))
+    }
+
+    /// Whether a function with this prototype implements an algorithm for the
+    /// crypto API.
+    fn is_of_api(&self, name: &str, proto: u32) -> Result<bool, BtfError> {
         let p = self.record(proto)?;
         if p.kind != KIND_FUNC_PROTO {
             return Err(mismatch(name, "function without a prototype"));
@@ -100,11 +143,143 @@ impl SplitBtf<'_, '_, '_, '_> {
             };
             for api in API_TYPES {
                 if self.name_is(target, api)? {
-                    return Err(mismatch(name, "Crypto API implementation"));
+                    return Ok(true);
                 }
             }
         }
-        Ok(Some(id))
+        Ok(false)
+    }
+
+    /// Those of the `wanted` functions that the chosen image has: function id
+    /// and what a hook has to know, or why it cannot be hooked. Functions of the
+    /// crypto API with such a name are left out.
+    pub(crate) fn library_functions(
+        &self,
+        wanted: &[&'static str],
+        module: bool,
+    ) -> Result<LibraryFunctions, BtfError> {
+        let image = if module { self.module } else { self.base };
+        let start = if module { self.start_id } else { 1 };
+        let wanted: HashMap<&[u8], &'static str> =
+            (wanted.iter().map(|name| (name.as_bytes(), *name))).collect();
+        let mut found = HashMap::new();
+        for (id, rec) in (start..).zip(&image.types) {
+            // Declarations of code in another image are not definitions.
+            if rec.kind != KIND_FUNC || rec.vlen > 1 {
+                continue;
+            }
+            let name = if module {
+                self.module_str(rec.name_off)?
+            } else {
+                self.base.str_at(rec.name_off)?
+            };
+            let Some(name) = wanted.get(name).copied() else {
+                continue;
+            };
+            let proto = rec.size_or_type;
+            if self.is_of_api(name, proto)? {
+                continue;
+            }
+            let shape = match found.contains_key(name) {
+                true => Err(mismatch(name, "several functions have this name")),
+                false => (self.library_shape(name, proto)).map(|shape| (id, shape)),
+            };
+            found.insert(name, shape);
+        }
+        Ok(found)
+    }
+
+    /// Finds the lengths among the arguments by their names. A kernel without
+    /// such names still gets its calls counted.
+    fn library_shape(&self, name: &str, proto: u32) -> Result<LibraryFunction, BtfError> {
+        let p = self.record(proto)?;
+        if p.vlen > ARGUMENTS_MAX {
+            return Err(mismatch(name, "too many arguments"));
+        }
+        let mut shape = LibraryFunction {
+            arguments: p.vlen as u8,
+            known: 1,
+            pieces: 1,
+            ..LibraryFunction::default()
+        };
+        if p.size_or_type != 0 {
+            let id = self.chase(p.size_or_type)?;
+            let result = self.record(id)?;
+            if result.kind == KIND_INT {
+                shape.returns = match (self.aux_u32(id, 0)? >> 24 & 0xf, result.size_or_type) {
+                    (INT_BOOL, _) => RETURNS_BOOL,
+                    (INT_SIGNED, 4) => RETURNS_ERROR,
+                    _ => 0,
+                };
+            }
+        }
+        for (position, i) in (1u8..).zip(0..p.vlen as usize) {
+            let (name_off, kind) = (self.aux_u32(proto, i * 2)?, self.aux_u32(proto, i * 2 + 1)?);
+            if kind == 0 {
+                return Err(mismatch(name, "variable arguments"));
+            }
+            let argument = match proto < self.start_id {
+                true => self.base.str_at(name_off)?,
+                false => self.module_str(name_off)?,
+            };
+            let is_of = |names: &[&str]| names.iter().any(|name| name.as_bytes() == argument);
+            let id = self.chase(kind)?;
+            let record = self.record(id)?;
+            if record.kind == KIND_INT {
+                if shape.data_len == 0 && is_of(&DATA_LENGTHS) {
+                    shape.data_len = position;
+                } else if shape.key_len == 0 && is_of(&KEY_LENGTHS) {
+                    shape.key_len = position;
+                } else if shape.tag_len == 0 && is_of(&TAG_LENGTHS) {
+                    shape.tag_len = position;
+                }
+                continue;
+            }
+            // One of two kinds of prepared key, which begin in the same way.
+            let pointer = match record.kind == KIND_UNION && record.vlen > 0 {
+                true => self.aux_u32(id, 1)?,
+                false => kind,
+            };
+            let Some(target) = self.pointee(pointer)?.filter(|_| shape.key_in == 0) else {
+                continue;
+            };
+            let length = |target| self.first_inside(target, &KEY_LENGTH_IN, 0);
+            let (key_via, key) = match length(target) {
+                Some(_) => (0, target),
+                None => self.key_behind(target)?.unwrap_or((0, target)),
+            };
+            if let Some(offset) = length(key) {
+                shape.key_in = position;
+                shape.key_via = key_via;
+                shape.key_in_offset = offset;
+                shape.tag_in_offset = self.first_inside(key, &TAG_LENGTH_IN, 0).unwrap_or(0);
+            }
+        }
+        Ok(shape)
+    }
+
+    /// The structure that the member `key` of this one points to, and the place
+    /// of that member as `LibraryFunction::key_via` has it.
+    fn key_behind(&self, id: u32) -> Result<Option<(u8, u32)>, BtfError> {
+        let record = self.record(id)?;
+        if record.kind != KIND_STRUCT {
+            return Ok(None);
+        }
+        for at in 0..record.vlen as usize {
+            let member = |word| self.aux_u32(id, at * 3 + word);
+            let name = match id < self.start_id {
+                true => self.base.str_at(member(0)?)?,
+                false => self.module_str(member(0)?)?,
+            };
+            let place = u8::try_from(member(2)? / 64 + 1);
+            if name == b"key"
+                && !record.kind_flag
+                && let (Ok(place), Some(key)) = (place, self.pointee(member(1)?)?)
+            {
+                return Ok(Some((place, key)));
+            }
+        }
+        Ok(None)
     }
 
     /// The library function `name` with the public scatterlist signature.
@@ -274,6 +449,173 @@ mod tests {
             }
         }
     }
+    /// Strings of a test image, each once.
+    #[derive(Default)]
+    struct Names(Vec<u8>);
+
+    impl Names {
+        fn at(&mut self, name: &str) -> u32 {
+            let bytes = [b"\0", name.as_bytes(), b"\0"].concat();
+            if name.is_empty() {
+                return 0;
+            }
+            if let Some(at) = self.0.windows(bytes.len()).position(|part| part == bytes) {
+                return at as u32 + 1;
+            }
+            if self.0.is_empty() {
+                self.0.push(0);
+            }
+            let at = self.0.len() as u32;
+            self.0.extend_from_slice(&bytes[1..]);
+            at
+        }
+    }
+
+    #[test]
+    fn the_names_of_the_arguments_say_where_the_lengths_are() {
+        let mut names = Names::default();
+        let mut t = Vec::new();
+        rec(&mut t, names.at("size_t"), 1, 8, 0, &[64]); // #1
+        rec(&mut t, names.at("int"), 1, 4, 0, &[1 << 24 | 32]); // #2
+        rec(&mut t, names.at("_Bool"), 1, 1, 0, &[4 << 24 | 8]); // #3
+        rec(&mut t, 0, 2, 3, 0, &[]); // #4 a pointer
+        let enckey = [names.at("rounds"), 2, 0, names.at("len"), 2, 32];
+        rec(&mut t, names.at("aes_enckey"), 4, 8, 2, &enckey); // #5
+        let gcm = [names.at("authtag_len"), 1, 64, names.at("aes"), 5, 0];
+        rec(&mut t, names.at("aes_gcm_key"), 4, 16, 2, &gcm); // #6
+        rec(&mut t, 0, 2, 5, 0, &[]); // #7 aes_enckey *
+        rec(&mut t, 0, 2, 6, 0, &[]); // #8 aes_gcm_key *
+        rec(&mut t, 0, 5, 8, 1, &[names.at("enc_key"), 7, 0]); // #9 union
+        rec(&mut t, names.at("aes_encrypt_arg"), 8, 9, 0, &[]); // #10
+        rec(&mut t, names.at("shash_desc"), 4, 8, 0, &[]); // #11
+        rec(&mut t, 0, 2, 11, 0, &[]); // #12 shash_desc *
+        let stream = [names.at("partial"), 1, 0, names.at("key"), 8, 64];
+        rec(&mut t, names.at("aes_gcm_ctx"), 4, 16, 2, &stream); // #13
+        rec(&mut t, 0, 2, 13, 0, &[]); // #14 aes_gcm_ctx *
+        let mut id = 14;
+        let mut define = |symbol: &str, result: u32, arguments: &[(&str, u32)]| {
+            let words: Vec<_> = arguments
+                .iter()
+                .flat_map(|(name, kind)| [names.at(name), *kind])
+                .collect();
+            rec(&mut t, 0, 13, result, arguments.len() as u32, &words);
+            rec(&mut t, names.at(symbol), 12, id + 1, 1, &[]);
+            id += 2;
+            id
+        };
+        let gcm = define(
+            "aes_gcm_decrypt",
+            2,
+            &[("dst", 4), ("data_len", 1), ("ad_len", 1), ("key", 8)],
+        );
+        let last = define("aes_gcm_encrypt_final", 0, &[("ctx", 14), ("authtag", 4)]);
+        let prepare = define(
+            "aes_gcm_preparekey",
+            2,
+            &[("key", 8), ("key_len", 1), ("authtag_len", 1)],
+        );
+        let ecb = define("aes_ecb_encrypt", 0, &[("dst", 4), ("len", 1), ("key", 10)]);
+        let hmac = define(
+            "hmac_sha256_usingrawkey",
+            3,
+            &[
+                ("raw_key", 4),
+                ("raw_key_len", 1),
+                ("data", 4),
+                ("data_len", 1),
+            ],
+        );
+        define("sha256", 0, &[("desc", 12), ("len", 1)]);
+        define("nh", 0, &[("key", 4)]);
+        define("nh", 0, &[("key", 4)]);
+        define("other", 0, &[("key", 4)]);
+        let empty = image(&[], &[0]);
+        let bytes = image(&t, &names.0);
+        let (base, module) = (Btf::parse(&bytes).unwrap(), Btf::parse(&empty).unwrap());
+        let view = SplitBtf::new(&base, &module);
+        let wanted = [
+            "aes_gcm_decrypt",
+            "aes_gcm_encrypt_final",
+            "aes_gcm_preparekey",
+            "aes_ecb_encrypt",
+            "hmac_sha256_usingrawkey",
+            "sha256",
+            "nh",
+            "missing",
+        ];
+        let found = view.library_functions(&wanted, false).unwrap();
+        let shape = LibraryFunction {
+            known: 1,
+            pieces: 1,
+            ..LibraryFunction::default()
+        };
+        assert_eq!(
+            found["aes_gcm_decrypt"].as_ref().unwrap(),
+            &(
+                gcm,
+                LibraryFunction {
+                    arguments: 4,
+                    data_len: 2,
+                    key_in: 4,
+                    key_in_offset: 4,
+                    tag_in_offset: 8,
+                    returns: RETURNS_ERROR,
+                    ..shape
+                }
+            )
+        );
+        // Its first argument only points to the key.
+        assert_eq!(
+            found["aes_gcm_encrypt_final"].as_ref().unwrap(),
+            &(
+                last,
+                LibraryFunction {
+                    arguments: 2,
+                    key_in: 1,
+                    key_via: 2,
+                    key_in_offset: 4,
+                    tag_in_offset: 8,
+                    ..shape
+                }
+            )
+        );
+        let prepared = &found["aes_gcm_preparekey"].as_ref().unwrap();
+        assert_eq!(
+            (prepared.0, prepared.1.key_len, prepared.1.tag_len),
+            (prepare, 2, 3)
+        );
+        assert_eq!(
+            found["aes_ecb_encrypt"].as_ref().unwrap(),
+            &(
+                ecb,
+                LibraryFunction {
+                    arguments: 3,
+                    data_len: 2,
+                    key_in: 3,
+                    key_in_offset: 4,
+                    ..shape
+                }
+            )
+        );
+        assert_eq!(
+            found["hmac_sha256_usingrawkey"].as_ref().unwrap(),
+            &(
+                hmac,
+                LibraryFunction {
+                    arguments: 4,
+                    data_len: 4,
+                    key_len: 2,
+                    returns: RETURNS_BOOL,
+                    ..shape
+                }
+            )
+        );
+        // One belongs to the crypto API, one is there twice.
+        assert!(found["nh"].is_err());
+        assert_eq!(found.len(), 6);
+        assert!(view.library_functions(&wanted, true).unwrap().is_empty());
+    }
+
     /// `md5_update(first *, u8)` defined in the base, optionally twice.
     fn named(first: &[u8], pointer: bool, copies: usize) -> Vec<u8> {
         let mut strings = vec![0];

@@ -5,9 +5,11 @@ has looked at yet, or lack one that KryProbe needs? Needs root.
 
 A new function can be a way to use the crypto API that KryProbe does not see.
 When this fails: read the function in the kernel source, add a hook if it calls
-an algorithm, and add its name here.
+an algorithm, and add its name here. The hooks on the crypto library are in
+crates/kryprobe-privilege/src/library_calls/functions.rs.
 """
 import json
+import pathlib
 import re
 import subprocess
 import sys
@@ -52,17 +54,69 @@ crypto_skcipher_encrypt crypto_skcipher_export crypto_skcipher_import crypto_skc
 crypto_spawn_tfm crypto_spawn_tfm2 crypto_type_has_alg crypto_wait_for_test
 """.split()
 
+# How the names of the crypto library begin.
+LIBRARY = re.compile(
+    r"_*(aes|arc4|blake|chacha|cmac|curve|des_|des3|dh_|ecc_|ecdh|ecdsa|ed25519|gcm|gf128|ghash"
+    r"|hchacha|hkdf|hmac|kdf|kyber|md[45]|ml_?dsa|ml_?kem|nh$|poly1305|polyval|rsa|serpent|sha\d"
+    r"|shake|slh|sm[234]|twofish|x25519|xchacha|xts_)")
+
+# Functions of the library that KryProbe leaves out on purpose: they work on one
+# block, only begin something, or are parts that other functions use. Tables of
+# numbers are here too. Exported by Linux 5.10 to 7.4.
+NOT_OBSERVED = """
+aes_ccm_auth_update aes_ccm_init aes_dec_tab aes_decrypt aes_enc_tab aes_encrypt
+aes_gcm_auth_update aes_gcm_init blake2b_compress_generic blake2s_compress
+blake2s_compress_arch blake2s_compress_generic chacha_block_generic chacha_crypt_arch
+chacha_crypt_generic chacha_init_arch curve25519_base_point curve25519_generic
+curve25519_null_point des3_ede_decrypt des3_ede_encrypt des_decrypt des_encrypt ecc_alloc_point
+ecc_digits_from_bytes ecc_free_point ecc_gen_privkey ecc_get_curve ecc_get_curve25519
+ecc_is_key_valid ecc_is_pubkey_valid_full ecc_is_pubkey_valid_partial ecc_make_pub_key
+ecc_point_is_zero ecc_point_mult_shamir gf128mul_4k_bbe gf128mul_4k_lle gf128mul_64k_bbe
+gf128mul_bbe gf128mul_free_64k gf128mul_init_4k_bbe gf128mul_init_4k_lle gf128mul_init_64k_bbe
+gf128mul_lle gf128mul_x8_ble ghash_final ghash_preparekey ghash_update hchacha_block
+hchacha_block_arch hchacha_block_generic hkdf_expand hkdf_extract hmac_md5_init hmac_sha1_init
+__hmac_sha256_init __hmac_sha512_init md5_init md5_zero_message_hash poly1305_core_blocks
+poly1305_core_emit poly1305_core_setkey poly1305_final poly1305_final_arch
+poly1305_final_generic poly1305_init poly1305_init_arch poly1305_init_generic poly1305_update
+poly1305_update_arch poly1305_update_generic polyval_final polyval_mul_non4k polyval_preparekey
+polyval_update polyval_update_non4k rsa_parse_priv_key rsa_parse_pub_key sha1_init_raw
+sha1_transform sha1_zero_message_hash sha224_init sha224_zero_message_hash
+sha256_finup_2x_is_optimized sha256_init sha256_zero_message_hash sha384_init
+sha384_zero_message_hash sha512_init sha512_zero_message_hash sm3_block_generic
+sm3_zero_message_hash sm4_avx_cbc_decrypt sm4_avx_cfb_decrypt sm4_avx_ctr_crypt
+sm4_avx_ecb_decrypt sm4_avx_ecb_encrypt sm4_cbc_encrypt sm4_cfb_encrypt sm4_crypt_block
+sm4_expandkey
+""".split()
+
 # Hooks that are inline functions since Linux 7.0, and one that ends with 7.4.
 WITHOUT = "crypto_ahash_final crypto_shash_final crypto_shash_update crypto_rng_reset".split()
+
+
+def observed():
+    """The functions of the library that have a hook."""
+    source = pathlib.Path(__file__).parents[2] / "crates/kryprobe-privilege/src/library_calls/functions.rs"
+    table = source.read_text().split("pub(crate) const FUNCTIONS", 1)[1].split("\n];", 1)[0]
+    names = set(re.findall(r'"(\w+)"', table))
+    assert "sha256" in names, "the list of library functions has moved"
+    return names
+
+
+def hidden(binary):
+    """Functions of the library that this kernel has, but not for KryProbe."""
+    done = subprocess.run([binary, "report", "--duration", "1", "--json"], capture_output=True, text=True)
+    start = json.loads(done.stdout.splitlines()[0])
+    return start["library"]["functions_unavailable"]
 
 
 def main(binary):
     with open("/proc/kallsyms", encoding="ascii") as symbols:
         names = {line.split()[2] for line in symbols}
-    exported = {name.removeprefix("__ksymtab_") for name in names
-                if name.startswith("__ksymtab_crypto_")}
-    assert exported, "no exported crypto functions are visible"
+    exported = {name.removeprefix("__ksymtab_") for name in names if name.startswith("__ksymtab_")}
+    library = {name for name in exported if LIBRARY.match(name)}
+    exported = {name for name in exported if name.startswith("crypto_")}
+    assert exported and library, "no exported crypto functions are visible"
     new = sorted(name for name in exported - set(KNOWN) if not SETUP.match(name))
+    new += sorted(library - set(NOT_OBSERVED) - observed())
 
     doctor = subprocess.run([binary, "doctor", "--json"], capture_output=True, text=True)
     rows = {row["name"]: row for row in json.loads(doctor.stdout)["probes"]}
@@ -72,12 +126,13 @@ def main(binary):
     gone = set(missing.group(1).split(", ")) if missing else set()
     lost += sorted(gone - set(WITHOUT))
     lost += re.findall(r"(?:incompatible|darkened families): [^;)]*", route["detail"])
+    lost += hidden(binary)
 
     for name in new:
         print("new in this kernel:", name)
     for name in lost:
         print("KryProbe cannot attach any more:", name)
-    print(f"{len(exported)} functions, {len(new)} new, {len(lost)} hooks lost")
+    print(f"{len(exported | library)} functions, {len(new)} new, {len(lost)} hooks lost")
     return 1 if new or lost else 0
 
 

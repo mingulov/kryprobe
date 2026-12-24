@@ -272,7 +272,11 @@ fn configure(
     live::gate_check("session", &backend.capabilities().required, &runtime)?;
     let plan = live::plan_capture(backend, session, &runtime)?;
     let object = live::load_inputs(&cfg)?;
-    let capacity = live::context_capacity(false, kryprobe_privilege::mapops::possible_cpus().ok());
+    let cpus = kryprobe_privilege::mapops::possible_cpus().ok();
+    let mut capacity = live::context_capacity(false, cpus);
+    if request.library {
+        capacity = capacity.with_library();
+    }
     concrete.stage_session_inputs(object);
     concrete.stage_context_capacity(capacity);
     let mut budget = BudgetManager::new(PlanBudget::open());
@@ -353,6 +357,7 @@ fn observe(
             .map(|kind| kind.name().to_owned()),
         origins_known: !kallsyms::names_are_hidden(),
         softirqs_known: concrete.session_softirqs_known(generation).unwrap_or(false),
+        library: concrete.session_library(generation).ok().flatten(),
         hook_loss: hook_loss(not_attached, coverage.gaps()),
         caller_rows_max: u64::from(capacity.ctx),
         read_every_ns: READ_EVERY_NS,

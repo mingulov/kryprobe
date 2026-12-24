@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::sink::{AppendFile, Sink};
-use super::testing::{FakeClock, INSIDE_THE_API, NANOS, Script, caller, reading};
+use super::testing::{FakeClock, INSIDE_THE_API, NANOS, Script, caller, library_caller, reading};
 use super::*;
 use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_report::intervals::{IntervalSummary, InvalidStream};
@@ -26,6 +26,7 @@ fn setup(duration_seconds: Option<u64>) -> Setup<'static> {
         probes: Some("fexit".to_owned()),
         origins_known: true,
         softirqs_known: true,
+        library: None,
         hook_loss: None,
         caller_rows_max: 16_384,
         read_every_ns: u64::MAX,
@@ -350,7 +351,7 @@ fn each_place_that_calls_tells_whether_its_calls_are_inner_ones() {
 fn a_row_without_an_algorithm_stops_the_capture() {
     let now = Cell::new(0);
     let mut unknown = caller(1, 1);
-    unknown.key.kh = 2;
+    unknown.key.kh = 99;
     let mut script = Script::new(&now, vec![reading(&[]), reading(&[]), reading(&[unknown])]);
     let (outcome, text) = play(&setup(None), &mut script, None);
     let failure = outcome.expect_err("refused");
@@ -974,8 +975,87 @@ fn a_hash_without_its_update_function_has_unknown_bytes() {
         context: "process",
         algorithm: "sha256".to_owned(),
         driver: None,
+        library_function: None,
     };
     assert!(!shows_bytes(&setup, &identity("shash", "final")));
     assert!(shows_bytes(&setup, &identity("shash", "digest")));
     assert!(shows_bytes(&setup, &identity("ahash", "final")));
+}
+
+#[test]
+fn calls_to_the_library_have_their_own_records_and_totals() {
+    let now = Cell::new(0);
+    let mut script = Script::new(
+        &now,
+        vec![
+            reading(&[library_caller(1, 100)]),
+            reading(&[caller(1, 5), library_caller(1, 130)]),
+            reading(&[caller(1, 5), library_caller(1, 130), library_caller(2, 4)]),
+        ],
+    );
+    let observed = Setup {
+        library: Some((90, vec!["aes_ccm_encrypt".to_owned()])),
+        ..setup(Some(20))
+    };
+    let (outcome, text) = play(&observed, &mut script, None);
+    assert_eq!(outcome.expect("finished").unexplained_calls, Some(0));
+    let records = records(&text);
+    let IntervalRecord::Start(start) = &records[0] else {
+        panic!("no start: {text}");
+    };
+    let library = start.library.as_ref().expect("observed");
+    assert_eq!(
+        (start.calls_before_start, library.calls_before_start),
+        (0, 100)
+    );
+    assert_eq!(library.functions_observed, 90);
+    let of_library: Vec<_> = (records.iter())
+        .filter_map(|record| match record {
+            IntervalRecord::LibraryCalls(row) => {
+                Some((row.seq, row.tgid, row.function.as_deref(), row.calls))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        of_library,
+        [(1, 1, Some("sha256"), 30), (2, 2, Some("sha256"), 4)]
+    );
+    assert!(
+        calls_records(&text)
+            .iter()
+            .all(|row| row.function.is_none())
+    );
+    let totals: Vec<_> = intervals(&text)
+        .into_iter()
+        .map(|one| {
+            (
+                one.rows,
+                one.calls,
+                one.library.map(|library| library.calls),
+            )
+        })
+        .collect();
+    assert_eq!(totals, [(1, 5, Some(30)), (0, 0, Some(4))]);
+    let Some(IntervalRecord::End(end)) = records.last() else {
+        panic!("no end: {text}");
+    };
+    assert_eq!((end.calls, end.library_calls), (5, Some(34)));
+    assert!(summary(&text).expect("valid").is_complete());
+}
+
+#[test]
+fn a_module_that_is_loaded_later_makes_its_interval_incomplete() {
+    let now = Cell::new(0);
+    let mut later = reading(&[]);
+    later.losses.late_hooks = 3;
+    let readings = vec![reading(&[]), later.clone(), later];
+    let mut script = Script::new(&now, readings);
+    let (outcome, text) = play(&setup(Some(20)), &mut script, None);
+    assert_eq!(outcome.expect("finished").incomplete, 1);
+    let late = Loss {
+        reason: LossReason::HooksNotAttached,
+        count: Some(3),
+    };
+    assert_eq!(intervals(&text)[0].loss, [late]);
 }

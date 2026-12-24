@@ -8,7 +8,7 @@
 //!
 //! K1 adds [`parse_kcrypto_object`]: same machinery, fexit shape — the
 //! section allowlist is the `fexit/` prefix (Task-1 fentry migrated per
-//! ruling C1), 1..=47 programs, `.text` optional (stripped objects lack
+//! ruling C1), at most 64 programs, `.text` optional (stripped objects lack
 //! it per R4), dims asserted against
 //! [`KCRYPTO_MAPS`](crate::bpfloader::KCRYPTO_MAPS).
 
@@ -252,7 +252,7 @@ pub fn parse_spine_object(bytes: &[u8]) -> Result<ParsedSpine, LoaderError> {
 
 /// Maximum kcrypto programs in one object: 25 hooks in two forms, and ten
 /// start programs.
-const KCRYPTO_PROG_MAX: usize = 60;
+const KCRYPTO_PROG_MAX: usize = 64;
 
 /// Parse a kcrypto object: license, KCRYPTO dims, one insn stream per
 /// program section (main section ++ `.text` when present), relocs
@@ -613,8 +613,8 @@ mod tests {
         // KQSKIP (tier-2 C5 queued-omission counter) + KCALL and KOUTER
         // (calls that run now) + KFAILED (names that do not exist) + KZERO +
         // KTFMKEY and KKEYAT (lengths of keys) + KQUEUED (requests that a
-        // driver can queue).
-        assert_eq!(good.len(), 25);
+        // driver can queue) + KLIB, KLIBWHO and KLIBFN (the crypto library).
+        assert_eq!(good.len(), 28);
         assert!(valid_kcrypto_dims(&good));
         for ctx in ["KCTX", "KCTX_DROPS", "KCTLCLOSED", "KCTLCOUNT", "KCTXOVF"] {
             assert!(

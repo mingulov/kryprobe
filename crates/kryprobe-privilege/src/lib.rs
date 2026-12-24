@@ -61,4 +61,5 @@ pub use local::LocalPrivilegedAuthority;
 pub use probe::{ProbeMatrix, ProbeOutcome, run_probe_matrix};
 
 mod key_place;
+mod library_calls;
 pub mod library_counts;

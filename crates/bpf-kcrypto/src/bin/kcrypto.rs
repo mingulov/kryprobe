@@ -70,7 +70,7 @@ use aya_ebpf::{
 // 16B buffer). Reached via `generated` because the safe wrapper
 // shadows the raw name in `helpers`.
 use aya_ebpf::helpers::generated::{
-    bpf_get_current_comm as bpf_get_current_comm_raw, bpf_this_cpu_ptr,
+    bpf_get_attach_cookie, bpf_get_current_comm as bpf_get_current_comm_raw, bpf_this_cpu_ptr,
 };
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
@@ -200,7 +200,9 @@ const KPROG_RNGRESET: u32 = 21;
 const KPROG_TFMDIGEST: u32 = 22;
 const KPROG_SETKEY_SHASH: u32 = 23;
 const KPROG_SETKEY_AHASH: u32 = 24;
-const N_KPROGS: u32 = 25;
+/// All functions of the crypto library share one lane.
+const KPROG_LIBRARY: u32 = 25;
+const N_KPROGS: u32 = 26;
 
 /// `BPF_NOEXIST` (`enum bpf_map_update_elem_flags`, UAPI `linux/bpf.h`).
 const BPF_NOEXIST: u64 = 1;
@@ -493,7 +495,49 @@ pub struct VKeyLen {
 
 // SAME numbers as the ABI mirrors + loader KCRYPTO_MAPS (duplication
 // deliberate + cited: a dims drift must fail here AND at load).
+/// `KLIBFN` value: where the hook of a library function finds its facts.
+/// Positions count from 1; 0 means that there is none. Userspace takes them
+/// from the names of the arguments in the kernel's type information.
+#[repr(C)]
+pub struct LibraryFunction {
+    /// Number of arguments: an fexit program finds the result behind them.
+    pub arguments: u8,
+    /// Position of the length of the data.
+    pub data_len: u8,
+    /// Position of the length of the key.
+    pub key_len: u8,
+    /// Position of a pointer to a structure with the length of the key.
+    pub key_in: u8,
+    /// One of the `RETURNS_…` constants.
+    pub returns: u8,
+    /// 0 when nothing was filled in.
+    pub known: u8,
+    /// So many pieces of data with this length.
+    pub pieces: u8,
+    /// The structure at `key_in` only has a pointer to the one with the length:
+    /// 1 + the position of that pointer in 8-byte words, or 0.
+    pub key_via: u8,
+    /// Where that structure keeps the length of the key.
+    pub key_in_offset: u32,
+    /// Length of the key when all keys of this function have the same, or 0.
+    pub key_bytes: u32,
+    /// Where the same structure keeps the length of the tag, or 0.
+    pub tag_in_offset: u32,
+    /// Length of the tag when it is always the same, or 0.
+    pub tag_bytes: u16,
+    /// Position of the length of the tag.
+    pub tag_len: u8,
+    pub _pad: u8,
+}
+
+/// The function returns 0, or a negative error. Without one of these numbers it
+/// returns nothing, and cannot fail.
+const RETURNS_ERROR: u8 = 1;
+/// True, or false when it failed.
+const RETURNS_BOOL: u8 = 2;
+
 const _: () = assert!(size_of::<KConfig>() == 132);
+const _: () = assert!(size_of::<LibraryFunction>() == 24);
 const _: () = assert!(size_of::<KAgg>() == 260);
 const _: () = assert!(size_of::<VAgg>() == 120);
 const _: () = assert!(size_of::<KCtl>() == 48);
@@ -520,6 +564,15 @@ static KIDN: HashMap<u64, u8> = HashMap::with_max_entries(KAGG_MAX_ENTRIES, 0);
 static KRING: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 #[map]
 static KWHO: PerCpuHashMap<KCtxKey, VWho> = PerCpuHashMap::with_max_entries(2048, 0);
+/// Callers of the crypto library: `KCTX` and `KWHO` for its functions. The
+/// loader makes them larger when somebody asks for them.
+#[map]
+static KLIB: PerCpuHashMap<KCtxKey, VCtx> = PerCpuHashMap::with_max_entries(1, 0);
+#[map]
+static KLIBWHO: PerCpuHashMap<KCtxKey, VWho> = PerCpuHashMap::with_max_entries(1, 0);
+/// The functions, by the number that their program or link has.
+#[map]
+static KLIBFN: Array<LibraryFunction> = Array::with_max_entries(192, 0);
 #[map]
 static KSTACK: StackTrace = StackTrace::with_max_entries(1024, 0);
 #[map]
@@ -1261,16 +1314,51 @@ fn agg_row(key: &KAgg) -> Option<*mut VAgg> {
     KAGG.get_ptr_mut(key)
 }
 
-/// The same for `KCTX`.
+/// Two tables of callers. A type and no argument: an argument would take room on
+/// the stack of each hook.
+trait Tables {
+    fn rows() -> &'static PerCpuHashMap<KCtxKey, VCtx>;
+    fn names() -> &'static PerCpuHashMap<KCtxKey, VWho>;
+}
+
+/// Callers of the crypto API.
+struct OfApi;
+
+impl Tables for OfApi {
+    #[inline(always)]
+    fn rows() -> &'static PerCpuHashMap<KCtxKey, VCtx> {
+        &KCTX
+    }
+    #[inline(always)]
+    fn names() -> &'static PerCpuHashMap<KCtxKey, VWho> {
+        &KWHO
+    }
+}
+
+/// Callers of the crypto library.
+struct OfLibrary;
+
+impl Tables for OfLibrary {
+    #[inline(always)]
+    fn rows() -> &'static PerCpuHashMap<KCtxKey, VCtx> {
+        &KLIB
+    }
+    #[inline(always)]
+    fn names() -> &'static PerCpuHashMap<KCtxKey, VWho> {
+        &KLIBWHO
+    }
+}
+
+/// The same for a table of callers.
 #[inline(always)]
-fn ctx_row(key: &KCtxKey) -> Option<*mut VCtx> {
-    if let Some(row) = KCTX.get_ptr_mut(key) {
+fn ctx_row<T: Tables>(key: &KCtxKey) -> Option<*mut VCtx> {
+    if let Some(row) = T::rows().get_ptr_mut(key) {
         return Some(row);
     }
     let zero = KZERO.get_ptr(0)?;
     // SAFETY: as above; `VCtx` is not larger than `VAgg`.
-    let _ = KCTX.insert(key, unsafe { &*zero.cast::<VCtx>() }, BPF_NOEXIST);
-    KCTX.get_ptr_mut(key)
+    let _ = T::rows().insert(key, unsafe { &*zero.cast::<VCtx>() }, BPF_NOEXIST);
+    T::rows().get_ptr_mut(key)
 }
 
 /// Identity hash over `(fam, op, alg bytes, drv bytes)` (twinned FNV-1a:
@@ -1677,7 +1765,7 @@ unsafe fn ctx_record(
 ) {
     build_ctx_key(kh, ctx_class, key_bytes, errno, caller, key_slot);
     // SAFETY: fully initialized above.
-    match ctx_row(unsafe { &*key_slot }) {
+    match ctx_row::<OfApi>(unsafe { &*key_slot }) {
         Some(row) => unsafe { update_ctx_slot(row, nbytes, now, res) },
         None => ctx_overflow_path(prog, kh, head, lens, now),
     }
@@ -1712,17 +1800,29 @@ unsafe fn update_aead_tail(slot: *mut VCtx, lens: &AeadLens) {
             *unk = (*unk).saturating_add(1);
         }
         if lens.valid & AEAD_AUTHSIZE_VALID != 0 {
-            let known = core::ptr::addr_of_mut!((*slot).authsize_known);
-            if *known == 0 {
-                core::ptr::addr_of_mut!((*slot).authsize_value).write(lens.authsize);
-            } else if *core::ptr::addr_of_mut!((*slot).authsize_value) != lens.authsize {
-                core::ptr::addr_of_mut!((*slot).authsize_mixed).write(1);
-            }
-            *known = (*known).saturating_add(1);
+            update_tag(slot, lens.authsize);
         } else {
             let unk = core::ptr::addr_of_mut!((*slot).authsize_unknown);
             *unk = (*unk).saturating_add(1);
         }
+    }
+}
+
+/// Folds the known length of one tag into a row.
+///
+/// # Safety
+///
+/// `slot` must be a live per-CPU map value pointer for this CPU.
+#[inline(always)]
+unsafe fn update_tag(slot: *mut VCtx, bytes: u32) {
+    unsafe {
+        let known = core::ptr::addr_of_mut!((*slot).authsize_known);
+        if *known == 0 {
+            core::ptr::addr_of_mut!((*slot).authsize_value).write(bytes);
+        } else if *core::ptr::addr_of_mut!((*slot).authsize_value) != bytes {
+            core::ptr::addr_of_mut!((*slot).authsize_mixed).write(1);
+        }
+        *known = (*known).saturating_add(1);
     }
 }
 
@@ -1845,7 +1945,7 @@ unsafe fn chase_leader(name: *mut [u8; 16]) {
 /// `comm` must be live across the call.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn who_upsert(
+unsafe fn who_upsert<T: Tables>(
     prog: u32,
     base: *mut VWho,
     ctx: *mut c_void,
@@ -1922,8 +2022,8 @@ unsafe fn who_upsert(
     }
     // SAFETY: fully initialized above.
     let who_ref: &VWho = unsafe { &*base };
-    let _ = KWHO.insert(key, who_ref, BPF_NOEXIST);
-    match KWHO.get_ptr_mut(key) {
+    let _ = T::names().insert(key, who_ref, BPF_NOEXIST);
+    match T::names().get_ptr_mut(key) {
         Some(filled) => unsafe {
             update_who_slot(filled, pid_tgid, comm, now);
         },
@@ -1990,18 +2090,17 @@ fn record_kerr(prog: u32, kh: u64, kerr: i32) {
 const KEY_AT: usize = size_of::<VWho>();
 const COMM_AT: usize = KEY_AT + size_of::<KCtxKey>();
 
-/// Record who made one call: first-seen identity insert or hit update in
-/// `KWHO`, under the key of the row in `KCTX` that counted it, plus the
-/// per-`kh` first-errno (`KERR`) + crypto-params (`KPARAMS`) rows.
+/// Record who made one call: first-seen identity insert or hit update in the
+/// table of names, under the key of the row that counted the call. True for a
+/// new caller; then the first 112 bytes of `scratch` are free again.
 ///
 /// Runs AFTER the agg update + first-seen gate: a who-path failure
 /// (map-full insert loss) counts `who_drops` and returns, never
 /// disturbing the already-recorded aggregate observation. Identity
-/// chases (parent, stack, params) run on miss only, never per event.
+/// chases (parent, stack) run on miss only, never per event.
 ///
-/// `scratch` is the slot of `observe()`, carved as `VWho` @ 0 (112B miss init, then
-/// `VParams` @ 0 — disjoint: the who insert copies the value into the
-/// map first), the key @ [`KEY_AT`], `comm` @ [`COMM_AT`]. No
+/// `scratch` is carved as `VWho` @ 0 (112B miss init: the insert copies it into
+/// the map), the key @ [`KEY_AT`], `comm` @ [`COMM_AT`]. No
 /// separate allocas: the 512B frame fits no more slots (every
 /// `let`-bound pointer/temporary below is one the backend keeps —
 /// bind nothing cheaply recomputed).
@@ -2012,16 +2111,13 @@ const COMM_AT: usize = KEY_AT + size_of::<KCtxKey>();
 /// [`KEY_AT`].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn who_record(
+fn who_record<T: Tables>(
     prog: u32,
     ctx: *mut c_void,
-    kh: u64,
     ctx_class: u8,
     now: u64,
-    alg: u64,
-    kerr: i32,
     scratch: *mut u8,
-) {
+) -> bool {
     let named = ctx_class != KCTX_SOFTIRQ;
     // SAFETY: helper with no pointer arguments.
     let pid_tgid = if named { bpf_get_current_pid_tgid() } else { 0 };
@@ -2040,7 +2136,7 @@ fn who_record(
     }
     // SAFETY: `current_comm` writes all 16 bytes.
     let comm = unsafe { &*comm };
-    if let Some(found) = KWHO.get_ptr_mut(key) {
+    if let Some(found) = T::names().get_ptr_mut(key) {
         unsafe {
             update_who_slot(found, pid_tgid, comm, now);
         }
@@ -2052,15 +2148,11 @@ fn who_record(
         // SAFETY: `base` is the scratch head (a writable `VWho`);
         // the `key`/`comm` carves are live across the call.
         unsafe {
-            who_upsert(prog, base, ctx, key, named, pid_tgid, comm, now);
+            who_upsert::<T>(prog, base, ctx, key, named, pid_tgid, comm, now);
         }
-        // SAFETY: scratch @ 0 spans 112 bytes; the who init value is
-        // dead (copied into the map by the insert above).
-        unsafe {
-            record_params(prog, scratch, kh, alg);
-        }
+        return true;
     }
-    record_kerr(prog, kh, kerr);
+    false
 }
 
 /// Record one QUEUED observation on a raw leg with the identity
@@ -2406,16 +2498,13 @@ fn observe(
     // disturbs them: who-path loss counts `who_drops` only).
     // SAFETY: `slot` spans 264 stack bytes, aligned to 8, with the key of the
     // caller.
-    who_record(
-        prog,
-        ctx,
-        kh,
-        ctx_class,
-        now,
-        alg,
-        errno,
-        slot.as_mut_ptr().cast::<u8>(),
-    );
+    let scratch = slot.as_mut_ptr().cast::<u8>();
+    if who_record::<OfApi>(prog, ctx, ctx_class, now, scratch) {
+        // SAFETY: the caller's name is in the map now, so its 112 bytes are
+        // free again.
+        unsafe { record_params(prog, scratch, kh, alg) };
+    }
+    record_kerr(prog, kh, errno);
     0
 }
 
@@ -3325,7 +3414,7 @@ fn aeadlen_observe(prog: u32, op: u8, call: Call) -> i32 {
     // SAFETY: fully initialized above. A new row has no calls yet: the main
     // program counts them, whichever of the two comes first. It also counts
     // the drop when the table is full.
-    if let Some(row) = ctx_row(unsafe { &*key_slot }) {
+    if let Some(row) = ctx_row::<OfApi>(unsafe { &*key_slot }) {
         unsafe { update_aead_tail(row, &lens) };
     }
     0
@@ -3361,6 +3450,221 @@ hook!(
     first_of(1),
     |call| aeadlen_observe(KPROG_AEADDEC_LEN, KOP_DEC, call)
 );
+
+// ---------------------------------------------------------------------------
+// The crypto library: functions that kernel code calls without the crypto API.
+// One program in two forms for all of them. The loader makes an fexit program
+// for each function; the session program has one link for each function.
+// ---------------------------------------------------------------------------
+
+/// The number of the function in an fexit program: the loader puts it in. Twin:
+/// `kryprobe-privilege/src/bpfloader/kfunc.rs`.
+const LIBRARY_FUNCTION_SENTINEL: u64 = 0x5F4B_0006_5F4B_0006;
+
+/// A call of a library function.
+struct LibraryCall {
+    /// The program's context. Only for the call stack.
+    ctx: *mut c_void,
+    /// Where the function returns to, or 0.
+    caller: u64,
+    lengths: LibraryLengths,
+    ret: u64,
+}
+
+/// What a library function works with, in bytes. 0 is unknown.
+#[derive(Clone, Copy)]
+struct LibraryLengths {
+    data: u32,
+    key: u32,
+    tag: u8,
+}
+
+impl LibraryLengths {
+    /// In the 8 bytes that the kernel keeps for a call. A longer key than this
+    /// has room for is none that a cipher uses.
+    #[inline(always)]
+    fn pack(self) -> u64 {
+        self.data as u64 | ((self.key & 0xff_ffff) as u64) << 32 | (self.tag as u64) << 56
+    }
+
+    #[inline(always)]
+    fn unpack(kept: u64) -> Self {
+        Self {
+            data: kept as u32,
+            key: (kept >> 32) as u32 & 0xff_ffff,
+            tag: (kept >> 56) as u8,
+        }
+    }
+}
+
+#[inline(always)]
+fn library_function(number: u64) -> Option<&'static LibraryFunction> {
+    match KLIBFN.get(number as u32) {
+        Some(function) if function.known != 0 => Some(function),
+        _ => None,
+    }
+}
+
+/// The lengths of data, key and tag. `argument` reads an argument by its
+/// position, which counts from 1. No length needs more than 32 bits, and the
+/// upper half of a shorter argument can be anything.
+#[inline(always)]
+fn library_lengths(function: &LibraryFunction, argument: impl Fn(u8) -> u64) -> LibraryLengths {
+    let data = match function.data_len {
+        0 => 0,
+        position => (argument(position) as u32).wrapping_mul(function.pieces as u32),
+    };
+    let mut key = function.key_bytes;
+    let mut tag = function.tag_bytes as u32;
+    if function.key_len != 0 {
+        key = argument(function.key_len) as u32;
+        if function.tag_len != 0 {
+            tag = argument(function.tag_len) as u32;
+        }
+    } else if function.key_in != 0 {
+        let mut structure = argument(function.key_in);
+        if function.key_via != 0 {
+            structure = read_u64(structure.wrapping_add((function.key_via as u64 - 1) * 8));
+        }
+        key = read_u32(structure.wrapping_add(function.key_in_offset as u64));
+        if function.tag_in_offset != 0 {
+            tag = read_u32(structure.wrapping_add(function.tag_in_offset as u64));
+        }
+    }
+    LibraryLengths {
+        data,
+        key,
+        tag: tag as u8,
+    }
+}
+
+/// Counts one call that has ended. The row hash is no hash here: it says the
+/// function, the result and the context itself.
+#[inline(always)]
+fn library_call(number: u64, function: &LibraryFunction, call: LibraryCall) {
+    let Some(cfg) = load_cfg() else {
+        drop_inc(KPROG_LIBRARY, KDROPS_CFG);
+        return;
+    };
+    let ctx_class = classify_ctx(cfg.task_flags, cfg.pf_kthread);
+    let status = call.ret as i32;
+    let errno = if function.returns == RETURNS_ERROR && status < 0 {
+        status
+    } else {
+        0
+    };
+    let refused = function.returns == RETURNS_BOOL && call.ret as u8 == 0;
+    let (res, errno) = match errno {
+        // An accelerator goes on with the work.
+        EINPROGRESS => (KRES_QUEUED, 0),
+        0 if !refused => (KRES_OK, 0),
+        _ => (KRES_ERR, errno),
+    };
+    let kh = (number & 0xffff) | ((res as u64) << 16) | ((ctx_class as u64) << 24);
+    // SAFETY: helper with no pointer arguments.
+    let now = unsafe { bpf_ktime_get_ns() };
+    let nbytes = call.lengths.data as u64;
+    if let Some(total) = KTOT.get_ptr_mut(KPROG_LIBRARY) {
+        // SAFETY: a live value of this CPU.
+        unsafe { update_slot(total, nbytes, now, res) };
+    }
+    let mut slot = MaybeUninit::<[u64; (COMM_AT + 16) / 8]>::uninit();
+    let scratch = slot.as_mut_ptr().cast::<u8>();
+    // SAFETY: inside the slot, and aligned to 8.
+    let key_slot = unsafe { scratch.add(KEY_AT) }.cast::<KCtxKey>();
+    build_ctx_key(
+        kh,
+        ctx_class,
+        call.lengths.key,
+        errno,
+        call.caller,
+        key_slot,
+    );
+    // SAFETY: the key is initialized; the row is a live value of this CPU.
+    let Some(row) = ctx_row::<OfLibrary>(unsafe { &*key_slot }) else {
+        if let Some(dropped) = KCTX_DROPS.get_ptr_mut(KPROG_LIBRARY) {
+            unsafe { *dropped = (*dropped).saturating_add(1) };
+        }
+        return;
+    };
+    unsafe {
+        update_ctx_slot(row, nbytes, now, res);
+        update_tag(row, call.lengths.tag as u32);
+    }
+    who_record::<OfLibrary>(KPROG_LIBRARY, call.ctx, ctx_class, now, scratch);
+}
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "fexit/library")]
+extern "C" fn library_fexit(ctx: *mut c_void) -> i32 {
+    let mut number = LIBRARY_FUNCTION_SENTINEL;
+    // SAFETY: no instruction, as in `in_softirq`.
+    unsafe { core::arch::asm!("/* {0} */", inlateout(reg) number) };
+    let Some(function) = library_function(number) else {
+        return 0;
+    };
+    if !fence_admit(KPROG_LIBRARY) {
+        return 0;
+    }
+    // The number of arguments differs, so the helper reads the words.
+    let word = |index: u64| read_u64((ctx as u64).wrapping_add(index * 8));
+    let result = function.arguments as u64;
+    let call = LibraryCall {
+        ctx,
+        caller: word(result + CALLER_WORDS as u64),
+        lengths: library_lengths(function, |position| word(position as u64 - 1)),
+        ret: word(result),
+    };
+    library_call(number, function, call);
+    fence_release(KPROG_LIBRARY);
+    0
+}
+
+/// `struct pt_regs` in words: the stack pointer.
+const REG_STACK: usize = 19;
+/// Arguments in registers; the others are on the stack.
+const REGISTER_ARGUMENTS: u64 = 6;
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = "kprobe.session/library")]
+extern "C" fn library_session(ctx: *mut c_void) -> i32 {
+    // SAFETY: helper of this program type.
+    let number = unsafe { bpf_get_attach_cookie(ctx) };
+    let Some(function) = library_function(number) else {
+        return 0;
+    };
+    let kept = session_cookie(ctx);
+    if !session_is_return(ctx) {
+        // The function has just been called: the top of the stack is where it
+        // returns to, and then come the arguments that found no register.
+        let stack = context_word(ctx, REG_STACK);
+        let argument = |position: u8| {
+            let position = position as u64;
+            if position > REGISTER_ARGUMENTS {
+                return read_u64(stack.wrapping_add((position - REGISTER_ARGUMENTS) * 8));
+            }
+            // Words 14, 13, 12, 11, 9 and 8.
+            let word = 15 - position - u64::from(position > 4);
+            read_u64((ctx as u64).wrapping_add(word * 8))
+        };
+        // SAFETY: the 8 bytes that the kernel keeps for this call.
+        unsafe { kept.write(library_lengths(function, argument).pack()) };
+        return 0;
+    }
+    if !fence_admit(KPROG_LIBRARY) {
+        return 0;
+    }
+    let call = LibraryCall {
+        ctx,
+        caller: context_word(ctx, REG_INSTRUCTION),
+        // SAFETY: as above.
+        lengths: LibraryLengths::unpack(unsafe { kept.read() }),
+        ret: context_word(ctx, REG_RESULT),
+    };
+    library_call(number, function, call);
+    fence_release(KPROG_LIBRARY);
+    0
+}
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {

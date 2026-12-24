@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::super::{Driver, Loss, Missed};
+use super::super::{Driver, Library, LibraryTotals, Loss, Missed};
 use super::*;
 
 const SESSION: &str = "6f1c2c1e-0f5e-4a53-9a0b-0a5a3f1f2d10";
@@ -30,6 +30,7 @@ fn start(part: u64, next_seq: u64) -> IntervalRecord {
         arch: Some("x86_64".to_owned()),
         fips: Some("disabled".to_owned()),
         filters: None,
+        library: None,
     })
 }
 
@@ -49,6 +50,7 @@ pub(in crate::intervals) fn row(comm: &str, calls: u64) -> Calls {
         algorithm: "cbc(aes)".to_owned(),
         driver: Some("cbc-aes-aesni".to_owned()),
         operation: "encrypt".to_owned(),
+        function: None,
         result: "ok".to_owned(),
         context: "process".to_owned(),
         calls,
@@ -91,6 +93,7 @@ fn interval(seq: u64, rows: u64, calls: u64, loss: Vec<Loss>) -> IntervalRecord 
         missed: Vec::new(),
         inner_calls: 0,
         filtered_calls: 0,
+        library: None,
     })
 }
 
@@ -113,6 +116,7 @@ fn end(intervals: u64, incomplete: u64, calls: u64, unexplained: Option<i64>) ->
         intervals,
         incomplete_intervals: incomplete,
         calls,
+        library_calls: None,
         unexplained_calls: unexplained,
     })
 }
@@ -151,6 +155,60 @@ pub(in crate::intervals) fn whole_with(rows: &[Calls]) -> String {
     records.extend(rows.iter().cloned().map(IntervalRecord::Calls));
     records.extend([sealed, end(1, 0, calls, Some(0))]);
     text(&records)
+}
+
+/// A call of the function `sha256` of the crypto library.
+fn library_row(comm: &str, calls: u64) -> Calls {
+    Calls {
+        family: "library".to_owned(),
+        algorithm: "sha256".to_owned(),
+        driver: None,
+        operation: "digest".to_owned(),
+        function: Some("sha256".to_owned()),
+        origin: Some("other".to_owned()),
+        origin_function: Some("ima_calc_file_hash".to_owned()),
+        ..row(comm, calls)
+    }
+}
+
+/// A finished capture that also observed the crypto library.
+pub(in crate::intervals) fn whole_with_library(rows: &[Calls]) -> Vec<IntervalRecord> {
+    let calls = rows.iter().map(|row| row.calls).sum();
+    let inner = rows.iter().filter(|row| !row.is_outer());
+    let mut records = vec![
+        start(1, 1),
+        interval(1, 1, 5, vec![]),
+        end(1, 0, 5, Some(0)),
+    ];
+    for record in &mut records {
+        match record {
+            IntervalRecord::Start(start) => {
+                start.library = Some(Library {
+                    functions_observed: 90,
+                    functions_unavailable: vec!["aes_ccm_encrypt".to_owned()],
+                    calls_before_start: 7,
+                });
+            }
+            IntervalRecord::Interval(interval) => {
+                interval.library = Some(LibraryTotals {
+                    rows: rows.len() as u64,
+                    calls,
+                    inner_calls: inner.clone().map(|row| row.calls).sum(),
+                    filtered_calls: 0,
+                });
+            }
+            IntervalRecord::End(end) => end.library_calls = Some(calls),
+            _ => {}
+        }
+    }
+    let rows = rows.iter().cloned().map(IntervalRecord::LibraryCalls);
+    records.splice(
+        1..1,
+        [IntervalRecord::Calls(row("curl", 5))]
+            .into_iter()
+            .chain(rows),
+    );
+    records
 }
 
 fn read(records: &[IntervalRecord]) -> Result<IntervalSummary, InvalidStream> {
@@ -495,6 +553,7 @@ fn impossible_numbers_are_refused_and_do_not_overflow() {
                 missed: vec![],
                 inner_calls: 0,
                 filtered_calls: 0,
+                library: None,
             }),
         ],
     ] {
@@ -664,7 +723,7 @@ fn text_output_cannot_be_forged_by_a_command_name() {
     let IntervalRecord::Interval(interval) = interval(1, 1, 1, vec![]) else {
         unreachable!()
     };
-    let text = super::super::render_interval(&interval, &rows, View::default());
+    let text = super::super::render_interval(&interval, &rows, &[], View::default());
     assert_eq!(text.lines().count(), 3, "{text}");
     assert!(!text.contains('\u{1b}'));
 }
@@ -707,6 +766,7 @@ fn the_published_schema_names_the_same_fields() {
     let records = [
         start(1, 1),
         calls(1, "curl", 1),
+        IntervalRecord::LibraryCalls(library_row("curl", 1)),
         driver(1),
         interval(1, 0, 0, vec![loss.clone()]),
         rotated(2, 2),
@@ -718,7 +778,16 @@ fn the_published_schema_names_the_same_fields() {
         let kind = value["record"].as_str().expect("kind").to_owned();
         let definition = &schema["$defs"][&kind];
         assert_eq!(keys(&value), keys(&definition["properties"]), "{kind}");
-        assert_eq!(keys(&value), keys(&definition["required"]), "{kind}");
+        // Files of 0.10 do not have the fields that came later.
+        let is_old = |key: &String| {
+            let is_new = matches!(
+                (kind.as_str(), key.as_str()),
+                ("start" | "interval", "library") | ("end", "library_calls")
+            );
+            !is_new
+        };
+        let required: Vec<_> = keys(&value).into_iter().filter(is_old).collect();
+        assert_eq!(required, keys(&definition["required"]), "{kind}");
         kinds.push(serde_json::json!({"$ref": format!("#/$defs/{kind}")}));
     }
     assert_eq!(schema["oneOf"], serde_json::Value::Array(kinds));
@@ -914,5 +983,67 @@ fn the_example_in_the_documents_is_a_whole_capture() {
             fields(&written),
             "all fields are in the example"
         );
+    }
+}
+
+#[test]
+fn the_crypto_library_has_its_own_table_and_no_common_sum() {
+    let mut inner = library_row("curl", 20);
+    inner.inner = Some(true);
+    let records = whole_with_library(&[library_row("ima", 30), inner]);
+    let summary = read(&records).expect("valid");
+    assert!(summary.is_complete());
+    let text = summary.render();
+    let totals = "  5 calls to the crypto API and 30 to its library, nothing is missing";
+    assert!(text.contains(totals), "{text}");
+    let (api, library) = text
+        .split_once("Crypto library and public keys")
+        .expect("two tables");
+    assert!(
+        api.contains("cbc(aes)") && !api.contains("sha256"),
+        "{text}"
+    );
+    assert!(
+        library.contains("ima_calc_file_hash()") && !library.contains("cbc"),
+        "{text}"
+    );
+    assert!(
+        library.contains("20 calls that the kernel made inside these"),
+        "{text}"
+    );
+    let hidden = "functions of the crypto library that this kernel hides: 1 (-v names them)";
+    assert!(text.contains(hidden), "{text}");
+    let view = View {
+        verbose: true,
+        ..View::default()
+    };
+    let stream = super::tests::text(&records);
+    let summary = IntervalSummary::read(stream.as_bytes(), view, Filter::default());
+    let text = summary.expect("valid").render();
+    assert!(!text.contains(hidden), "{text}");
+    assert!(
+        text.contains("not observable on this kernel: aes_ccm_encrypt"),
+        "{text}"
+    );
+}
+
+#[test]
+fn library_rows_must_match_their_totals() {
+    let whole = || whole_with_library(&[library_row("ima", 30)]);
+    let is_library = |record: &IntervalRecord| matches!(record, IntervalRecord::LibraryCalls(_));
+    let mut without_row = whole();
+    without_row.retain(|record| !is_library(record));
+    let mut other_number = whole();
+    for record in &mut other_number {
+        if let IntervalRecord::LibraryCalls(row) = record {
+            row.calls = 31;
+        }
+    }
+    let mut other_end = whole();
+    if let Some(IntervalRecord::End(end)) = other_end.last_mut() {
+        end.library_calls = Some(31);
+    }
+    for (records, line) in [(without_row, 3), (other_number, 4), (other_end, 5)] {
+        assert_eq!(read(&records).expect_err("does not add up").line, line);
     }
 }

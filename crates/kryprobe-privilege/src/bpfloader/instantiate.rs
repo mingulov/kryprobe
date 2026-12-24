@@ -5,7 +5,7 @@
 //! per-prog `attach_btf_id`, per-point outcomes) plus the dot-free pin
 //! gate ([`check_pin_name`]) and [`pin_fd`] (R2/R3).
 
-use super::kfunc::{rewrite_kfunc_stubs, rewrite_preempt_count};
+use super::kfunc::{rewrite_kfunc_stubs, rewrite_library_function, rewrite_preempt_count};
 use super::mapcreate::map_create_raw;
 use super::parse::{
     BpfInsn, FENTRY_PREFIX, FEXIT_PREFIX, SESSION_PREFIX, insns_to_bytes, parse_kcrypto_object,
@@ -16,8 +16,8 @@ use super::progload::{
     prog_load_kprobe_raw, prog_load_raw,
 };
 use crate::bpfloader::{
-    ContextCapacity, KcryptoMaps, LifecycleMaps, LoadedKcrypto, LoadedLifecycle, LoadedSpine,
-    LoaderError, ParsedProg, ParsedSpine, PointStatus, SpineMaps, SpineProgs,
+    ContextCapacity, KcryptoMaps, LibraryCode, LifecycleMaps, LoadedKcrypto, LoadedLifecycle,
+    LoadedSpine, LoaderError, ParsedProg, ParsedSpine, PointStatus, SpineMaps, SpineProgs,
 };
 use crate::btf_resolve::{resolve_kfunc_ids, resolve_preempt_count};
 use crate::fd::OwnedFd;
@@ -251,10 +251,16 @@ pub fn load_kcrypto_as(
         second.imm = 0;
     }
     let hooks = hooks_of(&parsed.programs, kind)?;
+    let library = library_programs(&parsed.programs)?;
+    let kfunc_ids = resolve_kfunc_ids().map_err(|err| LoaderError::BadObject {
+        reason: format!("session kfunc BTF ids: {err}"),
+    });
+    let has_sessions = kfunc_ids.is_ok();
+    if let Ok(ids) = &kfunc_ids {
+        rewrite_kfunc_stubs(&mut streams[library.session], LIBRARY, ids)?;
+    }
     if kind == ProbeKind::Session {
-        let kfunc_ids = resolve_kfunc_ids().map_err(|err| LoaderError::BadObject {
-            reason: format!("session kfunc BTF ids: {err}"),
-        })?;
+        let kfunc_ids = kfunc_ids?;
         for hook in &hooks {
             rewrite_kfunc_stubs(&mut streams[hook.index], hook.symbol, &kfunc_ids)?;
         }
@@ -267,8 +273,8 @@ pub fn load_kcrypto_as(
              interrupted"
         );
     }
-    for index in hooks.iter().flat_map(|hook| [Some(hook.index), hook.start]) {
-        let Some(index) = index else { continue };
+    let of_hooks = hooks.iter().flat_map(|hook| [Some(hook.index), hook.start]);
+    for index in of_hooks.flatten().chain([library.fexit, library.session]) {
         let section = &parsed.programs[index].section;
         rewrite_preempt_count(&mut streams[index], section, preempt_count)?;
     }
@@ -337,32 +343,41 @@ pub fn load_kcrypto_as(
                 })?;
         Ok(fds.remove(pos).1)
     };
+    let maps = KcryptoMaps {
+        config: take("KCFG")?,
+        agg: take("KAGG")?,
+        total: take("KTOT")?,
+        ident: take("KIDN")?,
+        ring: take("KRING")?,
+        who: take("KWHO")?,
+        stack: take("KSTACK")?,
+        err: take("KERR")?,
+        params: take("KPARAMS")?,
+        keylen: take("KKEYLEN")?,
+        key_at: take("KKEYAT")?,
+        drops: take("KDROPS")?,
+        ctx: take("KCTX")?,
+        ctx_drops: take("KCTX_DROPS")?,
+        ctl_closed: take("KCTLCLOSED")?,
+        ctx_ovf: take("KCTXOVF")?,
+        ctl_count: take("KCTLCOUNT")?,
+        attr_loss: take("KATTRLOSS")?,
+        qskip: take("KQSKIP")?,
+        library: take("KLIB")?,
+        library_who: take("KLIBWHO")?,
+        library_functions: take("KLIBFN")?,
+    };
     Ok((
         LoadedKcrypto {
-            maps: KcryptoMaps {
-                config: take("KCFG")?,
-                agg: take("KAGG")?,
-                total: take("KTOT")?,
-                ident: take("KIDN")?,
-                ring: take("KRING")?,
-                who: take("KWHO")?,
-                stack: take("KSTACK")?,
-                err: take("KERR")?,
-                params: take("KPARAMS")?,
-                keylen: take("KKEYLEN")?,
-                key_at: take("KKEYAT")?,
-                drops: take("KDROPS")?,
-                ctx: take("KCTX")?,
-                ctx_drops: take("KCTX_DROPS")?,
-                ctl_closed: take("KCTLCLOSED")?,
-                ctx_ovf: take("KCTXOVF")?,
-                ctl_count: take("KCTLCOUNT")?,
-                attr_loss: take("KATTRLOSS")?,
-                qskip: take("KQSKIP")?,
-            },
+            maps,
             progs,
             symbols,
             starts,
+            library: LibraryCode {
+                fexit: std::mem::take(&mut streams[library.fexit]),
+                session: has_sessions.then(|| std::mem::take(&mut streams[library.session])),
+                _maps: fds.into_iter().map(|(_, fd)| fd).collect(),
+            },
             kind,
             softirqs_known: preempt_count.is_some(),
         },
@@ -593,7 +608,7 @@ const LOAD_THREADS: usize = 4;
 /// Runs `work` for `0..count` on a few threads; the results are in order.
 /// The calling thread takes part, so this also works when no thread can be
 /// started.
-fn in_parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(crate) fn in_parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let run = || {
         let mut done = Vec::new();
@@ -769,6 +784,7 @@ fn hooks_of(programs: &[ParsedProg], kind: ProbeKind) -> Result<Vec<Hook<'_>>, L
         .iter()
         .enumerate()
         .filter_map(|(index, prog)| Some((index, prog, prog.section.strip_prefix(FEXIT_PREFIX)?)))
+        .filter(|(_, _, symbol)| *symbol != LIBRARY)
         .map(|(index, prog, symbol)| {
             let (index, start) = if kind == ProbeKind::Session {
                 let twin = find(SESSION_PREFIX, symbol).ok_or_else(|| LoaderError::BadObject {
@@ -786,6 +802,54 @@ fn hooks_of(programs: &[ParsedProg], kind: ProbeKind) -> Result<Vec<Hook<'_>>, L
             })
         })
         .collect()
+}
+
+/// Section of the programs that observe library functions. They have no function
+/// of their own, so this module only prepares them.
+const LIBRARY: &str = "library";
+
+/// Places of the two forms among the programs of the object.
+struct LibraryPrograms {
+    fexit: usize,
+    session: usize,
+}
+
+fn library_programs(programs: &[ParsedProg]) -> Result<LibraryPrograms, LoaderError> {
+    let find = |prefix: &str| {
+        programs
+            .iter()
+            .position(|prog| prog.section.strip_prefix(prefix) == Some(LIBRARY))
+            .ok_or_else(|| LoaderError::BadObject {
+                reason: format!("no program {prefix}{LIBRARY}"),
+            })
+    };
+    Ok(LibraryPrograms {
+        fexit: find(FEXIT_PREFIX)?,
+        session: find(SESSION_PREFIX)?,
+    })
+}
+
+/// Loads the program that observes the library function with this number.
+/// `module` has its type information when the kernel image does not.
+pub(crate) fn load_library_fexit(
+    code: &LibraryCode,
+    number: u32,
+    attach_btf_id: u32,
+    module: Option<&OwnedFd>,
+) -> Result<OwnedFd, LoaderError> {
+    let mut insns = code.fexit.clone();
+    rewrite_library_function(&mut insns, number)?;
+    let bytes = insns_to_bytes(&insns);
+    let object = module.map_or(0, OwnedFd::as_raw_fd);
+    load_or_explain("library_fexit", |log| {
+        let count = insns.len() as u32;
+        prog_load_fexit_raw("library_fexit", &bytes, count, attach_btf_id, object, log)
+    })
+}
+
+/// Loads the program that observes all library functions.
+pub(crate) fn load_library_session(insns: &[BpfInsn]) -> Result<OwnedFd, LoaderError> {
+    load_session_program("library_session", insns)
 }
 
 fn load_session_program(name: &str, insns: &[BpfInsn]) -> Result<OwnedFd, LoaderError> {
@@ -813,7 +877,7 @@ fn load_fexit_program(
     }
     let bytes = insns_to_bytes(insns);
     load_or_explain(name, |log| {
-        prog_load_fexit_raw(name, &bytes, insns.len() as u32, attach_btf_id, log)
+        prog_load_fexit_raw(name, &bytes, insns.len() as u32, attach_btf_id, 0, log)
     })
 }
 

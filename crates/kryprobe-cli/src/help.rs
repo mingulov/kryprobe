@@ -65,9 +65,10 @@ usage: kryprobe report [--duration T] [--interval T] [options] [filters]
        kryprobe report FILE [filters]
        kryprobe report --compare-rng-reference FILE
 
-Records the calls of the kernel's crypto API on the whole system and shows
-them: who called, which algorithm, key size, result and why. With FILE it
-shows a saved file, `-` for standard input; that needs no privileges.
+Records the calls of the kernel's crypto API and crypto library on the whole
+system and shows them: who called, which algorithm, key size, result and why.
+With FILE it shows a saved file, `-` for standard input; that needs no
+privileges.
 
   --duration T     how long: 90, 90s, 5m, 2h or 1d (default: 60s)
   --interval T     a report every T, without --duration until Ctrl-C. Each call
@@ -77,6 +78,7 @@ shows a saved file, `-` for standard input; that needs no privileges.
                    it, and a renamed file (log rotation) starts a new one
   --wide           more columns: program, user, service, driver
   --all            all rows, each process for itself, and calls inside calls
+  --no-library     without the calls of the crypto library: starts faster
   -v, --verbose    details about the capture
 
 filters (of a capture or a FILE; the totals follow them):

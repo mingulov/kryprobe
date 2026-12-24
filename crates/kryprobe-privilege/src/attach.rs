@@ -273,19 +273,24 @@ pub(crate) fn attach_group_tracing(
     }
 }
 
-/// The attr that links a program of the kprobe kind to one function. `syms`
-/// points to one pointer to its name.
-fn kprobe_link_attr(prog_fd: RawFd, attach_type: u32, syms: *const *const i8) -> LinkKprobeMulti {
+/// The attr that links a program of the kprobe kind to functions. The result
+/// holds the addresses of `syms` and `cookies`, not their lifetime.
+fn kprobe_link_attr(
+    prog_fd: RawFd,
+    attach_type: u32,
+    syms: &[*const libc::c_char],
+    cookies: Option<&[u64]>,
+) -> LinkKprobeMulti {
     LinkKprobeMulti {
         prog_fd: prog_fd as u32,
         target_fd: 0,
         attach_type,
         link_flags: 0,
         flags: 0,
-        cnt: 1,
-        syms: syms as u64,
+        cnt: syms.len() as u32,
+        syms: syms.as_ptr() as u64,
         addrs: 0,
-        cookies: 0,
+        cookies: cookies.map_or(0, |cookies| cookies.as_ptr() as u64),
     }
 }
 
@@ -297,20 +302,49 @@ pub(crate) fn attach_kprobe(
     attach_type: u32,
     symbol: &str,
 ) -> Result<OwnedLink, AttachError> {
+    kprobe_link(prog_fd, attach_type, &[symbol], None)
+}
+
+/// The same for many functions with one link, which is as fast as for one of
+/// them. The program gets the number of its function as the attach cookie. The
+/// kernel attaches all of them or none.
+pub(crate) fn attach_session_to_all(
+    prog_fd: &OwnedFd,
+    symbols: &[&str],
+    cookies: &[u64],
+) -> Result<OwnedLink, AttachError> {
+    if symbols.is_empty() || symbols.len() != cookies.len() {
+        return Err(AttachError::Rejected {
+            reason: format!("{} functions, {} cookies", symbols.len(), cookies.len()),
+        });
+    }
+    kprobe_link(prog_fd, BPF_TRACE_KPROBE_SESSION, symbols, Some(cookies))
+}
+
+fn kprobe_link(
+    prog_fd: &OwnedFd,
+    attach_type: u32,
+    symbols: &[&str],
+    cookies: Option<&[u64]>,
+) -> Result<OwnedLink, AttachError> {
     if attach_type != BPF_TRACE_KPROBE_MULTI && attach_type != BPF_TRACE_KPROBE_SESSION {
         return Err(AttachError::Rejected {
             reason: format!("not an attach type of the kprobe kind: {attach_type}"),
         });
     }
-    let name = CString::new(symbol)
-        .ok()
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| AttachError::Rejected {
-            reason: format!("not a function name: {symbol:?}"),
-        })?;
-    let syms = [name.as_ptr()];
-    let mut attr = kprobe_link_attr(prog_fd.as_raw_fd(), attach_type, syms.as_ptr());
-    // SAFETY: attr, the pointer array and the name outlive the syscall.
+    let name = |symbol: &&str| {
+        CString::new(*symbol)
+            .ok()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| AttachError::Rejected {
+                reason: format!("not a function name: {symbol:?}"),
+            })
+    };
+    let names = symbols.iter().map(name).collect::<Result<Vec<_>, _>>()?;
+    let syms: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+    let mut attr = kprobe_link_attr(prog_fd.as_raw_fd(), attach_type, &syms, cookies);
+    // SAFETY: attr, the pointer array, the names and the cookies outlive the
+    // syscall.
     let ret = unsafe {
         bpf(
             BPF_LINK_CREATE,
@@ -498,7 +532,7 @@ mod tests {
     fn kprobe_link_attr_names_one_function_at_its_start() {
         let name = c"crypto_skcipher_encrypt";
         let syms = [name.as_ptr()];
-        let attr = super::kprobe_link_attr(9, super::BPF_TRACE_KPROBE_SESSION, syms.as_ptr());
+        let attr = super::kprobe_link_attr(9, super::BPF_TRACE_KPROBE_SESSION, &syms, None);
         // The layout is fixed by `linux/bpf.h`: 16 bytes, then `kprobe_multi`.
         assert_eq!(std::mem::offset_of!(super::LinkKprobeMulti, flags), 16);
         assert_eq!(std::mem::offset_of!(super::LinkKprobeMulti, cnt), 20);
@@ -509,6 +543,9 @@ mod tests {
         assert_eq!((attr.attach_type, attr.flags, attr.cnt), (56, 0, 1));
         assert_eq!(attr.syms, syms.as_ptr() as u64);
         assert_eq!((attr.addrs, attr.cookies), (0, 0));
+        let cookies = [7];
+        let attr = super::kprobe_link_attr(9, 56, &syms, Some(&cookies));
+        assert_eq!(attr.cookies, cookies.as_ptr() as u64);
     }
 
     #[test]
@@ -520,6 +557,10 @@ mod tests {
             (super::BPF_TRACE_KPROBE_MULTI, "a\0b"),
         ] {
             let err = super::attach_kprobe(&fd, kind, name).expect_err("must refuse");
+            assert!(matches!(err, super::AttachError::Rejected { .. }), "{err}");
+        }
+        for (names, cookies) in [(&["md5"][..], &[][..]), (&[], &[])] {
+            let err = super::attach_session_to_all(&fd, names, cookies).expect_err("must refuse");
             assert!(matches!(err, super::AttachError::Rejected { .. }), "{err}");
         }
     }
