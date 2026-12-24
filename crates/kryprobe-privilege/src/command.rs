@@ -5,6 +5,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -92,25 +93,56 @@ pub fn sudo_user() -> Option<(u32, u32)> {
     (uid != 0).then_some((uid, gid))
 }
 
-/// Whom a new file at `path` belongs to when it is not for this process: the
-/// user who called `sudo`, wherever that user could make the file too.
-/// Otherwise `sudo kryprobe` could give somebody a file of the system.
-#[must_use]
-pub fn owner_of_output(path: &Path) -> Option<(u32, u32)> {
-    let user = sudo_user()?;
-    could_make(path, user.0).then_some(user)
+/// Where a file is written to. Its folder is looked up only once, so nobody can
+/// put another one in its place after the question whom the file belongs to.
+#[derive(Debug)]
+pub struct Place {
+    folder: File,
+    path: PathBuf,
 }
 
-fn could_make(path: &Path, uid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(old) = std::fs::symlink_metadata(path) {
-        return old.uid() == uid;
+impl Place {
+    /// Opens the folder of `path`.
+    ///
+    /// # Errors
+    ///
+    /// There is no such folder, or `path` names no file.
+    pub fn at(path: &Path) -> io::Result<Self> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not the name of a file"))?;
+        let folder = path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty());
+        let folder = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(folder.unwrap_or(Path::new(".")))?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd())).join(name);
+        Ok(Self { folder, path })
     }
-    let folder = path
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty());
-    std::fs::metadata(folder.unwrap_or(Path::new(".")))
-        .is_ok_and(|folder| folder.uid() == uid || folder.mode() & 0o002 != 0)
+
+    /// A path to the file that always leads into the opened folder.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whom the file belongs to when it is not for this process: the user who
+    /// called `sudo`, wherever that user could make the file too. Otherwise
+    /// `sudo kryprobe` could give somebody a file of the system.
+    #[must_use]
+    pub fn owner(&self) -> Option<(u32, u32)> {
+        sudo_user().filter(|(uid, _)| self.could_be_made_by(*uid))
+    }
+
+    fn could_be_made_by(&self, uid: u32) -> bool {
+        if let Ok(old) = std::fs::symlink_metadata(&self.path) {
+            return old.uid() == uid;
+        }
+        (self.folder.metadata())
+            .is_ok_and(|folder| folder.uid() == uid || folder.mode() & 0o002 != 0)
+    }
 }
 
 /// Who a command runs as.
@@ -168,10 +200,16 @@ impl User {
     }
 }
 
-/// What a program of the system prints.
+/// Where the programs of the system are; the last one is NixOS.
+const SYSTEM_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin";
+
+/// What a program of the system prints. Root must not run a program of the same
+/// name from the user's `PATH`.
 fn answer(program: &str, arguments: &[&str]) -> Result<String, String> {
     let output = Command::new(program)
         .args(arguments)
+        .env_clear()
+        .env("PATH", SYSTEM_PATH)
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|err| format!("{program}: {err}"))?;
@@ -211,9 +249,10 @@ impl Contained {
         let members = OpenOptions::new()
             .write(true)
             .open(cgroup.folder.join("cgroup.procs"))?;
+        let own = crate::host::OwnSettings::changed_so_far();
         // SAFETY: the closure only makes system calls, on values that were made
         // before the fork.
-        unsafe { command.pre_exec(move || enter(&members, user.as_ref())) };
+        unsafe { command.pre_exec(move || enter(&members, &own, user.as_ref())) };
         Ok(Self {
             child: command.spawn()?,
         })
@@ -239,11 +278,12 @@ impl Contained {
 
 /// In the child, before the program starts: enters the cgroup and becomes the
 /// user. First the cgroup, which only root may write to.
-fn enter(members: &File, user: Option<&User>) -> io::Result<()> {
+fn enter(members: &File, own: &crate::host::OwnSettings, user: Option<&User>) -> io::Result<()> {
     // SAFETY: a valid descriptor and a buffer of one byte.
     if unsafe { libc::write(members.as_raw_fd(), b"0".as_ptr().cast(), 1) } != 1 {
         return Err(io::Error::last_os_error());
     }
+    own.undo()?;
     if let Some(user) = user {
         // SAFETY: `groups` is valid for its length. The user comes last: only
         // root may do the rest.
@@ -255,7 +295,35 @@ fn enter(members: &File, user: Option<&User>) -> io::Result<()> {
         if failed {
             return Err(io::Error::last_os_error());
         }
+        leave_keyrings_of_root()?;
     }
+    Ok(())
+}
+
+/// Whoever has a session keyring may use the keys in it, whatever the user ID
+/// is. So the user gets a new one that holds only their own keyring, as after a
+/// login.
+fn leave_keyrings_of_root() -> io::Result<()> {
+    // <linux/keyctl.h>
+    const JOIN_SESSION_KEYRING: libc::c_long = 1;
+    const LINK: libc::c_long = 8;
+    const SESSION: libc::c_long = -3;
+    const OF_USER: libc::c_long = -4;
+    let keyctl = |operation: libc::c_long, keyring: libc::c_long, other: libc::c_long| {
+        // SAFETY: only numbers. The name of a new keyring is a pointer, and 0
+        // asks for one without a name.
+        unsafe { libc::syscall(libc::SYS_keyctl, operation, keyring, other) }
+    };
+    if keyctl(JOIN_SESSION_KEYRING, 0, 0) < 0 {
+        let err = io::Error::last_os_error();
+        return match err.raw_os_error() {
+            // No keys in this kernel, or none for this container.
+            Some(libc::ENOSYS | libc::EPERM) => Ok(()),
+            _ => Err(err),
+        };
+    }
+    // Without the link, programs find fewer keys.
+    keyctl(LINK, OF_USER, SESSION);
     Ok(())
 }
 
@@ -336,6 +404,8 @@ mod tests {
         );
         assert!(answer("id", &["-G", "no such user"]).is_err());
         assert!(answer("/no/such/program", &[]).is_err());
+        let own = answer("env", &[]).expect("exists");
+        assert_eq!(own.trim_end(), format!("PATH={SYSTEM_PATH}"));
     }
 
     #[test]
@@ -343,15 +413,58 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let folder = kryprobe_testkit::TempDir::named("owner").expect("temp dir");
         let me = crate::host::effective_uid();
-        let (new, old) = (folder.path().join("new"), folder.path().join("old"));
-        std::fs::write(&old, "x").expect("write");
-        assert!(could_make(&new, me) && could_make(&old, me));
-        assert!(!could_make(&new, me + 1) && !could_make(&old, me + 1));
+        let place = |name: &str| Place::at(&folder.path().join(name)).expect("a folder");
+        let (new, old) = (place("new"), place("old"));
+        std::fs::write(old.path(), "x").expect("write");
+        assert!(folder.path().join("old").is_file());
+        assert!(new.could_be_made_by(me) && old.could_be_made_by(me));
+        assert!(!new.could_be_made_by(me + 1) && !old.could_be_made_by(me + 1));
         // Like /tmp: everybody can make files, but not replace those of others.
         let everybody = std::fs::Permissions::from_mode(0o1777);
         std::fs::set_permissions(folder.path(), everybody).expect("mode");
-        assert!(could_make(&new, me + 1) && !could_make(&old, me + 1));
-        assert!(!could_make(&folder.path().join("no/new"), me));
+        assert!(new.could_be_made_by(me + 1) && !old.could_be_made_by(me + 1));
+        Place::at(&folder.path().join("no/new")).expect_err("no folder");
+        Place::at(Path::new("..")).expect_err("no file name");
+    }
+
+    #[test]
+    fn a_folder_cannot_be_exchanged_later() {
+        let folder = kryprobe_testkit::TempDir::named("place").expect("temp dir");
+        let at = |name: &str| folder.path().join(name);
+        for name in ["mine", "system"] {
+            std::fs::create_dir(at(name)).expect("folder");
+        }
+        std::os::unix::fs::symlink(at("mine"), at("link")).expect("link");
+        let place = Place::at(&at("link/out")).expect("a folder");
+        std::fs::remove_file(at("link")).expect("remove");
+        std::os::unix::fs::symlink(at("system"), at("link")).expect("link");
+        std::fs::write(place.path(), "x").expect("write");
+        assert!(at("mine/out").is_file() && !at("system/out").exists());
+    }
+
+    /// The command must not notice what KryProbe changed for itself.
+    #[test]
+    fn a_command_starts_with_the_settings_of_our_caller() {
+        let folder = kryprobe_testkit::TempDir::named("settings").expect("temp dir");
+        std::fs::write(folder.path().join("cgroup.procs"), "").expect("write");
+        let cgroup = OwnCgroup {
+            folder: folder.path().to_owned(),
+            path: String::new(),
+        };
+        crate::host::ignore_file_size_signal().expect("ignored");
+        let bit = 1u64 << (libc::SIGXFSZ - 1);
+        let ignored = |status: &str| {
+            let line = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+            u64::from_str_radix(line.expect("a line").trim(), 16).expect("hex") & bit != 0
+        };
+        let own = std::fs::read_to_string("/proc/self/status").expect("status");
+        assert!(ignored(&own));
+        let script = format!("cat /proc/self/status > {}/status", folder.path().display());
+        let argv = ["sh", "-c", &script].map(str::to_owned);
+        let mut command = Contained::start(&argv, &cgroup, None).expect("started");
+        assert!(command.child.wait().expect("ended").success());
+        let status = std::fs::read_to_string(folder.path().join("status")).expect("status");
+        assert!(!ignored(&status), "{status}");
     }
 
     #[test]

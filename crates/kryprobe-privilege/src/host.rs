@@ -97,11 +97,77 @@ pub fn install_sigterm_flag() -> std::io::Result<()> {
     if !is_ignored(libc::SIGHUP)? {
         install_stop_flag(libc::SIGHUP)?;
     }
+    ignore_file_size_signal()?;
+    install_stop_flag(libc::SIGTERM)
+}
+
+/// What this process did with SIGXFSZ, and its limit of locked memory, before
+/// they were changed for the capture.
+static FILE_SIZE_SIGNAL: std::sync::OnceLock<libc::sighandler_t> = std::sync::OnceLock::new();
+static LOCKED_MEMORY: std::sync::OnceLock<libc::rlimit> = std::sync::OnceLock::new();
+
+pub(crate) fn ignore_file_size_signal() -> std::io::Result<()> {
     // SAFETY: a valid signal and the constant for "ignore".
-    if unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) } == libc::SIG_ERR {
+    let before = unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    if before == libc::SIG_ERR {
         return Err(std::io::Error::last_os_error());
     }
-    install_stop_flag(libc::SIGTERM)
+    let _ = FILE_SIZE_SIGNAL.set(before);
+    Ok(())
+}
+
+/// Lifts the locked-memory limit of this process. `false` when there is
+/// none, or when that is not permitted.
+pub(crate) fn raise_memlock_limit() -> bool {
+    let mut now = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let none = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: both point to live structs of the right type.
+    let raised = unsafe {
+        libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut now) == 0
+            && now.rlim_cur != libc::RLIM_INFINITY
+            && libc::setrlimit(libc::RLIMIT_MEMLOCK, &raw const none) == 0
+    };
+    if raised {
+        let _ = LOCKED_MEMORY.set(now);
+    }
+    raised
+}
+
+/// What this process changed about itself and a command must not inherit.
+#[derive(Clone, Copy)]
+pub(crate) struct OwnSettings {
+    file_size_signal: Option<libc::sighandler_t>,
+    locked_memory: Option<libc::rlimit>,
+}
+
+impl OwnSettings {
+    pub(crate) fn changed_so_far() -> Self {
+        Self {
+            file_size_signal: FILE_SIZE_SIGNAL.get().copied(),
+            locked_memory: LOCKED_MEMORY.get().copied(),
+        }
+    }
+
+    /// Only makes system calls, so that it can run between `fork` and `exec`.
+    pub(crate) fn undo(&self) -> std::io::Result<()> {
+        // SAFETY: a valid signal with the action that it had before.
+        let signal = (self.file_size_signal)
+            .is_none_or(|before| unsafe { libc::signal(libc::SIGXFSZ, before) } != libc::SIG_ERR);
+        // SAFETY: points to a live struct of the right type.
+        let memory = (self.locked_memory)
+            .is_none_or(|before| unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &before) } == 0);
+        if signal && memory {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
 }
 
 fn is_ignored(signal: libc::c_int) -> std::io::Result<bool> {

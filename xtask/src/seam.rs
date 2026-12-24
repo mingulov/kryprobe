@@ -38,6 +38,18 @@ const SYS_ALLOW: &[&str] = &[
     "crates/kryprobe-privilege/src/workload_launch.rs",
 ];
 
+/// Files with one raw system call, allowed in exactly this spelling.
+const EXACT_ALLOW: &[(&str, &str)] = &[
+    (
+        "crates/kryprobe-privilege/src/fd.rs",
+        "libc::syscall(libc::SYS_close_range, first, last, 0u32)",
+    ),
+    (
+        "crates/kryprobe-privilege/src/command.rs",
+        "libc::syscall(libc::SYS_keyctl, operation, keyring, other)",
+    ),
+];
+
 /// `libc::name(` calls allowed outside `crates/kryprobe-privilege/`.
 const CALL_ALLOW: &[&str] = &["geteuid", "getegid", "getpid", "getppid"];
 
@@ -313,13 +325,10 @@ fn violations_in_source(rel: &str, text: &str) -> Vec<Violation> {
     // this exact zero-flags invocation, not the containing module. Other
     // raw syscalls even on the same line are still inspected. The spelling
     // is deliberately fail-closed on change, as befits the broker seam.
-    let clean = if rel == "crates/kryprobe-privilege/src/fd.rs" {
-        clean.replace(
-            "libc::syscall(libc::SYS_close_range, first, last, 0u32)",
-            "",
-        )
-    } else {
-        clean
+    // The same is true for keyctl(2) in the child of `kryprobe run`.
+    let clean = match EXACT_ALLOW.iter().find(|(file, _)| *file == rel) {
+        Some((_, call)) => clean.replace(call, ""),
+        None => clean,
     };
     for (index, line) in clean.lines().enumerate() {
         let calls = libc_calls(line);
@@ -442,6 +451,16 @@ mod tests {
             violations_in_source("crates/kryprobe-privilege/src/not_fd.rs", allowed).len(),
             1
         );
+    }
+
+    #[test]
+    fn an_exact_call_is_allowed_only_in_its_own_file() {
+        for (file, call) in EXACT_ALLOW {
+            assert!(violations_in_source(file, call).is_empty(), "{file}");
+            for (other, _) in EXACT_ALLOW.iter().filter(|(other, _)| other != file) {
+                assert_eq!(violations_in_source(other, call).len(), 1, "{other}");
+            }
+        }
     }
 
     #[test]

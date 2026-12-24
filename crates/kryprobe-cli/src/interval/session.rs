@@ -109,8 +109,9 @@ pub(crate) fn run_with(
             Err(err) => {
                 let _ = writeln!(
                     stderr,
-                    "{command}: cannot write {}: {err}; the report follows on standard output",
-                    out.display()
+                    "{command}: cannot write {}: {err}; the report follows on standard {}",
+                    out.display(),
+                    other_place(command)
                 );
             }
         }
@@ -129,6 +130,14 @@ fn capture(
     stderr: &mut dyn Write,
 ) -> i32 {
     let command = request.command;
+    if request.filter.describe().contains_key("origin") && kallsyms::names_are_hidden() {
+        let _ = writeln!(
+            stderr,
+            "{command}: --filter-origin needs the addresses of kernel functions, which this user \
+             cannot see; run it as root"
+        );
+        return 4;
+    }
     // The file is opened first: a capture that cannot be saved must not start.
     let sink = match request.out.as_deref().map(AppendFile::open).transpose() {
         Ok(Some(file)) => Sink::File(file),
@@ -162,7 +171,8 @@ fn capture(
             if !failure.unwritten.is_empty() && request.out.is_some() {
                 let _ = writeln!(
                     stderr,
-                    "{command}: the records that are missing in the file follow on standard output"
+                    "{command}: the records that are missing in the file follow on standard {}",
+                    other_place(command)
                 );
                 let _ = write_patiently(stdout, failure.unwritten.as_bytes(), STALL_LIMIT);
             }
@@ -176,6 +186,12 @@ fn capture(
             code
         }
     }
+}
+
+/// Where a report goes that cannot be saved. The standard output of `run`
+/// belongs to the command.
+fn other_place(command: &str) -> &'static str {
+    if command == "run" { "error" } else { "output" }
 }
 
 /// What the exit code alone does not say.

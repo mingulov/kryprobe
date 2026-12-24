@@ -23,6 +23,7 @@ use crate::workload::{
     WorkloadFinishOpts, finish_workload_report, precheck_metadata_file, render_workload_text,
     workload_exit_code,
 };
+use kryprobe_privilege::command::Place;
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
 use kryprobe_privilege::kcrypto_lifecycle::sensor::EnrichmentStatus;
 use kryprobe_report::intervals::{Filter, IntervalSummary, View};
@@ -329,7 +330,7 @@ fn could_be_a_session(start: &[u8]) -> bool {
 }
 
 /// The program that shows a file of this compressed kind.
-fn unpacker(start: &[u8]) -> Option<&'static str> {
+pub(crate) fn unpacker(start: &[u8]) -> Option<&'static str> {
     let kinds: [(&[u8], _); 4] = [
         (&[0x1f, 0x8b], "zcat"),
         (&[0x28, 0xb5, 0x2f, 0xfd], "zstdcat"),
@@ -596,13 +597,17 @@ fn run_report_file_undecided(
         .find(|line| !is_blank_line(line))
         .unwrap_or_default();
     if let Some(schema) = unknown_format(first_line).or_else(|| unknown_format(&buf)) {
+        let why = if schema == "kryprobe.workload-report.v1" {
+            "which only KryProbe 0.9 and before can read".to_owned()
+        } else {
+            let own = env!("CARGO_PKG_VERSION");
+            format!("which KryProbe {own} does not know. It may come from a newer version")
+        };
         let _ = writeln!(
             stderr,
-            "report: {} has the format {}, which KryProbe {} does not know. It may come from \
-             a newer version",
+            "report: {} has the format {}, {why}",
             file.display(),
             kryprobe_report::sanitize_cell(&schema),
-            env!("CARGO_PKG_VERSION"),
         );
         return 2;
     }
@@ -1608,8 +1613,19 @@ fn write_live_report(
 
 /// Writes a report to a file, which belongs to the user who called `sudo`.
 pub(crate) fn write_report(path: &Path, text: &str) -> Result<(), String> {
-    let owner = kryprobe_privilege::command::owner_of_output(path);
-    kryprobe_report::write_str_atomic_for(path, text, owner).map_err(|err| format!("{err:#}"))
+    match place_of_user(path)? {
+        Some(place) => kryprobe_report::write_str_atomic_for(place.path(), text, place.owner()),
+        None => kryprobe_report::write_str_atomic(path, text),
+    }
+    .map_err(|err| format!("{err:#}"))
+}
+
+/// The place of a file for the user who called `sudo`, who could change its
+/// folder meanwhile.
+fn place_of_user(path: &Path) -> Result<Option<Place>, String> {
+    (kryprobe_privilege::command::sudo_user())
+        .map(|_| Place::at(path).map_err(|err| err.to_string()))
+        .transpose()
 }
 
 /// Writes the result of a capture to its file, or to standard output. When the
@@ -1718,9 +1734,11 @@ pub(crate) fn preflight_out_writable(out: &Path) -> Option<String> {
             }
         }
     }
-    kryprobe_report::check_atomic_write(out)
-        .err()
-        .map(|err| format!("cannot write {}: {err:#}", out.display()))
+    let checked = place_of_user(out).and_then(|place| {
+        kryprobe_report::check_atomic_write(place.as_ref().map_or(out, Place::path))
+            .map_err(|err| format!("{err:#}"))
+    });
+    (checked.err()).map(|err| format!("cannot write {}: {err}", out.display()))
 }
 
 /// Persists one raw session/v1 to `--session-out` (canonical
@@ -4168,6 +4186,7 @@ mod tests {
         assert_eq!(
             text,
             "0 s, kernel 6.12.0-test\n  8 calls, complete\n  \
+             calls inside other calls count too, such as ctr(aes) for gcm(aes)\n  \
              before the measurement, not in the table: 32 calls\n\n  \
              PID   UID   ALGORITHM  DRIVER  OPERATION  RESULT  CALLS\n  \
              4242  1000  sha256     -       digest     ok          8\n"

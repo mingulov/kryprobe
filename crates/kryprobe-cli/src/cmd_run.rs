@@ -13,7 +13,11 @@ use std::time::{Duration, Instant};
 /// How long the command may take to end after a stop signal.
 const PATIENCE: Duration = Duration::from_secs(5);
 
-/// What a shell shows for a command that SIGTERM ended.
+/// Time between two looks whether the command has ended.
+const POLL: Duration = Duration::from_millis(50);
+
+/// What a shell shows for a command that SIGINT or SIGTERM ended.
+const INTERRUPTED: i32 = 128 + 2;
 const TERMINATED: i32 = 128 + 15;
 
 enum State {
@@ -55,6 +59,10 @@ impl Subject for Watched<'_> {
     fn ends(&mut self) -> Option<&'static str> {
         const COMMAND: &str = "command";
         if let State::Waiting(user) = &mut self.state {
+            // Told to stop while the probes were attached.
+            if host::SIGINT_SEEN.load(Ordering::Relaxed) {
+                return Some(host::stop_signal_reason());
+            }
             self.state = match Contained::start(self.argv, self.cgroup, user.take()) {
                 Ok(command) => State::Running(command),
                 Err(err) => State::Failed(err),
@@ -76,8 +84,14 @@ impl Subject for Watched<'_> {
     }
 }
 
-/// Runs `argv` and reports on it. The exit code is that of the command.
+/// Runs `argv` and reports on it. The exit code is that of the command, or
+/// that of the report when the command had no problem.
 pub(crate) fn run(args: &CaptureArgs, argv: &[String], stderr: &mut dyn Write) -> i32 {
+    // Before there is anything that a signal could leave behind.
+    if let Err(err) = host::install_sigint_flag().and_then(|()| host::install_sigterm_flag()) {
+        let _ = writeln!(stderr, "run: signal handlers: {err}");
+        return 1;
+    }
     // All this can fail, so it comes before the command starts.
     let prepared = User::of_sudo().and_then(|user| Ok((user, OwnCgroup::create()?)));
     let (user, cgroup) = match prepared {
@@ -101,16 +115,32 @@ pub(crate) fn run(args: &CaptureArgs, argv: &[String], stderr: &mut dyn Write) -
     // The report must not get between the output of the command.
     let mut report = Vec::new();
     let recorded = interval::run_with(&args, Some(&mut watched), &mut report, stderr);
+    if matches!(watched.state, State::Running(_)) {
+        let _ = writeln!(
+            stderr,
+            "run: the command goes on without KryProbe; waiting for its end"
+        );
+        while watched.ends().is_none() {
+            std::thread::sleep(POLL);
+        }
+    }
     let code = match &watched.state {
         State::Waiting(_) => {
             let _ = writeln!(stderr, "run: the command was not started");
-            recorded
+            match recorded {
+                0 if host::stop_signal_reason() == "sigint" => INTERRUPTED,
+                0 => TERMINATED,
+                code => code,
+            }
         }
         State::Failed(err) => {
             let _ = writeln!(stderr, "run: cannot start '{}': {err}", argv[0]);
             shell_code_of_failure(err)
         }
-        State::Ended(status) => shell_code(*status),
+        State::Ended(status) => match shell_code(*status) {
+            0 => recorded,
+            code => code,
+        },
         State::Running(_) | State::Left => TERMINATED,
     };
     if matches!(watched.state, State::Ended(_) | State::Left) {
