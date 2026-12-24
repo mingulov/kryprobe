@@ -59,7 +59,9 @@ survives what happens in hours and days.
   are now read at least every 5 seconds.
 - `report FILE` took minutes for a large file or one with many restarts.
 - A capture during which somebody switched the function tracing of the kernel off
-  was called complete. It now has the loss `hooks_not_attached`.
+  was called complete. An interval now has the loss `hooks_not_attached`, and an
+  ordinary report is partial. KryProbe looks 10 times and once a second.
+- After a full disk, records could be in the file twice, and `report FILE` refused it.
 - Any user could fill the table of algorithms with 1,500 invented names, and
   later algorithms had no rows. After 128 such names, new ones share one row. When
   the table is full for another reason, a report says so.
@@ -72,6 +74,8 @@ survives what happens in hours and days.
 
 - Messages no longer print control characters from damaged files.
 - A capture that failed at its start left an empty file.
+- `library-counts` missed calls on busy CPUs, too. With Linux 5.18 and newer it uses
+  another kind of probe.
 - `library-counts` said nothing when its result could not be written, and a file
   size limit killed the program without a message.
 - The released program no longer contains the path of the folder it was built in
