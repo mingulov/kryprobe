@@ -56,6 +56,9 @@ installs anything. The things are:
 `sudo python3 tests/intervals/live.py PROGRAM` tests a whole program with a load of known size. The
 workflow `kernels` does that in virtual machines with old and new kernels.
 
+`sh tests/boot/run.sh IMAGE FILES LOG` starts a virtual machine that records its own boot, as the page on the
+[dracut module](kcrypto-dracut-module.md) describes. CI does it for each release.
+
 ## Variables for builds and tests
 
 | Variable | Meaning |
@@ -67,6 +70,13 @@ workflow `kernels` does that in virtual machines with old and new kernels.
 
 A release build always refuses files that it does not know. As root, every build takes them only from
 the directory `kryprobe-bpf` beside the program: see [deployment](deployment.md).
+
+## Formats
+
+Each format has a `schema` of its own ([list](versioning.md#all-formats)). A new field that an old reader can
+skip does not change it. When an old reader could misunderstand the new form, the format gets a new
+name beside the old one; a released name never changes its meaning. The sensor and the program use the
+number `ABI_VERSION` between them, and it must be equal.
 
 ## Making a release
 

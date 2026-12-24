@@ -22,6 +22,7 @@ on:
       - "Cargo.toml"
       - "rust-toolchain.toml"
       - "tests/release/test_native_packages.py"
+      - "tests/boot/**"
   workflow_dispatch:
   workflow_call:
     outputs:
@@ -132,3 +133,32 @@ jobs:
           TAG: ${{ needs.qualify.outputs.tag }}
           SUMS: ${{ needs.qualify.outputs.manifest_sha256 }}
         run: python3 -B packaging/release/check-portable-bundle.py "$TAG" dist "$SUMS"
+
+  # A real boot of a computer that records it from the initramfs on. Only for
+  # releases: it loads an image of 500 MB that is not ours.
+  boot:
+    if: startsWith(github.head_ref, 'release/')
+    needs: qualify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.qualify.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist
+      - name: boot AlmaLinux 10 with boot capture
+        run: |
+          sudo apt-get -q update
+          sudo apt-get -qy install --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          sudo chmod 666 /dev/kvm
+          curl -fsS --retry 3 -o "$RUNNER_TEMP/image.qcow2" \
+            https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2
+          sh tests/boot/run.sh "$RUNNER_TEMP/image.qcow2" dist "$RUNNER_TEMP/boot.log" ||
+            { tail -n 300 "$RUNNER_TEMP/boot.log"; exit 1; }
+          grep "^BOOT TEST passed" "$RUNNER_TEMP/boot.log"
