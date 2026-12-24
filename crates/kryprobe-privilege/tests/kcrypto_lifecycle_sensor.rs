@@ -12,10 +12,6 @@ use kryprobe_abi::kcrypto_lifecycle::{
     LTFM_SITE_DESTROY, LTFM_SITE_SETAUTHSIZE, LTFM_SITE_SETKEY_SK, LTFM_VERSION,
 };
 use kryprobe_core::kcrypto::Terminal;
-use kryprobe_privilege::kcrypto_lifecycle::async_adapter::AdapterStats;
-use kryprobe_privilege::kcrypto_lifecycle::canary::{
-    SensorBaseline, SensorView, parse_transcript, verdict,
-};
 use kryprobe_privilege::kcrypto_lifecycle::sensor::{
     EnrichmentStatus, LifecycleLedger, SensorCore, SessionContext, fold_loss_lanes,
 };
@@ -412,22 +408,9 @@ fn ingest_op_edge_admits_first_seen_transform() {
 }
 
 #[test]
-fn mixed_inventory_destroys_green_through_production_ingest() {
-    // T07-R3-12 / astra R3-07: complete digest destroy pairs
-    // (never-live bases) ingested through the PRODUCTION path
-    // alongside one clean fixture lifetime — the reconciled
-    // verdict greens: the unknown counter, the destroy lanes, and
-    // the admitted/releases equations all agree on the inventory
-    // magnitude (a counter-only view is not real inventory).
-    let run = "run-mixed-inventory";
-    let text = [
-        format!(r#"{{"v":1,"run":"{run}","seq":1,"phase":"alloc","req":"kxcipher","drv":"drv","type":0,"mask":0}}"#),
-        format!(r#"{{"v":1,"run":"{run}","seq":1,"phase":"config","op":"setkey","errno":0,"len":16}}"#),
-        format!(r#"{{"v":1,"run":"{run}","seq":1,"phase":"free","final":true}}"#),
-        format!(r#"{{"v":1,"run":"{run}","phase":"done","fixture_result":0,"overflow":0}}"#),
-    ]
-    .join("\n");
-    let truth = parse_transcript(&text, run).expect("mixed transcript parses");
+fn unknown_releases_are_counted_beside_a_known_lifetime() {
+    // Two digests are released that were never seen before, beside one
+    // complete lifetime: the counts agree, and reuse stays exact.
     let f1 = 0xFFFF_8880_0000_1000u64;
     let b1 = f1 + 8;
     let stream = vec![
@@ -503,26 +486,6 @@ fn mixed_inventory_destroys_green_through_production_ingest() {
     assert_eq!(ledger.tfm_stats.releases, 3);
     assert_eq!(ledger.tfm_stats.admitted, 5);
     assert!(core.tfm().reuse_exact(), "inventory keeps exactness");
-    let view = SensorView {
-        completed: &ledger.completed,
-        edge_hits: ledger.edge_hits,
-        decode: ledger.decode,
-        reducer: ledger.reducer,
-        adapter: AdapterStats::default(),
-        kernel_loss: [0; 5],
-        agg_accepted: ledger.edge_hits,
-        retained_dropped: 0,
-        baseline: SensorBaseline::default(),
-        quiet_backlog_bytes: 0,
-        view_valid: true,
-        attached_links: 10,
-        foreign_links: 0,
-        prog_misses: Vec::new(),
-        tfm: ledger.tfm_stats,
-        generations: &ledger.generations,
-        reuse_exact: core.tfm().reuse_exact(),
-    };
-    verdict("reuse-burst", &truth, &view).expect("mixed inventory greens");
 }
 
 #[test]

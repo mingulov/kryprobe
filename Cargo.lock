@@ -227,7 +227,6 @@ dependencies = [
 name = "kryprobe-privilege"
 version = "0.11.0"
 dependencies = [
- "anyhow",
  "goblin",
  "kryprobe-abi",
  "kryprobe-core",
@@ -256,7 +255,6 @@ version = "0.11.0"
 dependencies = [
  "kryprobe-abi",
  "libc",
- "serde_json",
 ]
 
 [[package]]
@@ -540,11 +538,7 @@ name = "xtask"
 version = "0.11.0"
 dependencies = [
  "goblin",
- "kryprobe-core",
- "kryprobe-privilege",
  "kryprobe-testkit",
- "libc",
- "serde_json",
 ]
 
 [[package]]

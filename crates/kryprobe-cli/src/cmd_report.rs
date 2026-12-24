@@ -1266,7 +1266,6 @@ fn finish_report_workload(
         );
         return 3;
     }
-    let t_render = std::time::Instant::now();
     let finished = match finish_workload_report(outcome, opts) {
         Ok(finished) => finished,
         Err(err) => {
@@ -1305,9 +1304,7 @@ fn finish_report_workload(
         }
     };
     let code = workload_exit_code(&finished.report, outcome.interrupted);
-    let code = emit_captured_text(out, &text, code, stdout, stderr);
-    crate::live::emit_stop_line(outcome, t_render, stderr);
-    code
+    emit_captured_text(out, &text, code, stdout, stderr)
 }
 
 /// Finishes a live capture: human tables, the JSON doc, or the
@@ -1497,8 +1494,6 @@ fn write_live_report(
     // terminal too (finding-1 — a failed session exits 3 even with
     // otherwise-clean coverage).
     let code = if live_validated(outcome) { 0 } else { 3 };
-    // R1 stop wall: render + write join the session spans below.
-    let t_render = std::time::Instant::now();
     let text = match format {
         ReportFormat::Human => {
             let fence = outcome.fence.map(crate::live::fence_line);
@@ -1606,9 +1601,7 @@ fn write_live_report(
             }
         }
     };
-    let code = emit_captured_text(out, &text, code, stdout, stderr);
-    crate::live::emit_stop_line(outcome, t_render, stderr);
-    code
+    emit_captured_text(out, &text, code, stdout, stderr)
 }
 
 /// Writes a report to a file, which belongs to the user who called `sudo`.
@@ -2981,11 +2974,6 @@ mod tests {
         assert!(stdout.is_empty(), "file mode prints no stdout");
         let err_text = String::from_utf8(stderr).expect("utf-8");
         assert!(err_text.contains("wrote "), "write receipt");
-        // R1 stop telemetry rides stderr beside the receipt.
-        assert!(
-            err_text.contains("kryprobe: telemetry {\"v\":1,\"stop\":{"),
-            "stop line present: {err_text}"
-        );
         assert_eq!(
             std::fs::read(&file).expect("read out file"),
             render_report_json(&json_fixture())
@@ -3407,42 +3395,25 @@ mod tests {
         assert!(before.is_some(), "empty path has no file name");
     }
 
-    fn assert_synthetic_replaces_existing_file(len: usize) {
+    fn assert_replaces_existing_file(len: usize) {
         let tmp = kryprobe_testkit::TempDir::named("output-name").unwrap();
-        let name = "a".repeat(len - 6) + ".jsonl";
-        let file = tmp.path().join(name);
+        let file = tmp.path().join("a".repeat(len - 6) + ".jsonl");
         // Verify the exact target is a legal, writable name on this filesystem.
         std::fs::write(&file, b"old").expect("test requires legal target basename");
         assert!(preflight_out_writable(&file).is_none());
-        let mut reference = Vec::new();
-        assert_eq!(
-            crate::selftest_synth::run(None, &mut reference, &mut Vec::new()),
-            0
-        );
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = crate::selftest_synth::run(Some(&file), &mut stdout, &mut stderr);
-        let after = std::fs::read(&file).unwrap();
-        if code != 0 {
-            assert_eq!(
-                after, b"old",
-                "old artifact must survive a failed replacement"
-            );
-        }
+        write_str_atomic(&file, "new").expect("a legal name");
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
-        assert!(stdout.is_empty());
-        assert_eq!(code, 0, "valid {len}-byte filename should work for --out");
-        assert_eq!(after, reference);
     }
 
     #[test]
     fn review_output_ordinary_file_control() {
-        assert_synthetic_replaces_existing_file(64);
+        assert_replaces_existing_file(64);
     }
 
     #[test]
     fn review_output_long_legal_basename() {
-        assert_synthetic_replaces_existing_file(250);
+        assert_replaces_existing_file(250);
     }
 
     #[test]
@@ -3479,7 +3450,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn special_file_destinations_refuse_and_stay_in_place() {
-        use std::os::unix::fs::{FileTypeExt, symlink};
+        use std::os::unix::fs::symlink;
         let tmp = kryprobe_testkit::TempDir::named("output-special").unwrap();
         let socket = tmp.path().join("socket");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -3499,16 +3470,6 @@ mod tests {
                 out.display()
             );
         }
-        let mut stderr = Vec::new();
-        let code = crate::selftest_synth::run(Some(&socket), &mut Vec::new(), &mut stderr);
-        assert_eq!(code, 1, "{}", String::from_utf8_lossy(&stderr));
-        assert!(
-            std::fs::symlink_metadata(&socket)
-                .unwrap()
-                .file_type()
-                .is_socket(),
-            "the node survives"
-        );
     }
 
     #[test]

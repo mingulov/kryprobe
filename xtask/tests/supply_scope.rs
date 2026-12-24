@@ -77,21 +77,17 @@ fi
         "deny ran from the workspace root"
     );
     let observed: Vec<_> = lines.map(|f| fs::canonicalize(f).unwrap()).collect();
-    let expected = [
-        "Cargo.lock",
-        "crates/bpf-kcrypto/Cargo.lock",
-        "crates/bpf-spine/Cargo.lock",
-    ]
-    .map(|path| root.join(path).canonicalize().unwrap());
+    let expected = ["Cargo.lock", "crates/bpf-kcrypto/Cargo.lock"]
+        .map(|path| root.join(path).canonicalize().unwrap());
     assert_eq!(observed, expected);
 }
 
 #[test]
-fn supply_reads_the_three_locks_from_root() {
+fn supply_reads_both_locks_from_root() {
     check_scope(".");
 }
 
 #[test]
-fn supply_reads_the_same_three_locks_from_a_member() {
+fn supply_reads_the_same_locks_from_a_member() {
     check_scope("crates/kryprobe-cli");
 }

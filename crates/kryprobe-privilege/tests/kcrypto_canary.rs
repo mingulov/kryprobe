@@ -39,13 +39,11 @@ use kryprobe_privilege::btf_resolve::{
     AttachOutcome, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, CoreFamily,
     KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, RouteResolution, core_symbol_for_program,
     is_aeadlen_twin, kconfig_from_offsets, load_kcrypto_configured, resolve_akcipher_base,
-    resolve_core_func_presence, resolve_func_presence, resolve_hook_coverage,
-    resolve_kcrypto_bringup, resolve_rng_base, resolve_route_btf_ids, resolve_route_func_presence,
-    route_symbol_for_program,
+    resolve_core_func_presence, resolve_hook_coverage, resolve_kcrypto_bringup, resolve_rng_base,
+    resolve_route_btf_ids, resolve_route_func_presence, route_symbol_for_program,
 };
 use kryprobe_privilege::kcrypto_backend::{snapshot_ctx, snapshot_keylen};
 use kryprobe_privilege::mapops::{map_get_next_key, map_lookup_bytes, possible_cpus};
-use kryprobe_privilege::op_coverage::{ISSUE5_COVERAGE, InfeasibleReason, OpCoverageVerdict};
 use kryprobe_testkit::alg_fixture;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -842,51 +840,6 @@ fn route_hooks_validate_clean_on_pinned_kernels() {
     }
 }
 
-/// v0.5.0 Issue 5: the infeasible verdicts' absent FUNCs have no
-/// BTF FUNC on pinned builds (unprivileged live-BTF read). A
-/// present FUNC here means the kernel out-of-lined a surveyed
-/// operation — the verdict must be revisited, never silently
-/// kept. Loud skip off-pinned or when BTF is unreadable.
-#[test]
-fn issue5_absent_funcs_missing_from_live_btf() {
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .expect("issue5 absence pin cannot read kernel release");
-    let admitted = PINNED_ROUTE_RELEASES.iter().any(|prefix| {
-        if prefix.ends_with('.') {
-            release.starts_with(prefix)
-        } else {
-            release.trim() == *prefix
-        }
-    });
-    if !admitted {
-        println!(
-            "SKIP: issue5 absence pin covers {PINNED_ROUTE_RELEASES:?}, host runs {}",
-            release.trim()
-        );
-        return;
-    }
-    if !btf_available() {
-        println!("SKIP: issue5 absence pin needs live BTF, host has none");
-        return;
-    }
-    let mut absent = Vec::new();
-    for verdict in ISSUE5_COVERAGE {
-        let OpCoverageVerdict::Infeasible(route) = verdict else {
-            continue;
-        };
-        absent.extend(route.absent_funcs.iter());
-    }
-    let presence = resolve_func_presence(&absent).expect("presence reads live BTF");
-    for func in absent {
-        assert_eq!(
-            presence.get(func),
-            Some(&false),
-            "infeasible {func} must have no BTF FUNC on {}",
-            release.trim()
-        );
-    }
-}
-
 /// v0.5.0 Issue 5 akcipher reverify (unprivileged live-BTF read):
 /// on a proven build the two sync hooks validate exactly when the
 /// build's pin set lists them (el9 skips both as `Missing` —
@@ -997,7 +950,7 @@ fn rng_reset_hook_reverify_on_pinned() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn configured_entry_writes_kcfg_from_resolver() {
     if !lane_ready("configured_entry_writes_kcfg_from_resolver") {
         return;
@@ -1263,7 +1216,7 @@ fn configured_entry_writes_kcfg_from_resolver() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn canary_kcrypto() {
     // The fixture buffers must carry the needle, or the scan is vacuous
     // (a fixture refactor dropping the markers fails HERE, loudly).
@@ -1383,9 +1336,8 @@ fn canary_kcrypto() {
         // Positive control: the sensor SAW the canary ops (an unconfigured
         // sensor would pass the absence scan trivially — this blocks that).
         // BOUNDED 18..=20 (G9 kworker-miss finding: cbc(aes) is
-        // cryptd-async here and ~1% of kworker completions never reach BPF
-        // — see the kcrypto_driver comment + evidence/review-remain/
-        // g9-kworker-miss/).
+        // cryptd-async here and ~1% of kworker completions never reach BPF:
+        // docs/kcrypto-support.md, "Missed calls on busy CPUs").
         let rows = dump_kagg_rows(&sensor);
         for (op, what) in [(KOP_ENC, "enc"), (KOP_DEC, "dec")] {
             let mut calls = 0u64;
@@ -1496,8 +1448,7 @@ fn canary_kcrypto() {
 }
 
 // ---------------------------------------------------------------------------
-// v0.5.0 Task H2 live legs (all `#[ignore]`d lane bodies, run by the
-// coordinator at integration via `scripts/sudo-lane.sh`; NOT_RUN here).
+// v0.5.0 Task H2 live legs (all `#[ignore]`d, for `scripts/root-tests.py`).
 //
 // (a) Issue-5 live positive controls (task-D-report commands 2-5)
 // with independent counts: akcipher encrypt/decrypt, verify-via-
@@ -1518,18 +1469,6 @@ fn sum_rows(rows: &[Row], fam: u8, op: u8, res: u8, alg: &str) -> VAgg {
         lanes.push(row.val);
     }
     fold_vagg(&lanes)
-}
-
-/// Print the exact lane env-gate marker (sudo_lane.py matches the
-/// complete line; any other skip text fails the body).
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("{}", env_gate_skip_line(test, prereq));
-}
-
-/// The exact marker line (split from the printer so the I-2
-/// no-over-fix test pins the spelling byte-for-byte).
-fn env_gate_skip_line(test: &str, prereq: &str) -> String {
-    format!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md")
 }
 
 /// True when `symbol` has a live attach link on the sensor.
@@ -1603,7 +1542,7 @@ fn h2_keymat(test: &str, prereq: &str) -> Option<H2Keymat> {
             Ok(out) => out,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 println!("h2 oracle: cannot run {prog} (missing tool)");
-                print_env_gate_skip(test, prereq);
+                kryprobe_testkit::skip_needs(test, prereq);
                 return None;
             }
             Err(err) => {
@@ -1664,7 +1603,7 @@ fn h2_keymat(test: &str, prereq: &str) -> Option<H2Keymat> {
 /// session scripts (tier-2 R4 I-2, malfunction-as-skip class).
 /// Every H2 session script types its keyctl stages with sentinels
 /// (`|| exit 14..18`, mirroring the `kcrypto_agg` oracle's 14/15),
-/// and docs/lane-environment.md (`keyutils-working-pkey`) env-skips
+/// and docs/development.md (`keyutils-working-pkey`) env-skips
 /// exactly these host shapes: a missing parser/keyring (padd), FIPS
 /// pkcs1pad refusal (encrypt/sign), kernels without decrypt/verify
 /// wiring. Returns the lane log reason for a recognized code,
@@ -1685,8 +1624,7 @@ fn h2_keyctl_prereq_reason(code: i32) -> Option<&'static str> {
 /// stdout through, `PrereqAbsent` carries the env-gate reason, and
 /// `UnexpectedFailure` carries the raw status text for the loud
 /// lane-FAIL line — a crash/signal/unrecognized exit is NEVER a
-/// skip (the lane FAILs on the `SKIP:` text, never ENV_GATED_SKIP;
-/// see scripts/sudo_lane.py::body_verdict).
+/// skip (`scripts/root-tests.py` refuses every other skip text).
 enum H2KeyctlOutcome {
     Success,
     PrereqAbsent(&'static str),
@@ -1728,7 +1666,7 @@ fn h2_keyctl_session(test: &str, prereq: &str, script: &str, args: &[PathBuf]) -
         Ok(out) => out,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             println!("h2 oracle: cannot run keyctl (missing tool)");
-            print_env_gate_skip(test, prereq);
+            kryprobe_testkit::skip_needs(test, prereq);
             return None;
         }
         Err(err) => {
@@ -1746,7 +1684,7 @@ fn h2_keyctl_session(test: &str, prereq: &str, script: &str, args: &[PathBuf]) -
         H2KeyctlOutcome::Success => Some(stdout),
         H2KeyctlOutcome::PrereqAbsent(reason) => {
             println!("h2 oracle: keyctl session prereq-absent ({reason})");
-            print_env_gate_skip(test, prereq);
+            kryprobe_testkit::skip_needs(test, prereq);
             None
         }
         H2KeyctlOutcome::UnexpectedFailure(status) => {
@@ -1777,14 +1715,6 @@ fn h2_keyctl_outcome_recognized_absent_is_skip_shaped() {
         );
         assert!(h2_keyctl_prereq_reason(code).is_some());
     }
-    // The marker the prereq-absent arm prints is lane-exact.
-    assert_eq!(
-        env_gate_skip_line(
-            "issue5_akcipher_live_encrypt_decrypt",
-            "keyutils-working-pkey"
-        ),
-        "SKIP (env-gated): issue5_akcipher_live_encrypt_decrypt requires keyutils-working-pkey; see docs/lane-environment.md"
-    );
 }
 
 #[test]
@@ -2145,58 +2075,6 @@ fn h2_calls_delta_cancels_ambient_and_detects_shortfall() {
     assert_eq!(calls_delta_where(&short, &before, |_| true), 0);
 }
 
-#[test]
-fn h2_absent_funcs_pinned_exact() {
-    // m-5 closest pin (oracle-shares-table-with-product): a typo in
-    // `absent_funcs` would look up a nonexistent BTF name, read
-    // absent, and pass the resurvey — so the lists are pinned
-    // verbatim here and any spelling change must update both places
-    // under review. The semantic check stays the privileged resurvey
-    // leg (with its hooked-present positive control); see the fix
-    // report for why no unprivileged positive check exists.
-    let mut got: Vec<(&str, Vec<&str>)> = Vec::new();
-    for verdict in ISSUE5_COVERAGE {
-        let OpCoverageVerdict::Infeasible(route) = verdict else {
-            continue;
-        };
-        got.push((route.op, route.absent_funcs.to_vec()));
-    }
-    assert_eq!(
-        got,
-        vec![
-            (
-                "akcipher verify (owner pcspkr module case)",
-                vec![
-                    "crypto_akcipher_verify",
-                    "crypto_akcipher_sync_verify",
-                    "crypto_akcipher_sign",
-                    "crypto_akcipher_sync_sign",
-                ],
-            ),
-            (
-                "akcipher async request path",
-                vec!["crypto_akcipher_encrypt", "crypto_akcipher_decrypt"],
-            ),
-            (
-                "KPP ops (set_secret, generate_public_key, compute_shared_secret)",
-                vec![
-                    "crypto_kpp_set_secret",
-                    "crypto_kpp_generate_public_key",
-                    "crypto_kpp_compute_shared_secret",
-                ],
-            ),
-            (
-                "RNG generate (crypto_rng_generate, crypto_rng_get_bytes)",
-                vec![
-                    "crypto_rng_generate",
-                    "crypto_rng_get_bytes",
-                    "crypto_rng_seed",
-                ],
-            ),
-        ]
-    );
-}
-
 /// H2 suite serialization lock: the H2 live legs assert EXACT
 /// totals on system-wide sensors, so they hold this across their
 /// whole body (bring-up through final dump), making sensor lifetimes
@@ -2246,7 +2124,7 @@ fn h2_bringup(test: &str, symbols: &[&str]) -> Option<ConfiguredKcrypto> {
 /// must observe exactly one `(akcipher,encrypt,ok)` + one
 /// `(akcipher,decrypt,ok)` row for `pkcs1pad(rsa)`.
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn issue5_akcipher_live_encrypt_decrypt() {
     const TEST: &str = "issue5_akcipher_live_encrypt_decrypt";
     let _guard = h2_suite_guard();
@@ -2328,7 +2206,7 @@ fn issue5_akcipher_live_encrypt_decrypt() {
 /// (extra rows, wrong-alg rows) contradicts the dispatch model and
 /// fails.
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn issue5_akcipher_verify_via_decrypt() {
     const TEST: &str = "issue5_akcipher_verify_via_decrypt";
     let _guard = h2_suite_guard();
@@ -2425,7 +2303,7 @@ fn issue5_akcipher_verify_via_decrypt() {
 /// (FAIL — product and oracle must agree). Refuses to touch a
 /// foreign `pcspkr` module and removes only what it loaded.
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn issue5_pcspkr_module_case() {
     const TEST: &str = "issue5_pcspkr_module_case";
     let _guard = h2_suite_guard();
@@ -2434,7 +2312,7 @@ fn issue5_pcspkr_module_case() {
         Ok(path) if std::fs::metadata(&path).is_ok() => path,
         _ => {
             println!("h2 oracle: KRYPROBE_PCSPKR_KO unset or unreadable (owner-supplied object)");
-            print_env_gate_skip(TEST, PREREQ);
+            kryprobe_testkit::skip_needs(TEST, PREREQ);
             return;
         }
     };
@@ -2552,7 +2430,7 @@ fn issue5_pcspkr_module_case() {
 /// seed (proving traversal via the +1 row) and a zero-occurrence
 /// byte-scan of all dumps.
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn issue5_rng_reset_live() {
     const TEST: &str = "issue5_rng_reset_live";
     let _guard = h2_suite_guard();
@@ -2566,7 +2444,7 @@ fn issue5_rng_reset_live() {
         Ok(tfm) => tfm,
         Err((stage, errno)) => {
             println!("h2 oracle: AF_ALG rng/stdrng unavailable ({stage} errno={errno})");
-            print_env_gate_skip(TEST, PREREQ);
+            kryprobe_testkit::skip_needs(TEST, PREREQ);
             return;
         }
     };
@@ -2587,7 +2465,7 @@ fn issue5_rng_reset_live() {
         Ok(op) => op,
         Err((stage, errno)) => {
             println!("h2 oracle: rng accept failed ({stage} errno={errno})");
-            print_env_gate_skip(TEST, PREREQ);
+            kryprobe_testkit::skip_needs(TEST, PREREQ);
             return;
         }
     };
@@ -2668,78 +2546,6 @@ fn issue5_rng_reset_live() {
     );
 }
 
-/// Issue-5 live resurvey: re-verify every documented-infeasible
-/// route against LIVE BTF (KPP ops, RNG generate, akcipher async +
-/// verify absence) and every hooked route's symbol presence. Prints
-/// the typed coverage verdict per route — never silent. Any drift
-/// (an absent FUNC appears, a hooked symbol vanishes) contradicts
-/// the survey and fails.
-#[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
-fn issue5_infeasible_routes_resurvey_live() {
-    const TEST: &str = "issue5_infeasible_routes_resurvey_live";
-    if !btf_available() {
-        println!("SKIP: {TEST} requires /sys/kernel/btf/vmlinux");
-        return;
-    }
-    let mut absent = Vec::new();
-    let mut hooked = Vec::new();
-    for verdict in ISSUE5_COVERAGE {
-        match verdict {
-            OpCoverageVerdict::Infeasible(route) => absent.extend(route.absent_funcs.iter()),
-            OpCoverageVerdict::Hooked(route) => hooked.push(route.symbol),
-        }
-    }
-    let presence = resolve_func_presence(&absent).expect("presence reads live BTF");
-    for func in &absent {
-        assert_eq!(
-            presence.get(*func),
-            Some(&false),
-            "infeasible {func} gained a BTF FUNC on live BTF (survey drift — re-run the Issue-5 hook bar)"
-        );
-    }
-    let hooked_presence = resolve_func_presence(&hooked).expect("presence reads live BTF");
-    for func in &hooked {
-        assert_eq!(
-            hooked_presence.get(*func),
-            Some(&true),
-            "hooked {func} vanished from live BTF (survey drift — the hook cannot attach)"
-        );
-    }
-    for verdict in ISSUE5_COVERAGE {
-        match verdict {
-            OpCoverageVerdict::Hooked(route) => {
-                println!(
-                    "COVERAGE: {} => HOOKED (symbol={} program={} family={} op={}) [{}]",
-                    route.symbol,
-                    route.symbol,
-                    route.program,
-                    route.family,
-                    route.op,
-                    route.doc_anchor
-                );
-            }
-            OpCoverageVerdict::Infeasible(route) => {
-                let reason = match &route.reason {
-                    InfeasibleReason::NoOutOfLineBoundary { detail } => {
-                        format!("NoOutOfLineBoundary: {detail}")
-                    }
-                    InfeasibleReason::ProviderOnlyDispatch { detail } => {
-                        format!("ProviderOnlyDispatch: {detail}")
-                    }
-                };
-                println!(
-                    "COVERAGE: {} => INFEASIBLE ({reason}) covered_via={:?} [{}]",
-                    route.op, route.covered_via, route.doc_anchor
-                );
-            }
-        }
-    }
-    println!(
-        "Unsupported Issue-5 routes produce typed coverage verdicts + documentation, never silent absence."
-    );
-}
-
 /// 32B AAD marker (NEEDLE-prefixed associated data for the gap-4b
 /// AAD leg — the kernel AEAD path must traverse it, the dumps must
 /// never contain it).
@@ -2753,7 +2559,7 @@ const H2_CANARY_AAD: &[u8; 32] = b"KPROBE-CANARY-AD-BUFFER-01234567";
 /// traversed the kernel path under observation) and per-marker
 /// zero-occurrence scans of every dump.
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn canary_kcrypto_extended_markers() {
     const TEST: &str = "canary_kcrypto_extended_markers";
     const AEAD_PREREQ: &str = "afalg-aead-gcm";
@@ -2779,7 +2585,7 @@ fn canary_kcrypto_extended_markers() {
         && alg_fixture::aead_alg_available("gcm(aes)");
     if !aead_usable {
         println!("h2 AAD leg: AEAD hooks unusable or gcm(aes) unavailable");
-        print_env_gate_skip(TEST, AEAD_PREREQ);
+        kryprobe_testkit::skip_needs(TEST, AEAD_PREREQ);
         return;
     }
     let hash_usable = [
@@ -2791,7 +2597,7 @@ fn canary_kcrypto_extended_markers() {
     .any(|symbol| coverage.core.ids.contains_key(*symbol) && symbol_attached(&sensor, symbol));
     if !hash_usable {
         println!("h2 digest leg: no digest-path hook usable");
-        print_env_gate_skip(TEST, HASH_PREREQ);
+        kryprobe_testkit::skip_needs(TEST, HASH_PREREQ);
         return;
     }
     // m-2 pre-leg snapshot: the positive controls below assert
@@ -2802,7 +2608,7 @@ fn canary_kcrypto_extended_markers() {
         Ok(tfm) => tfm,
         Err((stage, errno)) => {
             println!("h2 AAD leg: AEAD bind failed ({stage} errno={errno})");
-            print_env_gate_skip(TEST, AEAD_PREREQ);
+            kryprobe_testkit::skip_needs(TEST, AEAD_PREREQ);
             return;
         }
     };
@@ -2818,7 +2624,7 @@ fn canary_kcrypto_extended_markers() {
     };
     if keyed != 0 {
         println!("h2 AAD leg: AEAD setkey failed errno={}", h2_errno());
-        print_env_gate_skip(TEST, AEAD_PREREQ);
+        kryprobe_testkit::skip_needs(TEST, AEAD_PREREQ);
         return;
     }
     // Authsize 16 via the kernel quirk (null value, optlen carries it).
@@ -2834,14 +2640,14 @@ fn canary_kcrypto_extended_markers() {
     };
     if authed != 0 {
         println!("h2 AAD leg: AEAD authsize failed errno={}", h2_errno());
-        print_env_gate_skip(TEST, AEAD_PREREQ);
+        kryprobe_testkit::skip_needs(TEST, AEAD_PREREQ);
         return;
     }
     let op = match h2_op_socket(&tfm) {
         Ok(op) => op,
         Err((stage, errno)) => {
             println!("h2 AAD leg: AEAD accept failed ({stage} errno={errno})");
-            print_env_gate_skip(TEST, AEAD_PREREQ);
+            kryprobe_testkit::skip_needs(TEST, AEAD_PREREQ);
             return;
         }
     };
@@ -2861,7 +2667,7 @@ fn canary_kcrypto_extended_markers() {
         // op and tfm fds) means nonzero-AAD AF_ALG traffic is
         // unavailable — the AAD leg is inapplicable, skip loud.
         println!("h2 AAD leg: AEAD assoclen failed errno={}", h2_errno());
-        print_env_gate_skip(TEST, AEAD_PREREQ);
+        kryprobe_testkit::skip_needs(TEST, AEAD_PREREQ);
         return;
     }
     let mut iv12 = [0u8; 12];
@@ -2890,7 +2696,7 @@ fn canary_kcrypto_extended_markers() {
         Ok(htfm) => htfm,
         Err((stage, errno)) => {
             println!("h2 digest leg: hash bind failed ({stage} errno={errno})");
-            print_env_gate_skip(TEST, HASH_PREREQ);
+            kryprobe_testkit::skip_needs(TEST, HASH_PREREQ);
             return;
         }
     };
@@ -2898,7 +2704,7 @@ fn canary_kcrypto_extended_markers() {
         Ok(hop) => hop,
         Err((stage, errno)) => {
             println!("h2 digest leg: hash accept failed ({stage} errno={errno})");
-            print_env_gate_skip(TEST, HASH_PREREQ);
+            kryprobe_testkit::skip_needs(TEST, HASH_PREREQ);
             return;
         }
     };
@@ -2950,7 +2756,7 @@ fn canary_kcrypto_extended_markers() {
                 println!(
                     "h2 RNG-output leg: AF_ALG rng/stdrng unavailable ({stage} errno={errno})"
                 );
-                print_env_gate_skip(TEST, RNG_PREREQ);
+                kryprobe_testkit::skip_needs(TEST, RNG_PREREQ);
                 return;
             }
         };
@@ -2958,7 +2764,7 @@ fn canary_kcrypto_extended_markers() {
             Ok(rop) => rop,
             Err((stage, errno)) => {
                 println!("h2 RNG-output leg: rng accept failed ({stage} errno={errno})");
-                print_env_gate_skip(TEST, RNG_PREREQ);
+                kryprobe_testkit::skip_needs(TEST, RNG_PREREQ);
                 return;
             }
         };

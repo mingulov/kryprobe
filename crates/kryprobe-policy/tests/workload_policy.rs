@@ -206,8 +206,8 @@ fn declared_source_allows_complete_empty_scoped_capture() {
 #[test]
 fn declared_scoped_source_refuses_contradictory_observation_backends() {
     let mut obs = agg_obs(1, "cbc(aes)", "aesni", "ok");
-    obs.backend = BackendId::Synthetic;
-    obs.native_result = NativeResult::Synthetic { code: 0 };
+    obs.backend = BackendId::OpenSsl;
+    obs.native_result = NativeResult::OpenSsl { code: 0 };
     let rows = [row(20, 43812, WorkloadIdentity::none(), unresolved(), &obs)];
     let selector = WorkloadSelector::cgroup(43812).expect("cgroup selector");
     let verdict = kryprobe_policy::workload::evaluate_scoped_for_source(
@@ -229,8 +229,8 @@ fn declared_scoped_source_refuses_contradictory_observation_backends() {
 fn declared_scoped_violation_survives_foreign_observations() {
     let kernel = agg_obs(1, "md5", "md5-generic", "ok");
     let mut foreign = agg_obs(2, "md5", "other", "ok");
-    foreign.backend = BackendId::Synthetic;
-    foreign.native_result = NativeResult::Synthetic { code: 0 };
+    foreign.backend = BackendId::OpenSsl;
+    foreign.native_result = NativeResult::OpenSsl { code: 0 };
     let rows = [
         row(10, 43812, WorkloadIdentity::none(), unresolved(), &foreign),
         row(20, 43812, WorkloadIdentity::none(), unresolved(), &kernel),

@@ -63,15 +63,7 @@
 //! evidence under test) and every leg prints exactly one `P2W`
 //! summary line.
 //!
-//! Lane discipline (same as P2A/P2BC/P2D): run under sudo holding
-//! BOTH lane locks — one invocation per leg, locks held only
-//! around the invocation:
-//!
-//! ```sh
-//! WS=/home/user/src/m/kryprobe-ws/.worktrees/kcrypto-v050-p2w
-//! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E <path of p2w_report, printed by cargo test --no-run> p2w_gated_full_batch --exact --nocapture --ignored'"
-//! ```
+//! `scripts/root-tests.py` runs the legs that need root.
 //!
 //! Env: `P2W_OUT` (report dir, default
 //! `evidence/kcrypto-v050-p2w/runs` under the worktree — legs also
@@ -94,14 +86,6 @@ use std::time::{Duration, Instant};
 fn is_root() -> bool {
     // SAFETY: idempotent getter.
     unsafe { libc::geteuid() == 0 }
-}
-
-/// Print the exact lane env-gate marker (sudo_lane.py matches the
-/// complete line; any other skip text fails the body). Mirrors
-/// `canary_gate.rs` / `p2bc_session.rs` / `p2d_live.rs`
-/// byte-for-byte.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
 }
 
 fn lane_ready(name: &str) -> bool {
@@ -127,7 +111,7 @@ fn digest_hook_present(test: &str) -> bool {
     if coverage.core.ids.contains_key("crypto_ahash_digest") {
         return true;
     }
-    print_env_gate_skip(test, "validated-digest-hook");
+    kryprobe_testkit::skip_needs(test, "validated-digest-hook");
     false
 }
 
@@ -138,7 +122,7 @@ fn leg_ready(name: &str) -> bool {
         return false;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return false;
     }
     true
@@ -1010,7 +994,7 @@ fn check_digest_keys_joined(
 fn p2w_oracle_join_verdicts() {
     let name = "p2w_oracle_join_verdicts";
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     let stamps_dir = create_stamps_dir("pin-stamps");
@@ -2427,7 +2411,7 @@ fn assert_json_exit_matches_verdict(code: i32, doc: &serde_json::Value, what: &s
 /// raw/rendered pair links by session id with latest-wins-consistent
 /// digest keys, and the exit matches the rendered verdict.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_full_batch() {
     let name = "p2w_gated_full_batch";
     if !leg_ready(name) {
@@ -2645,7 +2629,7 @@ fn human_latest_calls(human: &str, tgid: u32) -> Result<BTreeMap<u64, u64>, Stri
 /// raw v1 keeps every pre-filter row, and the scope/readiness
 /// lines render with the exit matching the trailer.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_exclude_selftest() {
     let name = "p2w_gated_exclude_selftest";
     if !leg_ready(name) {
@@ -2829,7 +2813,7 @@ fn p2w_gated_exclude_selftest() {
 /// counted row survives the split), and the exit stays 3 with a
 /// complete window.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_workload() {
     let name = "p2w_gated_workload";
     if !leg_ready(name) {
@@ -3066,7 +3050,7 @@ fn gate_time_attempt(
 /// can only mask stimulus timing, never a product defect — any
 /// other shape fails immediately, and exhaustion fails loud.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_sigint_gate_time() {
     let name = "p2w_gated_sigint_gate_time";
     if !leg_ready(name) {
@@ -3147,7 +3131,7 @@ fn p2w_gated_sigint_gate_time() {
 /// with `sigint`, the JSON names the cut, and `live_since` stays
 /// present (declared live is not a refusal).
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_sigint_post_live() {
     let name = "p2w_gated_sigint_post_live";
     if !leg_ready(name) {
@@ -3237,7 +3221,7 @@ fn p2w_gated_sigint_post_live() {
 /// an in-process skcipher thread (the P2BC precedent) refuses R5b
 /// deterministically. The capture itself is a real lane capture.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_gated_refusal() {
     let name = "p2w_gated_refusal";
     if !leg_ready(name) {
@@ -3343,7 +3327,7 @@ fn p2w_gated_refusal() {
 /// exit 2 without capturing: bare `--exclude-selftest`, the gate
 /// with request-lifecycle, and the gate with legacy jsonl.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2w_ungated_control() {
     let name = "p2w_ungated_control";
     if !leg_ready(name) {

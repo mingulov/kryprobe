@@ -6,7 +6,7 @@ set -eu
 old=${1:?usage: new-version.sh OLD NEW} new=${2:?usage: new-version.sh OLD NEW}
 cd "$(dirname "$0")/.."
 pattern=$(printf %s "$old" | sed 's/\./\\./g')
-for file in Cargo.toml crates/bpf-kcrypto/Cargo.toml crates/bpf-spine/Cargo.toml \
+for file in Cargo.toml crates/bpf-kcrypto/Cargo.toml \
     crates/kryprobe-bpf-shared/Cargo.toml crates/kryprobe-cli/tests/cli_e2e.rs \
     crates/kryprobe-cli/tests/goldens/lifecycle_session.jsonl docs/kcrypto-quickstart.md \
     packaging/release/qualify-native.sh ROADMAP.md; do
@@ -14,9 +14,9 @@ for file in Cargo.toml crates/bpf-kcrypto/Cargo.toml crates/bpf-spine/Cargo.toml
     sed -i "s/$pattern/$new/g" "$file"
 done
 # Only the packages of this project, whatever their version was.
-for lock in Cargo.lock crates/bpf-kcrypto/Cargo.lock crates/bpf-spine/Cargo.lock \
+for lock in Cargo.lock crates/bpf-kcrypto/Cargo.lock \
     crates/kryprobe-bpf-shared/Cargo.lock; do
-    sed -i "/^name = \"\(kryprobe\|xtask\|bpf-kcrypto\|bpf-spine\)/{n;s/\"$pattern\"/\"$new\"/}" "$lock"
+    sed -i "/^name = \"\(kryprobe\|xtask\|bpf-kcrypto\)/{n;s/\"$pattern\"/\"$new\"/}" "$lock"
 done
 [ -e "docs/releases/v$new.md" ] || echo "to write: docs/releases/v$new.md"
 grep -q "^## $new " CHANGELOG.md || echo "to write: CHANGELOG.md"

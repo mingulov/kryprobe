@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `library-counts`: one window of kernel library function entries.
-use kryprobe_privilege::library_counts::{CountSeconds, LibrarySet};
-use kryprobe_privilege::{LocalPrivilegedAuthority, host};
+use kryprobe_privilege::host;
+use kryprobe_privilege::library_counts::{CountSeconds, LibrarySet, start_library_counts};
 use serde_json::Value;
 use std::{
     fmt::Write as _,
@@ -23,7 +23,7 @@ pub(crate) fn run(
         let _ = writeln!(err, "library-counts: could not install stop handler");
         return 4;
     }
-    let window = LocalPrivilegedAuthority.start_library_counts(set, seconds);
+    let window = start_library_counts(set, seconds);
     let attached = window.attached();
     if attached > 0 {
         if writeln!(

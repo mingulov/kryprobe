@@ -4,15 +4,14 @@
 //! Unprivileged codec tests (constructors, `parse_snapshot_row`,
 //! `raw_event_for_*` + `split_header` roundtrip, `shared_losses` ctor)
 //! run everywhere. The two privileged tests (`compat_*`, `snapshot_*`)
-//! are `#[ignore]`d lane-style tests that return early (honest skip)
+//! are `#[ignore]`d tests that return early (honest skip)
 //! when not root or when BTF is missing (`kcrypto_agg` idiom); they
 //! bring up the K1 configured sensor, drive `alg_fixture` traffic, and
 //! prove byte-exactness against fixture truth (P4) plus ring-drain
 //! compatibility against the K1 direct-mmap twin.
 //!
 //! Privileged tests hold the suite lock (sensors are system-wide; the
-//! lock makes sensor lifetimes disjoint) and run under the workspace
-//! BPF-lane lock. Alg choices vs the K1 suites (`cbc(aes)`, `gcm(aes)`,
+//! lock makes sensor lifetimes disjoint). Alg choices vs the K1 suites (`cbc(aes)`, `gcm(aes)`,
 //! `sha256`, `ctr(aes)`): compat uses `ecb(aes)` (distinct); the
 //! exactness test reuses `cbc(aes)`/`gcm(aes)` (the only sane AEAD on
 //! this host is `gcm(aes)`) with `sha512` for hash. Cross-binary alg
@@ -811,7 +810,7 @@ fn sum_rows(rows: &[SnapRow], fam: u8, op: u8, res: u8, alg: &str) -> VAgg {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn compat_ring_matches_canary_twin() {
     let _guard = suite_guard();
     if !lane_ready("compat_ring_matches_canary_twin") {
@@ -895,7 +894,7 @@ fn compat_ring_matches_canary_twin() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn session_drain_serves_many_windows_with_one_spawn() {
     // 2B-C1: one session drain serves every tick window — no per-tick
     // spawn/stop (thread + ~2MB mmap + epoll + 10ms quantum per tick).
@@ -955,7 +954,7 @@ fn session_drain_serves_many_windows_with_one_spawn() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn snapshot_byte_exactness_against_fixture() {
     let _guard = suite_guard();
     if !lane_ready("snapshot_byte_exactness_against_fixture") {
@@ -1078,9 +1077,8 @@ fn snapshot_byte_exactness_against_fixture() {
     }
     // P4 skcipher exactness (fixture truth vs sensor delta). BOUNDED
     // 18..=20, not exact (G9 kworker-miss finding: cbc(aes) is
-    // cryptd-async here and ~1% of kworker completions never reach BPF
-    // — see the kcrypto_driver comment + evidence/review-remain/
-    // g9-kworker-miss/). Shape stays exact; sync families below stay
+    // cryptd-async here and ~1% of kworker completions never reach BPF:
+    // docs/kcrypto-support.md, "Missed calls on busy CPUs"). Shape stays exact; sync families below stay
     // fully exact.
     let enc = sum_rows(&rows, KFAM_SK, KOP_ENC, KRES_OK, "cbc(aes)");
     assert!(
@@ -1405,7 +1403,7 @@ fn ktot_slot_count_pinned() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn captured_row_matches_canonical_layout() {
     // 3A-H-T4: the canonical hand-rolled vectors are validated
     // against live sensor bytes — length, version/kind, name
@@ -1467,7 +1465,7 @@ fn captured_row_matches_canonical_layout() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn drain_start_stop_cycle_leaks_nothing() {
     // M-T4: a full spawn → barrier → snapshot → stop cycle joins its
     // worker (one spawn accounted) and leaves no epoll instance or fd

@@ -3,13 +3,10 @@
 
 use kryprobe_privilege::{ProbeOutcome, run_probe_matrix};
 
-const EXPECTED: [&str; 15] = [
+const EXPECTED: [&str; 12] = [
     "kernel_release",
     "bpf_syscall",
     "map_create",
-    "prog_load_minimal",
-    "uprobe_multi_link_self",
-    "attach_cookies",
     "ringbuf_create",
     "btf_present",
     "fsession_capable",
@@ -24,7 +21,7 @@ const EXPECTED: [&str; 15] = [
 #[test]
 fn probe_degrades_honestly() {
     let matrix = run_probe_matrix();
-    assert_eq!(matrix.rows.len(), 15, "matrix must have exactly 15 rows");
+    assert_eq!(matrix.rows.len(), EXPECTED.len());
     for (row, want) in matrix.rows.iter().zip(EXPECTED) {
         assert_eq!(row.name, want, "row order drifted");
         match &row.outcome {

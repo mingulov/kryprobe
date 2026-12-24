@@ -10,15 +10,12 @@
 
 use crate::probe::bpf_sys::{
     BPF_PROG_LOAD, BPF_PROG_TYPE_KPROBE, BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, BPF_TRACE_FEXIT,
-    BPF_TRACE_FSESSION, BPF_TRACE_UPROBE_MULTI, bpf,
+    BPF_TRACE_FSESSION, bpf,
 };
 use core::ffi::{c_long, c_void};
 use std::os::fd::RawFd;
 
-/// Verifier log verbosity (2 = verbose).
-const LOG_LEVEL: u32 = 2;
-
-/// Verifier log verbosity for kcrypto loads (1 = errors + stats).
+/// How much the verifier says (1: errors and statistics).
 ///
 /// The 9 kcrypto programs are loop-bearing (~600 insns each: key
 /// zero/hash/name-scan loops), and their level-2 verbose log exceeds
@@ -27,9 +24,8 @@ const LOG_LEVEL: u32 = 2;
 /// (the verbose log must be complete to be useful). Level 1 keeps the
 /// error + verdict lines the `LoadFailed` tail needs while bounding the
 /// volume to ~100 bytes on success
-/// (`evidence/k1-2/step3-enospc-rootcause.txt`). The loop-free spine
-/// keeps level 2 (frozen behavior).
-const KCRYPTO_LOG_LEVEL: u32 = 1;
+/// (`evidence/k1-2/step3-enospc-rootcause.txt`).
+const LOG_LEVEL: u32 = 1;
 
 /// `BPF_PROG_LOAD` attr through `expected_attach_type` (72 bytes, UAPI order).
 #[repr(C)]
@@ -144,7 +140,7 @@ pub(crate) struct ProgSpec<'a> {
     pub(crate) attach_union: u32,
 }
 
-/// Plain 72-byte spine attr .
+/// The 72-byte attr of a program of the kprobe kind.
 pub(crate) fn plain_prog_attr(spec: &ProgSpec<'_>) -> ProgLoadAttr {
     ProgLoadAttr {
         prog_type: spec.prog_type,
@@ -192,43 +188,11 @@ pub(crate) fn plain_fexit_attr(spec: &ProgSpec<'_>) -> FexitProgAttr {
 
 /// The three log fields of a load. An empty `log` asks for none; the kernel
 /// refuses a level without a buffer.
-fn log_request(log: &mut [u8], level: u32) -> (u32, u64, u32) {
+fn log_request(log: &mut [u8]) -> (u32, u64, u32) {
     if log.is_empty() {
         (0, 0, 0)
     } else {
-        (level, log.as_mut_ptr() as u64, log.len() as u32)
-    }
-}
-
-/// Raw `BPF_PROG_LOAD`; `log` receives the verifier log. Returns fd or -1.
-///
-/// Crate-private: reached only via the load facet's instantiate path.
-pub(crate) fn prog_load_raw(
-    name: &str,
-    insn_bytes: &[u8],
-    insn_cnt: u32,
-    log: &mut [u8],
-) -> c_long {
-    let (log_level, log_ptr, log_len) = log_request(log, LOG_LEVEL);
-    // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
-    unsafe {
-        let mut attr = plain_prog_attr(&ProgSpec {
-            prog_type: BPF_PROG_TYPE_KPROBE,
-            name,
-            insns_ptr: insn_bytes.as_ptr() as u64,
-            insn_cnt,
-            log_level,
-            log_ptr,
-            log_len,
-            expected_attach_type: BPF_TRACE_UPROBE_MULTI,
-            attach_btf_id: 0,
-            attach_union: 0,
-        });
-        bpf(
-            BPF_PROG_LOAD,
-            (&raw mut attr).cast::<c_void>(),
-            size_of::<ProgLoadAttr>() as u32,
-        )
+        (LOG_LEVEL, log.as_mut_ptr() as u64, log.len() as u32)
     }
 }
 
@@ -242,7 +206,7 @@ pub(crate) fn prog_load_kprobe_raw(
     attach_type: u32,
     log: &mut [u8],
 ) -> c_long {
-    let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
+    let (log_level, log_ptr, log_len) = log_request(log);
     let mut attr = plain_prog_attr(&ProgSpec {
         prog_type: BPF_PROG_TYPE_KPROBE,
         name,
@@ -281,7 +245,7 @@ pub(crate) fn prog_load_fexit_raw(
     attach_btf_obj_fd: RawFd,
     log: &mut [u8],
 ) -> c_long {
-    let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
+    let (log_level, log_ptr, log_len) = log_request(log);
     // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
     unsafe {
         let mut attr = plain_fexit_attr(&ProgSpec {
@@ -319,7 +283,7 @@ pub(crate) fn prog_load_fentry_raw(
     attach_btf_obj_fd: RawFd,
     log: &mut [u8],
 ) -> c_long {
-    let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
+    let (log_level, log_ptr, log_len) = log_request(log);
     // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
     unsafe {
         let mut attr = plain_fexit_attr(&ProgSpec {
@@ -355,7 +319,7 @@ pub(crate) fn prog_load_fsession_raw(
     attach_btf_id: u32,
     log: &mut [u8],
 ) -> c_long {
-    let (log_level, log_ptr, log_len) = log_request(log, KCRYPTO_LOG_LEVEL);
+    let (log_level, log_ptr, log_len) = log_request(log);
     // SAFETY: attr + pointees (insns, license, log) outlive the syscall.
     unsafe {
         let mut attr = plain_fexit_attr(&ProgSpec {
@@ -386,7 +350,7 @@ mod tests {
     /// proves fd placement (never dereferenced, never closed).
     const FAKE_FD: RawFd = 123_456_789;
 
-    fn spine_spec() -> ProgSpec<'static> {
+    fn kprobe_spec() -> ProgSpec<'static> {
         ProgSpec {
             prog_type: BPF_PROG_TYPE_KPROBE,
             name: "entry",
@@ -395,7 +359,7 @@ mod tests {
             log_level: LOG_LEVEL,
             log_ptr: 0x2000,
             log_len: 1024,
-            expected_attach_type: BPF_TRACE_UPROBE_MULTI,
+            expected_attach_type: BPF_TRACE_FEXIT,
             attach_btf_id: 0,
             attach_union: 0,
         }
@@ -407,7 +371,7 @@ mod tests {
             name: "fexit_crypto",
             insns_ptr: 0x3000,
             insn_cnt: 600,
-            log_level: KCRYPTO_LOG_LEVEL,
+            log_level: LOG_LEVEL,
             log_ptr: 0x4000,
             log_len: 2048,
             expected_attach_type: BPF_TRACE_FEXIT,
@@ -418,10 +382,10 @@ mod tests {
 
     #[test]
     fn a_load_without_a_buffer_asks_for_no_log() {
-        assert_eq!(log_request(&mut [], KCRYPTO_LOG_LEVEL), (0, 0, 0));
+        assert_eq!(log_request(&mut []), (0, 0, 0));
         let mut log = [0u8; 8];
         let at = log.as_mut_ptr() as u64;
-        assert_eq!(log_request(&mut log, LOG_LEVEL), (LOG_LEVEL, at, 8));
+        assert_eq!(log_request(&mut log), (1, at, 8));
     }
 
     #[test]
@@ -432,10 +396,8 @@ mod tests {
     }
 
     #[test]
-    fn plain_spine_attr_is_todays_72_bytes() {
-        // The spine `None` path: frozen bytes (flags 0, uprobe-multi
-        // attach, level-2 log) — any drift breaks privileged loads.
-        let spec = spine_spec();
+    fn plain_kprobe_attr_is_todays_72_bytes() {
+        let spec = kprobe_spec();
         let attr = plain_prog_attr(&spec);
         assert_eq!(attr.prog_type, BPF_PROG_TYPE_KPROBE);
         assert_eq!(attr.insn_cnt, 7);
@@ -446,7 +408,7 @@ mod tests {
         assert_eq!(attr.prog_flags, 0);
         assert_eq!(&attr.prog_name[..5], b"entry");
         assert_eq!(attr.prog_name[5], 0);
-        assert_eq!(attr.expected_attach_type, BPF_TRACE_UPROBE_MULTI);
+        assert_eq!(attr.expected_attach_type, BPF_TRACE_FEXIT);
         assert_eq!(size_of::<ProgLoadAttr>(), 72);
     }
 
@@ -456,7 +418,7 @@ mod tests {
             name: "fsession_crypto",
             insns_ptr: 0x5000,
             insn_cnt: 100,
-            log_level: KCRYPTO_LOG_LEVEL,
+            log_level: LOG_LEVEL,
             log_ptr: 0x6000,
             log_len: 2048,
             expected_attach_type: BPF_TRACE_FSESSION,
@@ -490,7 +452,7 @@ mod tests {
         assert_ne!(attr.expected_attach_type, BPF_TRACE_FENTRY);
         assert_ne!(attr.expected_attach_type, BPF_TRACE_FEXIT);
         assert_eq!(attr.prog_flags, 0);
-        assert_eq!(attr.log_level, KCRYPTO_LOG_LEVEL);
+        assert_eq!(attr.log_level, LOG_LEVEL);
         assert_eq!(size_of::<FexitProgAttr>(), 120);
     }
 
@@ -519,7 +481,7 @@ mod tests {
         assert_eq!(attr.attach_btf_id, 4242);
         assert_eq!(attr.expected_attach_type, BPF_TRACE_FEXIT);
         assert_eq!(attr.prog_flags, 0);
-        assert_eq!(attr.log_level, KCRYPTO_LOG_LEVEL);
+        assert_eq!(attr.log_level, LOG_LEVEL);
         assert_eq!(size_of::<FexitProgAttr>(), 120);
     }
 }

@@ -61,7 +61,7 @@ fn migration_phase_maps_at_ids(
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn same_process_cgroup_migration_splits_counts() {
     if !is_root_with_btf() {
         println!("SKIP: needs root + BTF (privileged exactness lane)");
@@ -895,7 +895,7 @@ fn our_ctx_rows(
 /// our rows byte-identical (refused entrants touch nothing — not even
 /// `KTOT`). Privileged: needs the true object; SKIPs otherwise.
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn fence_close_freezes_our_ctx_rows() {
     use kryprobe_privilege::kcrypto_fence::close_kernel_fence;
 
@@ -1288,7 +1288,7 @@ fn capacity_control_keys_per_child(test: &str) -> Option<u64> {
 /// (fewer attempts than asserted), never silently. Privileged: needs
 /// the true object; SKIPs otherwise.
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn ctx_map_full_refuse_new_is_exact() {
     use kryprobe_privilege::kcrypto_backend::{
         join_agg_miss_deltas, miss_sections_for_object, snapshot_agg_misses, snapshot_ctx,
@@ -1415,9 +1415,9 @@ fn ctx_map_full_refuse_new_is_exact() {
 /// Fenced (`Quiescent` receipt) and terminal-read. Privileged:
 /// needs root + BTF + the true object; lane-ignored.
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn ctx_first_over_capacity_is_exact() {
-    use kryprobe_privilege::kcrypto_backend::{snapshot_ctx, snapshot_ctx_terminal};
+    use kryprobe_privilege::kcrypto_backend::snapshot_ctx;
     use kryprobe_privilege::kcrypto_fence::close_kernel_fence;
 
     if !is_root_with_btf() {
@@ -1492,12 +1492,11 @@ fn ctx_first_over_capacity_is_exact() {
         close.is_quiescent_receipt(),
         "fence drains to Quiescent, got {close:?}"
     );
-    let terminal = snapshot_ctx_terminal(&sensor);
-    let rows = terminal.rows.expect("rows Some");
-    let present = terminal.present_calls.expect("present Some");
-    let system = terminal.system_calls.expect("system Some");
-    let unknown = terminal.unknown_calls.expect("unknown Some");
-    let drops = terminal.drops.expect("drops Some");
+    let (live_rows, drops) = snapshot_ctx(&sensor).expect("contexts after the fence");
+    let rows = live_rows.len();
+    let present: u64 = live_rows.iter().map(|row| row.val.calls).sum();
+    let snap = kryprobe_privilege::kcrypto_snapshot::snapshot_rows(&sensor).expect("totals");
+    let system = decode_ktot(&snap).expect("total of the system");
     // Ambient gate FIRST: system counts every observation on the
     // machine — exactly our attempts, or the equality is unevaluable
     // (fail loud, re-run quiet).
@@ -1511,9 +1510,7 @@ fn ctx_first_over_capacity_is_exact() {
         drops, OVER,
         "first refusal at context 1025: drops == {OVER}"
     );
-    assert_eq!(unknown, OVER, "unknown == drops == {OVER}");
     // Every admitted kid context attempted exactly once.
-    let (live_rows, _) = snapshot_ctx(&sensor).expect("post-fence snapshot");
     let mut admitted = 0u64;
     for row in &live_rows {
         if kid_tgids.contains(&row.key.tgid) {
@@ -1533,7 +1530,7 @@ fn ctx_first_over_capacity_is_exact() {
 /// ledgers. Both fences close `Quiescent` and both terminal snapshots
 /// agree on our rows exactly. Privileged; SKIPs otherwise.
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn second_observer_sees_same_ctx_rows() {
     use kryprobe_privilege::kcrypto_fence::close_kernel_fence;
 

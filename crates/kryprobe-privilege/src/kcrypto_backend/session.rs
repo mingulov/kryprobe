@@ -4,8 +4,7 @@
 use super::*;
 use crate::drain::{DrainStats, DrainThread};
 use crate::kcrypto_snapshot::{
-    AggOccupancy, CtxTerminal, SnapshotRows, session_drain, snapshot_occupancy,
-    snapshot_rows_with_drain, terminal_rows,
+    SnapshotRows, session_drain, snapshot_rows_with_drain, terminal_rows,
 };
 use std::collections::HashMap;
 
@@ -403,18 +402,6 @@ impl KCryptoBackend {
         result.map(|()| state.drain_stats.take())
     }
 
-    /// Best-effort occupancy after link close; metadata is retained, and no
-    /// occupied map count is a completeness or quiescence assertion.
-    pub fn session_occupancy(
-        &self,
-        generation: PlanGeneration,
-    ) -> Result<AggOccupancy, BackendError> {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(snapshot_occupancy(
-            &configured(&mut guard, generation)?.sensor,
-        ))
-    }
-
     /// Retained per-point load + attach outcomes (D4.2: the
     /// bring-up verdicts the live attach audit renders — load
     /// verdicts for every parsed program, attach verdicts for
@@ -436,38 +423,11 @@ impl KCryptoBackend {
         Ok(configured(&mut guard, generation)?.sensor.loaded.kind)
     }
 
-    /// Terminal ctx-v1 attribution account from one post-finish read
-    /// (M1 early gate): links are closed and the fence is shut, so the
-    /// maps are frozen and the walk is a consistent terminal read. The
-    /// walk itself is fail-soft per field (see [`CtxTerminal`]).
-    /// Fail-closed on the fence receipt (F-01): `Pending` (or no
-    /// fence attempt yet) refuses here, and the caller omits the
-    /// line — an unproven snapshot never renders as terminal.
-    pub fn session_ctx_terminal(
-        &self,
-        generation: PlanGeneration,
-    ) -> Result<CtxTerminal, BackendError> {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let state = configured(&mut guard, generation)?;
-        match state.fence_outcome {
-            Some(outcome) if !outcome.is_pending() => Ok(snapshot_ctx_terminal(&state.sensor)),
-            Some(_) => Err(protocol(
-                "kcrypto_ctx_pending_fence",
-                "fence close pending: terminal ctx unproven",
-            )),
-            None => Err(protocol(
-                "kcrypto_ctx_unfenced",
-                "terminal ctx read before fence close",
-            )),
-        }
-    }
-
     /// Terminal per-row `KCTX` dump plus the exact `KCTX_DROPS` count
-    /// (M1 Stage 3 export glue): the same post-finish frozen maps the
-    /// [`session_ctx_terminal`](Self::session_ctx_terminal) aggregates
-    /// walk, but row-preserving so the CLI can join each context key
+    /// (M1 Stage 3 export glue), so that the CLI can join each context key
     /// against its native identity and feed the common typed report.
-    /// Same F-01 gate (refuses before a non-pending fence outcome);
+    /// Refuses before the fence is closed (F-01): only then are the maps
+    /// frozen and the walk is one consistent read;
     /// structural walk failures fail loud via [`SnapshotError::Map`].
     pub fn session_ctx_rows(
         &self,

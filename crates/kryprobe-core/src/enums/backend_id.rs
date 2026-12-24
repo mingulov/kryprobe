@@ -2,10 +2,9 @@
 //! Backend identity (CONTRACTS §2).
 //!
 //! Wire spellings are exactly the `schemas/event-v0.schema.json` backend
-//! strings. `Synthetic` is Rust-only (test harnesses) and never serializes,
-//! mirroring `EvidencePhase::Succeeded`.
+//! strings.
 
-use kryprobe_abi::{BACKEND_KCRYPTO, BACKEND_OPENSSL, BACKEND_P11, BACKEND_SYNTHETIC};
+use kryprobe_abi::{BACKEND_KCRYPTO, BACKEND_OPENSSL, BACKEND_P11};
 use serde::{Deserialize, Serialize};
 
 /// Backend producing an observation (CONTRACTS §2).
@@ -19,8 +18,6 @@ pub enum BackendId {
     OpenSsl,
     /// Kernel-crypto backend (`kcrypto` on the wire).
     KCrypto,
-    /// Synthetic scripted backend. Never serialized.
-    Synthetic,
 }
 
 const BACKEND_WIRE_STRS: [&str; 3] = ["p11", "openssl", "kcrypto"];
@@ -33,22 +30,20 @@ impl BackendId {
             Self::P11 => BACKEND_P11,
             Self::OpenSsl => BACKEND_OPENSSL,
             Self::KCrypto => BACKEND_KCRYPTO,
-            Self::Synthetic => BACKEND_SYNTHETIC,
         }
     }
 
-    /// Wire spelling, or `None` for the internal `Synthetic` backend.
+    /// Wire spelling.
     #[must_use]
-    pub const fn as_wire_str(self) -> Option<&'static str> {
+    pub const fn as_wire_str(self) -> &'static str {
         match self {
-            Self::P11 => Some(BACKEND_WIRE_STRS[0]),
-            Self::OpenSsl => Some(BACKEND_WIRE_STRS[1]),
-            Self::KCrypto => Some(BACKEND_WIRE_STRS[2]),
-            Self::Synthetic => None,
+            Self::P11 => BACKEND_WIRE_STRS[0],
+            Self::OpenSsl => BACKEND_WIRE_STRS[1],
+            Self::KCrypto => BACKEND_WIRE_STRS[2],
         }
     }
 
-    /// Parse a wire spelling; `None` for anything else, including `synthetic`.
+    /// Parse a wire spelling; `None` for anything else.
     #[must_use]
     pub fn from_wire_str(text: &str) -> Option<Self> {
         match text {
@@ -62,12 +57,7 @@ impl BackendId {
 
 impl Serialize for BackendId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.as_wire_str() {
-            Some(wire) => serializer.serialize_str(wire),
-            None => Err(serde::ser::Error::custom(
-                "defect: BackendId::Synthetic is internal and never serialized",
-            )),
-        }
+        serializer.serialize_str(self.as_wire_str())
     }
 }
 

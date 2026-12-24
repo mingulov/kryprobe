@@ -120,8 +120,7 @@ pub fn lifecycle_object_candidates(
     object_candidates_for(env, exe_dir, elevated, LIFECYCLE_OBJECT_FILE_NAME)
 }
 
-/// Lowercase hex sha256 of bytes (H-SEC-01 pin check; G6 M1
-/// versions also hash the spine object through it).
+/// Lowercase hex sha256 of bytes (H-SEC-01 pin check).
 pub fn sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);

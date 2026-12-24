@@ -7,10 +7,7 @@
 //! std-only; the probes themselves live behind the privilege boundary.
 
 use kryprobe_core::capability::RuntimeCapabilities;
-use kryprobe_privilege::probe::{
-    ProbeOutcome, attach_cookies, btf_present, ringbuf_create, uprobe_multi_link_self,
-    userns_create,
-};
+use kryprobe_privilege::probe::{ProbeOutcome, btf_present, ringbuf_create, userns_create};
 
 /// Capability names by number, 0–40, VERIFIED against
 /// `/usr/include/linux/capability.h` + `capsh --decode` on this host
@@ -223,8 +220,6 @@ pub fn live_runtime() -> RuntimeCapabilities {
     let pass = |outcome: ProbeOutcome| matches!(outcome, ProbeOutcome::Pass { .. });
     RuntimeCapabilities {
         kernel_release: os_release(),
-        uprobe_multi: pass(uprobe_multi_link_self()),
-        cookies: pass(attach_cookies()),
         ringbuf: pass(ringbuf_create()),
         btf_present: pass(btf_present()),
         userns: pass(userns_create()),

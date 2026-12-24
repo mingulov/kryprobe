@@ -64,9 +64,8 @@ kryprobe --version
 kryprobe library-counts --help | grep -Fq -- '--duration T'
 kryprobe doctor --versions --json >/tmp/kryprobe-doctor.json
 grep -Fq '"profile_pins_enforced":true' /tmp/kryprobe-doctor.json
-kryprobe selftest synthetic --out /tmp/kryprobe-test.json >/tmp/kryprobe-synthetic.log
-kryprobe report /tmp/kryprobe-test.json >/tmp/kryprobe-replay.log
-grep -Fq '18 records' /tmp/kryprobe-replay.log
+kryprobe report /saved-report.jsonl >/tmp/kryprobe-replay.log
+grep -Fq '53 calls, nothing is missing' /tmp/kryprobe-replay.log
 # Preview only. The invoked package must not accidentally wire boot to an
 # older /usr/local install. All three KryProbe commands must agree.
 check_units() {

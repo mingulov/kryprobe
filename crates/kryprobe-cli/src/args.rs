@@ -86,29 +86,12 @@ pub enum Command {
         /// Every probe instead of the summary.
         verbose: bool,
     },
-    /// Backend registry + states.
-    Backends {
-        /// Render JSON instead of human rows.
-        json: bool,
-    },
     /// Snapshot one process.
     Inspect {
         /// Target process id.
         pid: u32,
         /// Render JSON instead of human rows.
         json: bool,
-    },
-    /// Deterministic scripted session (`--out` or stdout).
-    SelftestSynthetic {
-        /// Output file, or stdout when `None`.
-        out: Option<PathBuf>,
-    },
-    /// BPF pipeline selftest.
-    SelftestBpf {
-        /// Fixture call count.
-        calls: u64,
-        /// Output file, or stdout when `None`.
-        out: Option<PathBuf>,
     },
     /// Gives the program file the capabilities for captures.
     CapsGrant {
@@ -377,11 +360,11 @@ pub fn parse(argv: &[String]) -> Result<Args, ArgsError> {
         "version" if args.is_empty() => return Err(ArgsError::Version),
         "library-counts" => parse_library_counts(&args, json)?,
         "doctor" => parse_doctor(&args, json, verbose)?,
-        "backends" => parse_simple(&args, json, "backends", |json| Command::Backends { json })?,
         "inspect" => crate::args_sub::parse_inspect(&args, json)?,
-        "selftest" => {
-            reject_json("selftest", json)?;
-            crate::args_sub::parse_selftest(&args)?
+        "backends" | "selftest" => {
+            return Err(usage(format!(
+                "{sub}: removed in 0.12.0; `kryprobe doctor` checks this computer"
+            )));
         }
         "check" => {
             reject_json("check", json)?;
@@ -427,23 +410,6 @@ fn parse_doctor(args: &[String], json: bool, verbose: bool) -> Result<Command, A
         versions,
         verbose,
     })
-}
-
-fn parse_simple(
-    args: &[String],
-    json: bool,
-    name: &str,
-    build: impl Fn(bool) -> Command,
-) -> Result<Command, ArgsError> {
-    let mut json = json;
-    for arg in args {
-        if arg == "--json" {
-            json = true;
-        } else {
-            return Err(usage(format!("{name}: unexpected '{arg}'")));
-        }
-    }
-    Ok(build(json))
 }
 
 fn parse_library_counts(args: &[String], json: bool) -> Result<Command, ArgsError> {
@@ -590,8 +556,7 @@ mod tests {
     #[test]
     fn json_is_refused_where_there_is_none() {
         for words in [
-            &["--json", "selftest", "synthetic"][..],
-            &["--json", "check", "--policy", "p.yaml"],
+            &["--json", "check", "--policy", "p.yaml"][..],
             &["--json", "report", "s.jsonl"],
             &["--json", "diff", "a", "b"],
         ] {
@@ -683,10 +648,6 @@ mod tests {
                 verbose: false,
             }
         );
-        assert_eq!(
-            parse(&argv(&["backends", "--json"])).unwrap().command,
-            Command::Backends { json: true }
-        );
         assert!(matches!(
             parse(&argv(&["doctor", "extra"])),
             Err(ArgsError::Usage(_))
@@ -738,26 +699,23 @@ mod tests {
     }
 
     #[test]
-    fn selftest_grammars() {
-        assert_eq!(
-            parse(&argv(&["selftest", "synthetic"])).unwrap().command,
-            Command::SelftestSynthetic { out: None }
-        );
-        assert!(matches!(
-            parse(&argv(&["selftest"])),
-            Err(ArgsError::Usage(_))
-        ));
-        assert!(matches!(
-            parse(&argv(&["selftest", "bpf", "--calls", "0"])),
-            Err(ArgsError::Usage(_))
-        ));
-        assert_eq!(
-            parse(&argv(&["selftest", "bpf"])).unwrap().command,
-            Command::SelftestBpf {
-                calls: 200,
-                out: None
-            }
-        );
+    fn a_removed_command_names_what_replaces_it() {
+        for words in [
+            &["backends"][..],
+            &["backends", "--json"],
+            &["selftest"],
+            &["selftest", "bpf", "--calls", "3"],
+            &["selftest", "synthetic", "--out", "f"],
+        ] {
+            let err = parse(&argv(words)).expect_err("removed");
+            assert!(
+                matches!(&err, ArgsError::Usage(reason) if reason.contains("kryprobe doctor")),
+                "{words:?} {err:?}"
+            );
+        }
+        for word in ["backends", "selftest "] {
+            assert!(!USAGE.contains(word), "{word}");
+        }
     }
 
     #[test]
@@ -838,7 +796,6 @@ mod tests {
         for words in [
             vec!["plan"],
             vec!["observe"],
-            vec!["selftest", "token-smoke"],
             vec!["watch", "--system", "--token", "t"],
             vec!["report", "--system", "--token", "t"],
             vec!["boot", "capture", "--token", "t"],

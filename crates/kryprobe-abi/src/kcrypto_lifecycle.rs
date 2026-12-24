@@ -11,7 +11,7 @@
 //! privileged decode suite fail on any drift.
 //!
 //! `no_std` (`core`-only): integers are native little-endian on the
-//! supported x86-64 target (same assumption as [`crate::SpineEvent`]).
+//! supported x86-64 target.
 //!
 //! Privacy: [`LEdge::key`] carries a raw kernel request pointer
 //! kernel→userspace (pairing material only, like the aggregate

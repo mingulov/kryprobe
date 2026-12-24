@@ -14,8 +14,7 @@
 
 use crate::btf_resolve::resolve_lifecycle_ids;
 use crate::kcrypto_backend::object::lifecycle_object_bytes;
-use crate::kcrypto_backend::{btf_unsupported, charge, configured_error_to_backend};
-use crate::kcrypto_lifecycle::profile::{LIFECYCLE_MAPS, LifecycleProfile, manifest};
+use crate::kcrypto_backend::{btf_unsupported, configured_error_to_backend};
 use crate::kcrypto_lifecycle::sensor::{
     DrainOutcome, LifecycleLedger, LifecycleSensor, QuietOutcome,
 };
@@ -27,7 +26,6 @@ use kryprobe_core::backend::{
     DecodeContext, DetectContext, DetectedInstance, DuplicateBackend, FinalizeContext, PlanContext,
     RawEvent,
 };
-use kryprobe_core::budget::BudgetKind;
 use kryprobe_core::enums::{BackendId, CallKind, CaptureMode, EvidencePhase, OperationClass};
 use kryprobe_core::error::{
     BackendError, BudgetReason, InputReason, InternalError, UnsupportedReason,
@@ -38,7 +36,7 @@ use kryprobe_core::ids::{ObservationId, PlanGeneration};
 use kryprobe_core::kcrypto::{
     LifecycleFamily, OpDirection, RequestRecord, SetkeyPresence, Terminal, TfmFlagsState,
 };
-use kryprobe_core::plan::{CapabilityRequirements, OffsetProbe};
+use kryprobe_core::plan::CapabilityRequirements;
 use kryprobe_core::workload::ContextIdentity;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -50,8 +48,6 @@ pub static LIFECYCLE_CAPABILITIES: BackendCapabilities = BackendCapabilities {
     backend: BackendId::KCrypto,
     name: "kcrypto-lifecycle",
     required: CapabilityRequirements {
-        uprobe_multi: false,
-        cookies: false,
         ringbuf: true,
         btf: true,
     },
@@ -316,11 +312,7 @@ impl Backend for SharedLifecycleBackend {
         self.inner.plan(ctx, instance, mode)
     }
 
-    fn configure(
-        &self,
-        ctx: &mut ConfigureContext<'_>,
-        plan: &BackendPlan,
-    ) -> Result<(), BackendError> {
+    fn configure(&self, ctx: &ConfigureContext, plan: &BackendPlan) -> Result<(), BackendError> {
         self.inner.configure(ctx, plan)
     }
 
@@ -1052,28 +1044,11 @@ impl Backend for LifecycleBackend {
     ) -> Result<BackendPlan, BackendError> {
         Ok(BackendPlan {
             backend: BackendId::KCrypto,
-            // One probe per required HOOK (entry + return edge) in
-            // manifest order — 2 per required site, derived from
-            // the manifest so new sites cannot strand the plan
-            // (T07.4: 7 sites = 14 probes); offsets/cookies are
-            // advisory (the attach runtime owns them) exactly like
-            // the aggregate plan.
-            probes: (0..manifest(LifecycleProfile::RequestLifecycle).required.len() * 2)
-                .map(|ordinal| OffsetProbe {
-                    file_offset: 0,
-                    cookie: 0,
-                    descriptor_id: ordinal as u32,
-                })
-                .collect(),
             required: LIFECYCLE_CAPABILITIES.required,
         })
     }
 
-    fn configure(
-        &self,
-        ctx: &mut ConfigureContext<'_>,
-        _plan: &BackendPlan,
-    ) -> Result<(), BackendError> {
+    fn configure(&self, ctx: &ConfigureContext, _plan: &BackendPlan) -> Result<(), BackendError> {
         // Idempotent by generation (the aggregate idiom): same
         // generation re-calls are no-ops (no reload, no re-charge).
         {
@@ -1099,7 +1074,7 @@ impl Backend for LifecycleBackend {
         // process guard inside bring_up — mapped like every other
         // ConfiguredError; bring_up is all-or-nothing so a failure
         // stashes nothing).
-        let (sensor, points) =
+        let (sensor, _points) =
             LifecycleSensor::bring_up(&object_bytes).map_err(configured_error_to_backend)?;
         // L6 loser (the aggregate idiom): a racing configure for this
         // generation already stashed — drop ours (sensor + guard),
@@ -1114,8 +1089,6 @@ impl Backend for LifecycleBackend {
             {
                 return Ok(());
             }
-            charge(ctx, BudgetKind::Links, points.len() as u64)?;
-            charge(ctx, BudgetKind::StateEntries, LIFECYCLE_MAPS.len() as u64)?;
             *state = Some((ctx.generation, sensor));
         }
         Ok(())

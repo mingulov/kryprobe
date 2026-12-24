@@ -12,7 +12,7 @@
 //! (ring→map hash join + fold invariants) fail on any drift.
 //!
 //! `no_std` (`core`-only): integers are native little-endian on the
-//! supported x86-64 target (same assumption as [`crate::SpineEvent`]).
+//! supported x86-64 target.
 
 // ---------------------------------------------------------------------------
 // Enum values (twinned in kcrypto.rs; pinned by kcrypto_layout.rs)
@@ -604,7 +604,7 @@ impl KAgg {
 /// queued, first_ns, last_ns, lat }` (C8). Counters saturate (never
 /// wrap); `first_ns` stamps the first SEEN exit edge per CPU lane (a
 /// fresh lane MUST stamp, else the userspace min-fold poisons — osslscope
-/// `count.rs` borrow (c), same constraint as the spine) and `last_ns` the
+/// `count.rs` borrow (c)) and `last_ns` the
 /// last seen one (C4: single-edge stamps, not entry/exit pairs). `lat`
 /// stays zero (no durations from a single edge — C4, pinned by the
 /// privileged suite).
@@ -1516,7 +1516,7 @@ mod tests {
     #[test]
     fn fold_ignores_zero_lanes_for_first_ns_min() {
         // A zero-calls lane holds first_ns == 0 (never stamped): it must
-        // not poison the min (the spine/borrow-(c) constraint).
+        // not poison the min (the borrow-(c) constraint).
         let idle = VAgg::default();
         let busy = VAgg {
             calls: 1,

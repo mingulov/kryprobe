@@ -17,7 +17,6 @@
 
 pub mod async_adapter;
 pub mod backend;
-pub mod canary;
 pub mod decode;
 pub mod proc_crypto;
 pub mod profile;
@@ -25,23 +24,18 @@ pub mod sensor;
 pub mod tfm;
 pub mod view;
 
-use crate::attach::{OwnedLink, attach_group_tracing};
+use crate::attach::{OwnedLink, attach_tracing};
 use crate::bpfloader::progload::attach_type_for_section;
 use crate::bpfloader::{CallbackLoad, LoadedLifecycle, PointStatus, load_lifecycle};
 use crate::btf_resolve::{
     AttachOutcome, CallbackSiteOutcome, ConfiguredError, ConfiguredPoint, resolve_callback_sites,
-    resolve_fixture_op_req, resolve_lifecycle_ids, resolve_lifecycle_offsets, system_object,
+    resolve_fixture_op_req, resolve_lifecycle_ids, resolve_lifecycle_offsets,
 };
 use crate::kcrypto_lifecycle::profile::{
     LCFG_VALUE_LEN, LifecycleProfile, disarm_config_bytes, lifecycle_config_bytes, manifest,
     missing_required_points, verify_lifecycle_config_bytes,
 };
 use crate::mapops::{MapOpsError, map_lookup_bytes, map_update_bytes};
-use kryprobe_core::attach::CookieAllocator;
-use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::plan::TargetScope;
-use kryprobe_core::program::ProgramId;
-use kryprobe_core::{GenerationGuard, LinkGroup};
 
 /// Attached lifecycle sensor: loaded maps/programs + one tracing link
 /// per required edge. Dropping detaches (RAII links) and releases the
@@ -105,28 +99,11 @@ pub fn load_lifecycle_configured(
     }
     let (loaded, statuses) =
         load_lifecycle(object_bytes, &entries, &cb_loads).map_err(ConfiguredError::Load)?;
-    let guard = GenerationGuard {
-        generation: PlanGeneration::new(1),
-    };
-    let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
     let mut links: Vec<(String, OwnedLink)> = Vec::with_capacity(loaded.progs.len());
     let mut outcomes: Vec<(String, AttachOutcome)> = Vec::with_capacity(loaded.progs.len());
     for (section, prog) in &loaded.progs {
-        let range = alloc
-            .allocate(1)
-            .map_err(|exhausted| ConfiguredError::AttachSetup {
-                detail: format!("cookie range for {section}: {exhausted}"),
-            })?;
-        let group = LinkGroup::from_range(
-            system_object(),
-            ProgramId::KCryptoLifecycle,
-            TargetScope::System,
-            true,
-            range,
-        );
-        let attach = attach_type_for_section(section).map(|attach_type| {
-            attach_group_tracing(&group, &guard, prog, attach_type).map_err(|err| err.to_string())
-        });
+        let attach = attach_type_for_section(section)
+            .map(|attach_type| attach_tracing(prog, attach_type).map_err(|err| err.to_string()));
         match attach {
             Some(Ok(link)) => {
                 links.push((section.clone(), link));
@@ -219,14 +196,7 @@ pub fn arm_lifecycle_config(
     // unresolvable → arm refusal, fail-closed twin drift).
     let (op_req_off, op_req_present) =
         resolve_fixture_op_req().map_err(ConfiguredError::Resolve)?;
-    let mut bytes = lifecycle_config_bytes(&offsets, op_req_off, op_req_present);
-    // v0.5.0 perf field config (H1 prototype, additive): force the
-    // masked LCFG presence word off (offset retained). Unset/empty/
-    // unknown keeps the resolved words (unknown warns loudly).
-    let field_config = crate::perf_fields::active_config();
-    if let Some(config) = field_config {
-        bytes = crate::perf_fields::mask_lcfg_flags_present(bytes, config);
-    }
+    let bytes = lifecycle_config_bytes(&offsets, op_req_off, op_req_present);
     map_update_bytes(
         &loaded.maps.config,
         &0u32.to_le_bytes(),
@@ -255,23 +225,6 @@ pub fn arm_lifecycle_config(
             detail: format!("{reason:?}"),
         })
     })?;
-    // H1 judge evidence (input-free: config + effective gate words
-    // only). The lifecycle sensor never consults KCFG, so the KCFG
-    // gates report 0 (inactive on this profile).
-    if let Some(config) = field_config {
-        let word = [bytes[84], bytes[85], bytes[86], bytes[87]];
-        let present = u32::from_le_bytes(word) != 0;
-        crate::note!(
-            "{}",
-            crate::perf_fields::render_evidence(
-                config,
-                crate::kcrypto_lifecycle::profile::LifecycleProfile::RequestLifecycle,
-                false,
-                false,
-                present,
-            )
-        );
-    }
     Ok(offsets)
 }
 

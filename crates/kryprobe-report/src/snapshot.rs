@@ -45,7 +45,7 @@ pub enum SnapshotBarrier {
 pub struct SnapshotParams {
     /// Attributed target, or `None` for null.
     pub target: Option<String>,
-    /// Backend counted (never `Synthetic`: no wire spelling).
+    /// Backend counted.
     pub backend: BackendId,
     /// Attributed implementation, or `None` for null.
     pub implementation: Option<String>,
@@ -99,9 +99,7 @@ impl JsonlWriter {
         snap: &SnapshotParams,
         summary: &IntegritySummary,
     ) -> Result<(), ReportError> {
-        let Some(backend) = snap.backend.as_wire_str() else {
-            return Err(ReportError::SyntheticBackend);
-        };
+        let backend = snap.backend.as_wire_str();
         let (count_integrity, event_integrity) = if spotless(summary) {
             ("qualified", "qualified")
         } else {

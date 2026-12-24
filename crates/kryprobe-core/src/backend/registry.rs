@@ -72,12 +72,7 @@ pub struct DuplicateBackend {
 
 impl Display for DuplicateBackend {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let name = match self.backend {
-            BackendId::P11 => "p11",
-            BackendId::OpenSsl => "openssl",
-            BackendId::KCrypto => "kcrypto",
-            BackendId::Synthetic => "synthetic",
-        };
+        let name = self.backend.as_wire_str();
         write!(f, "duplicate backend: {name}")
     }
 }

@@ -19,7 +19,6 @@ if [ "$*" = "xtask build --bpf" ]; then
     mkdir -p target/kryprobe-bpf
     printf '%s\\n' 'API PLACEHOLDER' > target/kryprobe-bpf/kcrypto.bpf.o
     printf '%s\\n' 'LIFECYCLE PLACEHOLDER' > target/kryprobe-bpf/kcrypto-lifecycle.bpf.o
-    printf '%s\\n' 'SPINE PLACEHOLDER' > target/kryprobe-bpf/spine.bpf.o
     exit 0
 fi
 [ "$1" = build ] || exit 2

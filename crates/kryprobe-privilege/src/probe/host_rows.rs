@@ -203,7 +203,6 @@ mod tests {
     fn a_missing_kernel_feature_is_explained() {
         let normal = refused_fsession(libc::EINVAL);
         assert!(normal.contains(ONLY_LIFECYCLE));
-        // `lifecycle_verdict` in scripts/sudo_lane.py looks for these words.
         assert!(normal.starts_with("attach type 58 refused (errno 22)"));
         assert!(refused_fsession(libc::ENOMEM).contains("errno 12"));
         assert!(!refused_fsession(libc::ENOMEM).contains(ONLY_LIFECYCLE));

@@ -383,67 +383,6 @@ fn zero_wording_scan_case() {
 }
 
 #[test]
-fn writer_rejects_synthetic_case() {
-    let mut writer = JsonlWriter::new("session:rej");
-    let err = writer
-        .session_start(&SessionStart {
-            target_selector: TargetSelector::OwnedRun,
-            capture_mode: CaptureMode::Trace,
-            requested_backends: vec![BackendId::Synthetic],
-            qualification_id: "q".to_owned(),
-        })
-        .unwrap_err();
-    assert!(matches!(err, ReportError::SyntheticBackend));
-    let err = writer
-        .observation(
-            &observation(
-                1,
-                BackendId::Synthetic,
-                EvidencePhase::Returned,
-                NativeResult::Synthetic { code: 0 },
-                Some(0),
-                Some(1),
-            ),
-            &ObservationExtra {
-                boundary: "api".to_owned(),
-                native_operation: "op".to_owned(),
-                algorithm_native: None,
-                algorithm_canonical: None,
-                algorithm_resolution: "unknown".to_owned(),
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(err, ReportError::SyntheticBackend));
-    // The driver test double's exact shape (P11 backend, Synthetic
-    // result) refuses too: test-only `synthetic` must never reach
-    // `native_namespace`.
-    let err = writer
-        .observation(
-            &observation(
-                2,
-                BackendId::P11,
-                EvidencePhase::Returned,
-                NativeResult::Synthetic { code: 0 },
-                Some(0),
-                Some(1),
-            ),
-            &ObservationExtra {
-                boundary: "api".to_owned(),
-                native_operation: "op".to_owned(),
-                algorithm_native: None,
-                algorithm_canonical: None,
-                algorithm_resolution: "unknown".to_owned(),
-            },
-        )
-        .unwrap_err();
-    assert_eq!(err, ReportError::SyntheticResult);
-    assert_eq!(
-        err.to_string(),
-        "synthetic native result has no wire spelling"
-    );
-}
-
-#[test]
 fn writer_rejects_succeeded_case() {
     let mut writer = JsonlWriter::new("session:rej");
     let err = writer

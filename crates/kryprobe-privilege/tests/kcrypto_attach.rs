@@ -10,16 +10,10 @@
 //! asserts a live link for every loaded point through the loader's
 //! own handles plus procfs fd kinds (no bpftool oracle).
 
-use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
-use kryprobe_core::authority::AttachAuthority;
-use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::object::{ObjectRef, ObjectRole};
-use kryprobe_core::plan::TargetScope;
-use kryprobe_core::program::ProgramId;
-use kryprobe_privilege::LocalPrivilegedAuthority;
+use kryprobe_privilege::attach::attach_tracing;
 use kryprobe_privilege::bpfloader::{
     KCRYPTO_MAPS, LoaderError, ParsedProg, PointStatus, check_pin_name, load_kcrypto,
-    parse_kcrypto_object, parse_spine_object, pin_fd,
+    parse_kcrypto_object, pin_fd,
 };
 use kryprobe_privilege::btf_resolve::{
     KCRYPTO_CORE_PROGRAMS, KCRYPTO_ROUTE_PROGRAMS, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS,
@@ -27,6 +21,7 @@ use kryprobe_privilege::btf_resolve::{
     resolve_core_func_presence, resolve_kcrypto_bringup, resolve_lifecycle_offsets,
     route_symbol_for_program,
 };
+use kryprobe_privilege::probe::bpf_sys::BPF_TRACE_FEXIT;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -40,14 +35,14 @@ fn kcrypto_object_path() -> PathBuf {
         .join("kcrypto.bpf.o")
 }
 
-/// Workspace-relative path of the built spine object.
-fn spine_object_path() -> PathBuf {
+/// Workspace-relative path of the other BPF object.
+fn lifecycle_object_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("target")
         .join("kryprobe-bpf")
-        .join("spine.bpf.o")
+        .join("kcrypto-lifecycle.bpf.o")
 }
 
 fn kcrypto_bytes() -> Vec<u8> {
@@ -55,16 +50,6 @@ fn kcrypto_bytes() -> Vec<u8> {
     assert!(
         path.is_file(),
         "missing BPF kcrypto object at {} — run `cargo xtask build --bpf`",
-        path.display()
-    );
-    std::fs::read(&path).expect("test fixture must be readable")
-}
-
-fn spine_bytes() -> Vec<u8> {
-    let path = spine_object_path();
-    assert!(
-        path.is_file(),
-        "missing BPF spine object at {} — run `cargo xtask build --bpf`",
         path.display()
     );
     std::fs::read(&path).expect("test fixture must be readable")
@@ -314,25 +299,31 @@ fn rejects_garbage_as_kcrypto() {
     ));
 }
 
+/// A damaged or foreign file is refused. It never ends in a panic.
 #[test]
-fn rejects_spine_object_as_kcrypto() {
-    // Shape mismatch, spine direction: no `fexit/` sections, so the
-    // error names the section allowlist.
-    let err = parse_kcrypto_object(&spine_bytes()).unwrap_err();
-    assert!(
-        matches!(err, LoaderError::BadObject { ref reason } if reason.contains("fexit/")),
-        "spine-as-kcrypto must name the allowlist, got {err}"
-    );
-}
-
-#[test]
-fn rejects_kcrypto_object_as_spine() {
-    // Shape mismatch, kcrypto direction: the spine dims assert fires.
-    let err = parse_spine_object(&kcrypto_bytes()).unwrap_err();
-    assert!(
-        matches!(err, LoaderError::BadObject { .. }),
-        "kcrypto-as-spine must be BadObject, got {err}"
-    );
+fn refuses_damaged_objects() {
+    let refused = |bytes: &[u8], what: &str| {
+        let result = parse_kcrypto_object(bytes);
+        assert!(
+            matches!(result, Err(LoaderError::BadObject { .. })),
+            "{what}: {:?}",
+            result.map(|object| object.programs.len())
+        );
+    };
+    let good = kcrypto_bytes();
+    refused(b"not an object", "text");
+    refused(&good[..64], "only the ELF header");
+    for part in [2, 3, 10] {
+        refused(&good[..good.len() / part], "cut off");
+    }
+    let other = std::fs::read(lifecycle_object_path()).expect("the other object");
+    refused(&other, "the object of another sensor");
+    // Damage of single bytes must not end in a panic, whatever comes out.
+    for at in (0..good.len()).step_by(good.len() / 500) {
+        let mut damaged = good.clone();
+        damaged[at] ^= 0xff;
+        let _ = parse_kcrypto_object(&damaged);
+    }
 }
 
 #[test]
@@ -541,37 +532,6 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-fn object() -> ObjectRef {
-    ObjectRef {
-        dev: 0,
-        ino: 0,
-        size: 0,
-        mtime: 0,
-        role: ObjectRole::Executable,
-    }
-}
-
-fn group(scope: TargetScope) -> LinkGroup {
-    let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
-    let range = alloc.allocate(1).expect("group range fits");
-    // The program label rides the group unchecked on the attach path;
-    // kcrypto carries the self-probe label until a dedicated
-    // `ProgramId` lands (K2).
-    LinkGroup::from_range(
-        object(),
-        ProgramId::UprobeMultiSelfProbe,
-        scope,
-        true,
-        range,
-    )
-}
-
-fn guard(generation: u32) -> GenerationGuard {
-    GenerationGuard {
-        generation: PlanGeneration::new(generation),
-    }
-}
-
 /// All 9 attach ids, keyed by section suffix (the honest `load_kcrypto`
 /// shape: every program binds its own symbol's BTF id).
 /// Validated-hook entries for the attach/pin lanes (tier-1 MJ-2):
@@ -615,7 +575,7 @@ fn assert_procfs_kind(fd: i32, kind: &str, what: &str) {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn attach_all_points() {
     // SAFETY: idempotent getter.
     if !is_root() {
@@ -737,13 +697,7 @@ fn attach_all_points() {
     let mut links = Vec::new();
     let mut unattached = Vec::new();
     for (name, prog) in &loaded.progs {
-        match LocalPrivilegedAuthority.attach_group(
-            &group(TargetScope::System),
-            &guard(1),
-            prog,
-            Path::new(""),
-            &[],
-        ) {
+        match attach_tracing(prog, BPF_TRACE_FEXIT) {
             Ok(link) => links.push((name.clone(), link)),
             Err(err) => {
                 println!("LOAD-SKIP: {name} loaded but attach failed: {err}");
@@ -809,7 +763,7 @@ impl Drop for UnpinGuard {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn pin_roundtrip_proves_r2_and_cleanup() {
     if !is_root() {
         println!("SKIP: kcrypto pin roundtrip requires root (euid != 0)");

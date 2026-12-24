@@ -4,14 +4,14 @@
 ## Portable distribution, starting with 0.6.0
 
 The normal read-only [portable qualification](../../.github/workflows/portable.yml)
-builds one static x86-64 stage. The raw CLI, complete six-payload tarball, RPM
+builds one static x86-64 stage. The raw CLI, complete tarball, RPM
 and DEB contain the same CLI bytes. The tarball/RPM/DEB also carry the BPF
 objects and workload helper. The standalone CLI also embeds the two production
 sensor objects and can use them on a qualifying host. Choose the full
-distribution for the external workload helper or the dedicated spine self-test.
+distribution for the external workload helper.
 The separate license archive accompanies the raw ELF and the tarball; native packages
 include their own notices. The old EL9/Debian 11 installation checks exercise
-userspace and synthetic replay, not the target's kernel, BTF or privileges.
+userspace and the replay of a saved report, not the target's kernel, BTF or privileges.
 
 ### Migrating a default tar installation to a native package
 
@@ -96,14 +96,14 @@ normal BPF build prerequisites run:
 packaging/build-release.sh --portable --dest /owned/empty-stage
 ```
 
-This still rebuilds both production BPF objects and the spine object from
-the checkout. Only the userspace Cargo invocation targets musl. All three
+This still rebuilds both BPF objects from
+the checkout. Only the userspace Cargo invocation targets musl. Both
 host executables must be x86-64 ELFs with loadable segments, no
 `PT_INTERP`, and no `DT_NEEDED` entry. The existing byte-level object
 checks and profile pins still apply. A lone portable CLI can resolve its two
-embedded kernel sensors, replay captures, and run synthetic tests. A full
+embedded kernel sensors and replay captures. A full
 installation uses the trusted on-disk objects and adds the separate confined
-workload helper and optional spine-test companion.
+workload helper.
 Static linking does **not** make a kernel implement BTF, hooks, BPF features
 or permissions it lacks. It is not evidence that a specific RHEL 9 kernel
 supports live capture. This option does not change or publish older assets.
@@ -122,18 +122,18 @@ verifying it; **do not use these commands against unknown stages**.
 ```sh
 rustup target add x86_64-unknown-linux-musl
 packaging/build-release.sh --portable --dest "$PWD/stage"
-cargo vendor --locked --sync crates/bpf-kcrypto/Cargo.toml --sync crates/bpf-spine/Cargo.toml "$PWD/vendor" >/dev/null
+cargo vendor --locked --sync crates/bpf-kcrypto/Cargo.toml "$PWD/vendor" >/dev/null
 python3 -B packaging/build-native.py --stage "$PWD/stage" --vendor "$PWD/vendor" --out "$PWD/artifacts"
 (cd artifacts && sha256sum -c SHA256SUMS)
 ```
 
 Output: one raw CLI, its redistributable notices archive, one RPM, one
-DEB and their checksums. The native packages include all six stage files
+DEB and their checksums. The native packages include all stage files
 and the notices. The standalone ELF and notices should be distributed
 together; GitHub workflow artifact ZIPs may require `chmod +x` after
-extraction. The bare CLI supports replay, synthetic tests, and resolution
+extraction. The bare CLI supports replay and resolution
 of both built-in sensors for live kernel observation on qualified hosts.
-Helper-dependent workloads and the separate spine test fixture need the
+Helper-dependent workloads need the
 full distribution; see the single-binary details below. Native install provides `/usr/bin/kryprobe` pointing into
 `/usr/lib/kryprobe/bin`; installs no service, starts no collector and
 grants no file capabilities. Project and dependency licenses live under
@@ -146,8 +146,8 @@ dependency produced by ELF static-PIE classification and refuses any other
 unexpected runtime dependency; it does not strip verified payload bytes.
 
 [Portable CI](../../.github/workflows/portable.yml) installs, verifies the
-six SHA-256 values, compares the standalone ELF, replays a synthetic
-session and uninstalls on **AlmaLinux 9.0** (early RHEL 9-compatible
+SHA-256 values, compares the standalone ELF, replays a saved
+report and uninstalls on **AlmaLinux 9.0** (early RHEL 9-compatible
 userspace, not RHEL certification) and **Debian 11** using frozen amd64
 image manifests. These containers share a runner kernel. Compatibility
 of live observation on a distributor's booted kernel requires separate
@@ -181,7 +181,6 @@ normal file-backed objects and reports their paths. An adjacent
 fallback. Elevated processes never trust the environment or CWD. Developer
 and legacy builds keep their previous behavior.
 
-The full distribution is still necessary when requesting features that need an
-external process: the isolated workload metadata helper, and the separate
-spine fixture/object for the dedicated live spine self-test. The standalone
+The full distribution is still necessary for the feature that needs an
+external process: the isolated workload metadata helper. The standalone
 CLI does not implicitly download, install or execute helpers.

@@ -26,7 +26,6 @@ more:
   check --policy FILE      compare the whole system with a policy
   boot                     record a system start
   inspect --pid N          facts about one process
-  backends, selftest       for work on KryProbe itself
 
 options:
   -h, --help      this text; `kryprobe <command> --help` for a command
@@ -54,8 +53,6 @@ pub fn of_command(command: &str) -> Option<&'static str> {
         "check" => CHECK,
         "boot" => BOOT,
         "inspect" => INSPECT,
-        "backends" => BACKENDS,
-        "selftest" => SELFTEST,
         _ => return None,
     })
 }
@@ -314,25 +311,6 @@ exit codes: 0 done; 1 no such process, or an internal error; 4 not allowed: a
   process of another user needs root; 2 wrong usage.
 ";
 
-const BACKENDS: &str = "\
-usage: kryprobe backends [--json]
-
-Lists the parts of KryProbe that can record, and their state.
-
-exit codes: 0 done; 2 wrong usage; 1 internal error.
-";
-
-const SELFTEST: &str = "\
-usage: kryprobe selftest synthetic [--out FILE]
-       kryprobe selftest bpf [--calls N] [--out FILE]
-
-synthetic writes a fixed session. bpf records a test program (default: 200
-calls). For work on KryProbe itself.
-
-exit codes: 0 done; 3 incomplete (bpf); 4 not possible here (bpf); 2 wrong
-  usage; 1 internal error.
-";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,8 +329,6 @@ mod tests {
             "check",
             "boot",
             "inspect",
-            "backends",
-            "selftest",
         ] {
             assert!(USAGE.contains(command), "{command}");
             let help = of_command(command).expect(command);
@@ -364,7 +340,7 @@ mod tests {
         }
         assert_eq!(of_command("token"), of_command("caps"), "the old name");
         let texts = [USAGE, REPORT, WATCH, RUN, DIFF, LIBRARY_COUNTS, DOCTOR];
-        let more = [CAPS, CHECK, BOOT, INSPECT, BACKENDS, SELFTEST];
+        let more = [CAPS, CHECK, BOOT, INSPECT];
         for line in texts.iter().chain(&more).flat_map(|text| text.lines()) {
             assert!(
                 line.len() <= 80 || line.contains("kryprobe boot capture"),

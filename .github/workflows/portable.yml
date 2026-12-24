@@ -56,7 +56,7 @@ jobs:
         run: |
           packaging/build-release.sh --portable --dest "$RUNNER_TEMP/stage"
           python3 -B packaging/release/qualify-standalone.py "$RUNNER_TEMP/stage"
-          cargo vendor --locked --sync crates/bpf-kcrypto/Cargo.toml --sync crates/bpf-spine/Cargo.toml "$RUNNER_TEMP/vendor" >/dev/null
+          cargo vendor --locked --sync crates/bpf-kcrypto/Cargo.toml "$RUNNER_TEMP/vendor" >/dev/null
           python3 -B packaging/build-native.py --stage "$RUNNER_TEMP/stage" --vendor "$RUNNER_TEMP/vendor" --out "$RUNNER_TEMP/artifacts"
           (cd "$RUNNER_TEMP/artifacts" && sha256sum -c SHA256SUMS)
           version=$("$RUNNER_TEMP/stage/bin/kryprobe" --version | cut -d' ' -f2)
@@ -81,7 +81,7 @@ jobs:
           KRYPROBE_TEST_PORTABLE_STAGE: ${{ runner.temp }}/stage
           KRYPROBE_TEST_PACKAGE_VENDOR: ${{ runner.temp }}/vendor
         run: python3 -B -m unittest discover -s tests/release -p test_native_packages.py -k ignore_notice_metadata_and_caller_umask
-      - name: Install, validate all six bytesets, replay and uninstall on both OS floors
+      - name: Install, check every file, replay and uninstall on both OS floors
         env:
           BUILT_TAG: ${{ steps.build.outputs.tag }}
           BUILT_MANIFEST_SHA256: ${{ steps.build.outputs.manifest_sha256 }}
@@ -94,6 +94,7 @@ jobs:
             docker run --rm --platform linux/amd64 --network=none --security-opt=no-new-privileges \
               -v "$RUNNER_TEMP/artifacts:/artifacts:ro" -v "$RUNNER_TEMP/stage/sha256sums.txt:/stage-sha256sums.txt:ro" \
               -v "$PWD/packaging/release/check-portable-bundle.py:/verify-bundle.py:ro" \
+              -v "$PWD/crates/kryprobe-report/tests/fixtures/intervals-v1.jsonl:/saved-report.jsonl:ro" \
               -v "$PWD/packaging/release/qualify-native.sh:/qualify.sh:ro" "$image" \
               sh /qualify.sh "$target" "$BUILT_TAG" "$BUILT_MANIFEST_SHA256"
           done

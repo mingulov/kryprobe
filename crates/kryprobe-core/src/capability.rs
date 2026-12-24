@@ -7,7 +7,6 @@
 //! [`CapabilityRequirements`](crate::plan::CapabilityRequirements) must be
 //! satisfied before any backend attaches.
 
-use crate::enums::BackendId;
 use crate::plan::CapabilityRequirements;
 use serde::{Deserialize, Serialize};
 
@@ -16,10 +15,6 @@ use serde::{Deserialize, Serialize};
 pub struct RuntimeCapabilities {
     /// Kernel release text; supporting context only, never a gate.
     pub kernel_release: String,
-    /// `BPF_TRACE_UPROBE_MULTI` attach works.
-    pub uprobe_multi: bool,
-    /// BPF cookie support works.
-    pub cookies: bool,
     /// Ring-buffer transport works.
     pub ringbuf: bool,
     /// Target kernel BTF is present (informational for baseline backends).
@@ -36,10 +31,7 @@ impl RuntimeCapabilities {
     /// True when every capability the plan requires probed present.
     #[must_use]
     pub const fn satisfies(&self, required: &CapabilityRequirements) -> bool {
-        (!required.uprobe_multi || self.uprobe_multi)
-            && (!required.cookies || self.cookies)
-            && (!required.ringbuf || self.ringbuf)
-            && (!required.btf || self.btf_present)
+        (!required.ringbuf || self.ringbuf) && (!required.btf || self.btf_present)
     }
 
     /// Names of the required capabilities that did NOT probe present,
@@ -49,12 +41,6 @@ impl RuntimeCapabilities {
     #[must_use]
     pub fn missing_gates(&self, required: &CapabilityRequirements) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if required.uprobe_multi && !self.uprobe_multi {
-            missing.push("uprobe_multi");
-        }
-        if required.cookies && !self.cookies {
-            missing.push("cookies");
-        }
         if required.ringbuf && !self.ringbuf {
             missing.push("ringbuf");
         }
@@ -65,23 +51,6 @@ impl RuntimeCapabilities {
     }
 }
 
-/// Capability requirements attributed to one backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BackendRequirements {
-    /// Backend these requirements gate.
-    pub backend: BackendId,
-    /// Capabilities that must have probed present.
-    pub required: CapabilityRequirements,
-}
-
-impl BackendRequirements {
-    /// True when the runtime facts satisfy this backend's requirements.
-    #[must_use]
-    pub const fn is_satisfied_by(&self, runtime: &RuntimeCapabilities) -> bool {
-        runtime.satisfies(&self.required)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,8 +58,6 @@ mod tests {
     fn runtime() -> RuntimeCapabilities {
         RuntimeCapabilities {
             kernel_release: "6.12.107+deb13-cloud-amd64".to_owned(),
-            uprobe_multi: true,
-            cookies: true,
             ringbuf: true,
             btf_present: false,
             userns: true,
@@ -121,46 +88,35 @@ mod tests {
         // 1B-H1/1B-L2: the CLI's `missing_gates` copy moved here — one
         // gate vocabulary for `satisfies` and error attribution.
         let all = CapabilityRequirements {
-            uprobe_multi: true,
-            cookies: true,
             ringbuf: true,
             btf: true,
         };
         let none = RuntimeCapabilities {
             kernel_release: "test".to_owned(),
-            uprobe_multi: false,
-            cookies: false,
             ringbuf: false,
             btf_present: false,
             userns: false,
             yama_scope: 0,
             caps: Vec::new(),
         };
-        assert_eq!(
-            none.missing_gates(&all),
-            vec!["uprobe_multi", "cookies", "ringbuf", "btf"]
-        );
+        assert_eq!(none.missing_gates(&all), vec!["ringbuf", "btf"]);
     }
 
     #[test]
     fn missing_gates_agrees_with_satisfies_exhaustively() {
-        // All 16 required masks × all 16 runtime masks: `satisfies`
+        // All 4 required masks × all 4 runtime masks: `satisfies`
         // is exactly `missing_gates().is_empty()`, and every missing
         // name is a required-but-absent flag.
-        for required_mask in 0..16u8 {
+        for required_mask in 0..4u8 {
             let required = CapabilityRequirements {
-                uprobe_multi: required_mask & 1 != 0,
-                cookies: required_mask & 2 != 0,
-                ringbuf: required_mask & 4 != 0,
-                btf: required_mask & 8 != 0,
+                ringbuf: required_mask & 1 != 0,
+                btf: required_mask & 2 != 0,
             };
-            for runtime_mask in 0..16u8 {
+            for runtime_mask in 0..4u8 {
                 let runtime = RuntimeCapabilities {
                     kernel_release: String::new(),
-                    uprobe_multi: runtime_mask & 1 != 0,
-                    cookies: runtime_mask & 2 != 0,
-                    ringbuf: runtime_mask & 4 != 0,
-                    btf_present: runtime_mask & 8 != 0,
+                    ringbuf: runtime_mask & 1 != 0,
+                    btf_present: runtime_mask & 2 != 0,
                     userns: false,
                     yama_scope: 0,
                     caps: Vec::new(),
@@ -169,12 +125,10 @@ mod tests {
                 assert_eq!(
                     runtime.satisfies(&required),
                     missing.is_empty(),
-                    "masks {required_mask:04b}/{runtime_mask:04b}"
+                    "masks {required_mask:02b}/{runtime_mask:02b}"
                 );
                 for name in &missing {
                     let flag = match *name {
-                        "uprobe_multi" => (required.uprobe_multi, runtime.uprobe_multi),
-                        "cookies" => (required.cookies, runtime.cookies),
                         "ringbuf" => (required.ringbuf, runtime.ringbuf),
                         "btf" => (required.btf, runtime.btf_present),
                         other => panic!("unknown gate name {other}"),
@@ -182,25 +136,10 @@ mod tests {
                     assert_eq!(
                         flag,
                         (true, false),
-                        "masks {required_mask:04b}/{runtime_mask:04b}"
+                        "masks {required_mask:02b}/{runtime_mask:02b}"
                     );
                 }
             }
         }
-    }
-
-    #[test]
-    fn backend_requirements_attribute_and_gate() {
-        let runtime = runtime();
-        let req = BackendRequirements {
-            backend: BackendId::P11,
-            required: CapabilityRequirements {
-                uprobe_multi: true,
-                cookies: true,
-                ..CapabilityRequirements::default()
-            },
-        };
-        assert!(req.is_satisfied_by(&runtime));
-        assert_eq!(req.backend, BackendId::P11);
     }
 }

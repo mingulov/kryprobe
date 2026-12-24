@@ -40,16 +40,8 @@ fn identical_pid_occurrences_also_violate_exactly_once() {
 
 #[test]
 fn single_and_missing_destination_controls() {
-    for sub in [["selftest", "synthetic"], ["report", "--system"]] {
-        assert!(parse(&[sub[0], sub[1], "--out", "selected"]).is_ok());
-        expect_usage(&[sub[0], sub[1], "--out"]);
-    }
-}
-
-// Proposed duplicate-destination behavior. Do not silently drop either request.
-#[test]
-fn two_synthetic_destinations_are_ambiguous() {
-    expect_usage(&["selftest", "synthetic", "--out", "first", "--out", "second"]);
+    assert!(parse(&["report", "--system", "--out", "selected"]).is_ok());
+    expect_usage(&["report", "--system", "--out"]);
 }
 
 #[test]
@@ -90,22 +82,6 @@ fn report_session_out_destination_controls() {
         "same",
         "--session-out",
         "same",
-    ]);
-}
-
-// Third --out site: selftest bpf shares the same exactly-once guard.
-#[test]
-fn selftest_bpf_destination_controls() {
-    assert!(parse(&["selftest", "bpf", "--out", "selected"]).is_ok());
-    assert!(parse(&["selftest", "bpf", "--calls", "3", "--out", "selected"]).is_ok());
-    expect_usage(&["selftest", "bpf", "--out"]);
-}
-
-#[test]
-fn two_bpf_destinations_are_ambiguous() {
-    expect_usage(&["selftest", "bpf", "--out", "first", "--out", "second"]);
-    expect_usage(&[
-        "selftest", "bpf", "--calls", "3", "--out", "first", "--out", "second",
     ]);
 }
 
@@ -189,7 +165,6 @@ fn repeated_live_value_flags_are_ambiguous() {
         );
     }
     expect_usage(&["check", "--system", "--policy", "a", "--policy", "b"]);
-    expect_usage(&["selftest", "bpf", "--calls", "3", "--calls", "4"]);
     // Repeating a switch cannot change its meaning: still accepted.
     assert!(parse(&["watch", "--system", "--system"]).is_ok());
 }
@@ -209,8 +184,6 @@ fn an_option_is_never_taken_as_a_value() {
             "5",
         ],
         &["check", "--system", "--policy", "--duration", "5"],
-        &["selftest", "synthetic", "--out", "--out"],
-        &["selftest", "bpf", "--out", "--calls", "3"],
         &["token", "mint", "--receipt", "--force"],
         &["boot", "capture", "--run-root", "--store-root", "/x"],
     ] {
@@ -274,16 +247,6 @@ fn lists_exit(command: &str, code: u8) -> bool {
 fn existing_help_exit_controls() {
     assert!(lists_exit("doctor", 3));
     assert!(lists_exit("check", 10));
-    assert!(lists_exit("selftest", 2));
-}
-
-#[test]
-fn selftest_help_lists_partial_and_unavailable_exits() {
-    let missing: Vec<_> = [3, 4]
-        .into_iter()
-        .filter(|n| !lists_exit("selftest", *n))
-        .collect();
-    assert!(missing.is_empty(), "selftest help omits exits {missing:?}");
 }
 
 /// A denied target exits 4 (a process of another user); help must not send readers to "internal failure".
@@ -308,8 +271,6 @@ fn command_reference_lists_every_option() {
         "check",
         "boot",
         "inspect",
-        "backends",
-        "selftest",
     ] {
         let documented: String = reference
             .lines()

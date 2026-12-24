@@ -25,10 +25,9 @@ const HOST_MANIFESTS: &[&str] = &[
 const INHERITED_KEYS: &[&str] = &["version", "edition", "license", "rust-version"];
 
 /// Excluded-from-workspace manifests whose explicit `version` must
-/// equal the workspace version (the BPF crates plus the GPL-2.0-only
+/// equal the workspace version (the BPF crate plus the GPL-2.0-only
 /// shared crate — all excluded, all explicit, all pinned in lockstep).
 const EXCLUDED_MANIFESTS: &[&str] = &[
-    "crates/bpf-spine/Cargo.toml",
     "crates/bpf-kcrypto/Cargo.toml",
     "crates/kryprobe-bpf-shared/Cargo.toml",
 ];
@@ -180,7 +179,6 @@ rust-version.workspace = true
     fn bpf_version_mismatch_is_a_violation() {
         let scratch = kryprobe_testkit::TempDir::named("manifest-gate").expect("scratch dir");
         let dir = scratch.path();
-        std::fs::create_dir_all(dir.join("crates/bpf-spine")).unwrap();
         std::fs::create_dir_all(dir.join("crates/bpf-kcrypto")).unwrap();
         std::fs::create_dir_all(dir.join("xtask")).unwrap();
         for rel in HOST_MANIFESTS {
@@ -191,11 +189,6 @@ rust-version.workspace = true
         std::fs::write(
             dir.join("Cargo.toml"),
             "[workspace]\n[workspace.package]\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("crates/bpf-spine/Cargo.toml"),
-            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
         std::fs::write(

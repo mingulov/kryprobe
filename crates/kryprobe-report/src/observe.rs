@@ -95,13 +95,6 @@ fn outcome_of(result: NativeResult) -> &'static str {
         // unobserved terminal has no wire outcome); the arm exists
         // only for exhaustiveness, never emitted.
         NativeResult::KCryptoUnknown => "unknown",
-        NativeResult::Synthetic { code } => {
-            if code == 0 {
-                "success"
-            } else {
-                "failure"
-            }
-        }
     }
 }
 
@@ -118,7 +111,6 @@ fn result_string(result: NativeResult) -> String {
         NativeResult::KCrypto { status } => status.to_string(),
         // Same unreachability contract as the outcome arm above.
         NativeResult::KCryptoUnknown => "unknown".to_owned(),
-        NativeResult::Synthetic { code } => code.to_string(),
     }
 }
 
@@ -127,27 +119,17 @@ fn namespace_of(result: NativeResult) -> &'static str {
         NativeResult::P11 { .. } => "pkcs11",
         NativeResult::OpenSsl { .. } => "openssl-provider",
         NativeResult::KCrypto { .. } | NativeResult::KCryptoUnknown => "kcrypto",
-        NativeResult::Synthetic { .. } => "synthetic",
     }
 }
 
 impl JsonlWriter {
-    /// Appends `operation_observation`; `Synthetic`/`Succeeded` fail closed.
-    /// The result variant is cross-checked too: a test-only `Synthetic`
-    /// result on a real backend (exactly what the driver test double
-    /// emits) refuses rather than stamping `synthetic` into
-    /// `native_namespace`.
+    /// Appends `operation_observation`; `Succeeded` fails closed.
     pub fn observation(
         &mut self,
         obs: &NativeObservation,
         extra: &ObservationExtra,
     ) -> Result<(), ReportError> {
-        let Some(backend) = obs.backend.as_wire_str() else {
-            return Err(ReportError::SyntheticBackend);
-        };
-        if matches!(obs.native_result, NativeResult::Synthetic { .. }) {
-            return Err(ReportError::SyntheticResult);
-        }
+        let backend = obs.backend.as_wire_str();
         if matches!(obs.native_result, NativeResult::KCryptoUnknown) {
             return Err(ReportError::UnknownNativeResult);
         }

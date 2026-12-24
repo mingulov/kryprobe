@@ -13,8 +13,8 @@ Choose the distribution before following this runbook:
 - Native RPM/DEB: `/usr/bin/kryprobe` points into `/usr/lib/kryprobe/bin`.
   The package manager owns that installation. Its installation does not grant
   file capabilities, start services or enable boot capture.
-- Standalone portable CLI: run offline commands directly; only its two
-  production sensors are embedded, not the external helper or spine fixture.
+- Standalone portable CLI: run offline commands directly; its two
+  production sensors are embedded, but not the external helper.
 - Full tarball or source installation: the instructions below use
   `packaging/install.sh` (`--prefix`, default `/usr/local`; `--destdir` for
   staged packaging). Do not use this installer to remove a native package.
@@ -45,14 +45,13 @@ release CLI and workload helper together. The CLI build requires
 `KRYPROBE_REQUIRE_PINS=1` and
 `KRYPROBE_PIN_OBJECTS=kcrypto.bpf.o=<sha256>,kcrypto-lifecycle.bpf.o=<sha256>`.
 Each digest is bound to its object name; swapping two trusted objects
-is refused. It stages six files atomically: the binary, helper, both objects,
-`spine_fixture` and `spine.bpf.o`. It writes
-`manifest.json` v4 and `sha256sums.txt` with that explicit payload set,
+is refused. It stages four files atomically: the binary, the helper and both objects.
+It writes `manifest.json` v3 and `sha256sums.txt` with that explicit payload set,
 and verifies that staged `doctor --versions` reports
 `profile_pins_enforced: true` with both paths and digests. The installer
 requires a byte-exact manifest and verifies every payload
-file before copying. It also accepts the four-file v3 stage of older
-releases; v1/v2 stages must be rebuilt. Never rebuild
+file before copying. The six-file stages (v4) of 0.5.0 to 0.11.0 need the
+installer of their own version. Never rebuild
 objects after pinning without rebuilding the host binary: the pin
 would name bytes that no longer exist. Later privileged lanes use an
 immutable staged executable owned by the task, never a mutable
@@ -65,10 +64,7 @@ $PREFIX/bin/kryprobe
 $PREFIX/bin/kryprobe-workload-helper
 $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o
 $PREFIX/bin/kryprobe-bpf/kcrypto-lifecycle.bpf.o
-$PREFIX/bin/spine_fixture                             (since v0.5.0)
-$PREFIX/kryprobe-bpf/spine.bpf.o                       (since v0.5.0)
-$PREFIX/share/kryprobe/install-receipt.v2              (since v0.5.0)
-$PREFIX/share/kryprobe/install-receipt.v1              (v3 stage or no stage)
+$PREFIX/share/kryprobe/install-receipt.v1
 ```
 
 The helper is installed without file capabilities. The receipt is
@@ -134,12 +130,9 @@ together:
    $PREFIX/bin/kryprobe-bpf/kcrypto.bpf.o` and `caps status`
    reports effective caps.
 4. **Re-mint after every binary swap.** No exceptions; step 2 is the
-   whole upgrade procedure between installs with the same receipt version.
-   Between v0.4.0 or older and v0.5.0, in either direction, the receipt
-   version changes: uninstall first (below), then install the other version.
-   The v0.5.0 installer refuses otherwise. The v0.4.0 installer does not
-   check; if it was run over v0.5.0, uninstall with the v0.4.0 installer and
-   then with the v0.5.0 one.
+   whole upgrade procedure. An upgrade from 0.5.0 to 0.11.0 also removes the
+   two test files that these versions installed, `bin/spine_fixture` and
+   `kryprobe-bpf/spine.bpf.o`. To go back to such a version, uninstall first.
 5. Rollback is the previous bundle + re-mint + `doctor` re-verify
    (binary + object + caps move as a unit in both directions).
 
@@ -181,88 +174,20 @@ features backported can work too. The
 [table of tested kernels](kcrypto-support.md#kernels-tested) has the
 limits of 5.10, 6.0 and RHEL 8. The request-lifecycle sensor needs fsession
 attach (type 58 — see ADR-0006); kernels without it refuse typed
-(`Unsupported`, never a silent no-op). The full profile × family
-× boundary × provider × kernel table is `docs/kcrypto-support.md`.
+(`Unsupported`, never a silent no-op).
 
-R&D runs so far (api-returns, `doctor` ready, rows flow under
-dm-crypt load): Rocky 9.9 (`5.14.0-741.22.1.el9_9`), Rocky 10.3
-(`6.12.0-264.16.1.el10_3`), each also with FIPS mode enabled
-(`fips_enabled=1`, non-approved algorithms refused by the kernel
-as expected). On both, request-lifecycle refuses typed (no
-fsession below 7.0). FIPS operators: switching the crypto policy
-reloads sshd and drops `ssh-ed25519` client keys — stage an RSA
-key before enabling FIPS on a remote host.
-
-## Privileged qualification
-
-Run `scripts/sudo-lane.sh --out /owned/new-run` from the selected
-worktree (through the project's Rust tool manager). This needs Python
-3.10+, `mount`, `unshare`, `setpriv`, and root or `sudo -n`. It builds with Cargo's
-JSON artifact output, records package/target/features and hashes, and
-checks the complete ignored-body inventory before privileged execution.
-It never chooses an executable by modification time. The TFM suite's
-host tests also run in `cargo xtask test bpf`; its three privileged
-bodies belong to this runtime-qualified lane.
-
-The runner stages both kcrypto objects, the selftest spine object and
-the current executables. The privileged executor copies the complete
-bundle into an owned tmpfs under `/run`, verifies every required file,
-and makes that root-owned copy read-only in a private mount namespace.
-Copies appear at compiled-in fixture paths, including a custom Cargo
-target directory. It holds `flock` with an ownership receipt and runs
-each of the 40 lane bodies in its reviewed `EXPECTED` inventory separately,
-with a 180-second deadline: 39 as root and the privilege-refusal proof
-under a recorded non-root UID. Four further bodies are inventoried as
-`OTHER_LANE` for the lab and vng guest runs.
-The lane uses its sealed, root-owned debug build with the explicit
-`KRYPROBE_ALLOW_UNPINNED=1` opt-in, recorded in `runtime.json`. It is
-not a substitute for testing the pinned release build. The setcap
-roundtrip uses a separate root-owned lane directory, never the shared
-world-writable temporary directory or a mutable worktree executable.
-An empty test result, timeout, unexplained `SKIP`, missing body or
-changed artifact fails. The guest-ledger body is recorded as
-`OTHER_LANE` and remains the responsibility of `scripts/kcrypto-lab.py`.
-
-`--prepare-only` builds and seals without privilege;
-`--run-prepared /owned/new-run` executes those bytes, including inside
-an owned VM with the same checkout paths. A prepared directory permits
-one execution attempt; use a fresh bundle for a repeat. Preparation
-requires a lab traffic generator: `--traffic-generator PATH` snapshots
-an explicitly supplied file (the default input is `/tmp/kcrypto_gen.py`).
-Tests receive the verified runtime copy through an explicit path;
-there is no ambient `/tmp` fallback during a lane run. Its input path
-and digest are recorded. Absent prerequisites cannot produce a green result.
-
-Cancellation closes the wrapper's custody pipe. The executor terminates
-and reaps its owned descendants, including children that started another
-session, before releasing the lock. The runner creates no PID namespace:
-kernel TGIDs and test traffic identities remain in the same namespace.
-If a child cannot yet be reaped, the lock remains held and cleanup is
-reported as pending; the enclosing VM supervisor supplies the final bound.
-
-`results.json`, `summary.json`, `ownership.json`, Cargo messages and
-per-body commands/logs remain in the run directory. Exit 0 means every
-required privileged body passed (a pressure-only selftest-bpf partial —
-exit 3, both kinds observed, session_end PARTIAL, receipt in
-summary.json `accepted_partials`; drop/trunc anomaly receipts still
-fail — passes its body). Exit 1 means failure. Exit 4 means
-the lane lock is held or the runtime proves lifecycle fsession refusal;
-each affected body is explicitly `SUPPORTED_REFUSAL`, never `PASS`.
-The aggregate results remain visible on that kernel. No mount outside
-the private namespace is changed.
+On FIPS hosts: switching the crypto policy reloads sshd and drops
+`ssh-ed25519` client keys. Stage an RSA key before enabling FIPS on a
+remote host.
 
 ## Supervision and cgroup notes
 
-v0.1 has no daemon mode and no cgroup integration:
-`watch`/`report`/`check` are foreground batch commands, and workload
-selectors (`--pid`, `--tree`, `--cgroup`, `--unit`) are deferred
-past v0.1 and rejected when passed. Supervise kryprobe like any
-batch job (a timer or a supervised one-shot); it needs no
-cgroup placement of its own. BPF links and maps live exactly as long
-as the kryprobe process — killing it detaches everything, so there
+KryProbe has no daemon mode. Supervise it like any batch job, with a timer or
+a supervised one-shot. BPF links and maps live exactly as long
+as the kryprobe process: killing it detaches everything, so there
 is no stale-pin cleanup for operator-owned bpffs objects.
 
-v0.5.0 adds two opt-in systemd units (see
+Two opt-in systemd units record a system start (see
 `docs/kcrypto-boot-capture.md`): `kryprobe-boot.service` (a
 `Type=notify` gated capture before `cryptsetup-pre.target`, with an
 owned `ExecStopPost` failure handler) and
@@ -274,7 +199,5 @@ via `kryprobe boot units`.
 
 ## Elevated-mode hygiene
 
-- Never run elevated with a poisoned environment: `KRYPROBE_BPF_DIR`,
-  `KRYPROBE_BPF_OBJ` and `KRYPROBE_FIXTURE` are dev-only overrides and are
-  ignored when elevated, but prefer a clean env and a neutral CWD for root
-  runs anyway.
+- `KRYPROBE_BPF_DIR` is only for development and is ignored when elevated, but
+  prefer a clean environment and a neutral directory for root runs anyway.

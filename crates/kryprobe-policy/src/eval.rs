@@ -63,7 +63,6 @@ pub(crate) fn source_name(backend: BackendId) -> &'static str {
         BackendId::KCrypto => "kernel-crypto",
         BackendId::P11 => "p11",
         BackendId::OpenSsl => "openssl",
-        BackendId::Synthetic => "synthetic",
     }
 }
 

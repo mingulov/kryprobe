@@ -20,8 +20,7 @@ before reading the rest.
 - `symbols`: the kcrypto trace points are absent from the running
   kernel (kallsyms/BTF lookup failed). Confirm the kernel still
   provides them (`doctor -v` names the missing point);
-  a kernel upgrade moved or renamed them → escalate (new kernel
-  needs a lane re-run before it is trusted).
+  after a kernel upgrade that moved or renamed them, a newer KryProbe is needed.
 - `caps`: the process has no BPF capability. `caps status` says
   whether the binary lost its file caps (see cap-loss recovery
   below).
@@ -99,33 +98,10 @@ re-mint caps onto the restored binary (the swap stripped them),
 and confirm `verdict: ready` plus matching `doctor --versions`
 digests before resuming captures.
 
-## When to escalate to a privileged lane re-run
+## Not an outage
 
-Re-run `scripts/sudo-lane.sh` (with the lane lock) when:
-
-- the kernel, toolchain, or BPF objects changed (attach/drain
-  behavior is kernel-sensitive);
-- `doctor` is green but captures still fail (the lane asserts
-  the paths `doctor` only probes);
-- after any H-SEC-01 response, before returning the host to
-  service.
-
-If the lane host is unavailable, record `NOT_RUN` per
-`AGENTS.md` — a skipped lane is data, never a pass.
-
-## Accepted release limitations (R1)
-
-Do not page on these — they are accepted, documented behavior:
-
-- A `partial` verdict with `missing: [capture-integrity,
-  completion]` is the declared honest state (completion is
-  unobserved by design), not an outage.
-- P7 E08 soak on 7.2.6 is NOT_RUN (single-kernel soak
-  accepted); unreferenced-finup observations stay residual
-  (see `docs/kcrypto-support.md` §P9 + route note 3).
-- Measurements with any nonzero unexpected-loss counter are
-  outside the qualified envelope — re-run quieter/shorter
-  rather than ratioing them (`docs/bench-thresholds.md` P9).
-- Pre-attach boot traffic is unobserved; request-lifecycle on
-  the 6.12 floor refuses typed exit 4 (floor limitation, not
-  a fault).
+- An older report (`--require-ready`, `check`) that ends as `partial` with
+  `missing: [capture-integrity, completion]`: these formats never claim that work which
+  the kernel queued has finished.
+- `request-lifecycle` ends with exit code 4 on kernels before 7.0.
+- Crypto from before KryProbe was attached is not seen, also not at a system start.

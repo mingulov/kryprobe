@@ -82,40 +82,14 @@ impl IntegritySummary {
                 .saturating_add(other.queued_attribution_omissions),
         }
     }
-
-    /// Session rollup over per-backend counters: field-wise saturating sum.
-    ///
-    /// This is the one rollup site: the driver and all future consumers
-    /// total per-backend summaries through this, never through ad-hoc
-    /// folds. Saturates at `u64::MAX` per counter (counters never wrap);
-    /// the empty rollup is zero (no backends, no observed loss).
-    /// Shared-layer losses are not per-backend sums: they accrue once
-    /// outside this, via [`SharedLosses`] fed to the driver report.
-    #[must_use]
-    pub fn rollup<'a, I>(summaries: I) -> Self
-    where
-        I: IntoIterator<Item = &'a IntegritySummary>,
-    {
-        summaries
-            .into_iter()
-            .fold(Self::default(), |total, summary| {
-                total.saturating_add(*summary)
-            })
-    }
 }
 
 /// Shared-layer losses: ring/queue/drain counters observed in privilege
 /// land, outside any backend (BPF `LOSS[0]` ringbuf reservation failures
 /// plus the drain thread's userspace queue drops).
 ///
-/// Ownership: the sole producer is the drain→driver path (privilege
-/// `drain::DrainStats` supplies both observation points in one value);
-/// the sole consumer is
-/// [`DriverReport::feed_shared_losses`](crate::backend::DriverReport::feed_shared_losses),
-/// which accrues it once outside the per-backend sums. The restricted
-/// shape is deliberate: the shared transport can observe only these two
-/// counters, so backend-scoped counters are inexpressible here and can
-/// never double-count through the shared path.
+/// `drain::DrainStats` has both. The other counters belong to the sensor and
+/// cannot be given here, so nothing is counted twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct SharedLosses {
     /// Ringbuf reservation failures (BPF `LOSS[0]`).
@@ -214,56 +188,5 @@ mod tests {
             IntegritySummary::from(SharedLosses::default()),
             IntegritySummary::default()
         );
-    }
-
-    #[test]
-    fn rollup_sums_disjoint_counters_exactly_once() {
-        let first = IntegritySummary {
-            ring_reservation_failures: 3,
-            unmatched_entries: 1,
-            ..IntegritySummary::default()
-        };
-        let second = IntegritySummary {
-            user_queue_drops: 7,
-            budget_omissions: 2,
-            ..IntegritySummary::default()
-        };
-        assert_eq!(
-            IntegritySummary::rollup([&first, &second]),
-            IntegritySummary {
-                ring_reservation_failures: 3,
-                user_queue_drops: 7,
-                unmatched_entries: 1,
-                budget_omissions: 2,
-                ..IntegritySummary::default()
-            }
-        );
-    }
-
-    #[test]
-    fn rollup_saturates_instead_of_wrapping() {
-        let high = IntegritySummary {
-            ring_reservation_failures: u64::MAX,
-            ..IntegritySummary::default()
-        };
-        let low = IntegritySummary {
-            ring_reservation_failures: 1,
-            user_queue_drops: 1,
-            ..IntegritySummary::default()
-        };
-        assert_eq!(
-            IntegritySummary::rollup([&high, &low]),
-            IntegritySummary {
-                ring_reservation_failures: u64::MAX,
-                user_queue_drops: 1,
-                ..IntegritySummary::default()
-            }
-        );
-    }
-
-    #[test]
-    fn empty_rollup_is_zero() {
-        let none: [&IntegritySummary; 0] = [];
-        assert_eq!(IntegritySummary::rollup(none), IntegritySummary::default());
     }
 }

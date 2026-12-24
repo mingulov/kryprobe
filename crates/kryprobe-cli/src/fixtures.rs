@@ -277,7 +277,6 @@ pub(crate) fn outcome_with(
         lifecycle_totals: None,
         fence: None,
         fips: None,
-        stop: None,
         // Non-workload fixture: no helper, no terminal, no capture.
         workload_preflight: None,
         workload_terminal: None,

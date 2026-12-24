@@ -228,7 +228,6 @@ fn finish_outcome(
         lifecycle_totals: None,
         fence: None,
         fips: None,
-        stop: None,
         workload_preflight: Some(preflight),
         workload_terminal: None,
         workload_capture: Some(WorkloadCapture {

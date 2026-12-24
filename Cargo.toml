@@ -2,16 +2,14 @@
 [workspace]
 resolver = "2"
 members = ["xtask", "crates/kryprobe-abi", "crates/kryprobe-testkit", "crates/kryprobe-core", "crates/kryprobe-privilege", "crates/kryprobe-report", "crates/kryprobe-policy", "crates/kryprobe-cli", "crates/kryprobe-workload-helper"]
-# crates/bpf-spine and crates/bpf-kcrypto are excluded: the bpf-target
-# `no_std` bins never enter the host build (osslscope precedent: BPF
-# objects built separately with the pinned nightly + bpf-linker lane,
-# see docs/dependencies/pins.md in T7).
+# crates/bpf-kcrypto is excluded: `cargo xtask build --bpf` builds it with
+# another toolchain (docs/dependencies/pins.md).
 # crates/kryprobe-bpf-shared is excluded: GPL-2.0-only code shared
 # between the BPF objects and host tests (tier-2 C3 license MAJOR,
 # owner-approved option A) — a host-workspace member would inherit
 # GPL-3.0-or-later and reintroduce the incompatibility. Its
 # fmt/clippy/tests run as an explicit `xtask check` step.
-exclude = ["crates/bpf-spine", "crates/bpf-kcrypto", "crates/kryprobe-bpf-shared"]
+exclude = ["crates/bpf-kcrypto", "crates/kryprobe-bpf-shared"]
 
 # Shared package metadata (BP-L4): every member inherits via
 # `<key>.workspace = true` (enforced by `xtask check`'s manifest

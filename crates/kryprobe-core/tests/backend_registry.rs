@@ -18,8 +18,6 @@ fn caps() -> &'static BackendCapabilities {
         backend: BackendId::P11,
         name: "stub",
         required: kryprobe_core::plan::CapabilityRequirements {
-            uprobe_multi: false,
-            cookies: false,
             ringbuf: false,
             btf: false,
         },
@@ -53,11 +51,7 @@ impl Backend for StubBackend {
         Err(BackendError::Unsupported(UnsupportedReason::new("stub")))
     }
 
-    fn configure(
-        &self,
-        _ctx: &mut ConfigureContext<'_>,
-        _plan: &BackendPlan,
-    ) -> Result<(), BackendError> {
+    fn configure(&self, _ctx: &ConfigureContext, _plan: &BackendPlan) -> Result<(), BackendError> {
         Err(BackendError::Unsupported(UnsupportedReason::new("stub")))
     }
 
@@ -107,11 +101,7 @@ impl Backend for DropBackend {
         Err(BackendError::Unsupported(UnsupportedReason::new("stub")))
     }
 
-    fn configure(
-        &self,
-        _ctx: &mut ConfigureContext<'_>,
-        _plan: &BackendPlan,
-    ) -> Result<(), BackendError> {
+    fn configure(&self, _ctx: &ConfigureContext, _plan: &BackendPlan) -> Result<(), BackendError> {
         Err(BackendError::Unsupported(UnsupportedReason::new("stub")))
     }
 

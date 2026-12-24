@@ -343,8 +343,6 @@ static K5_FAKE_CAPS: kryprobe_core::backend::BackendCapabilities =
         backend: kryprobe_core::enums::BackendId::KCrypto,
         name: "k5-fake-kcrypto",
         required: kryprobe_core::plan::CapabilityRequirements {
-            uprobe_multi: false,
-            cookies: false,
             ringbuf: false,
             btf: false,
         },
@@ -384,14 +382,13 @@ impl kryprobe_core::backend::Backend for K5Fake {
     ) -> Result<kryprobe_core::backend::BackendPlan, kryprobe_core::error::BackendError> {
         Ok(kryprobe_core::backend::BackendPlan {
             backend: kryprobe_core::enums::BackendId::KCrypto,
-            probes: Vec::new(),
             required: K5_FAKE_CAPS.required,
         })
     }
 
     fn configure(
         &self,
-        _ctx: &mut kryprobe_core::backend::ConfigureContext<'_>,
+        _ctx: &kryprobe_core::backend::ConfigureContext,
         _plan: &kryprobe_core::backend::BackendPlan,
     ) -> Result<(), kryprobe_core::error::BackendError> {
         Ok(())
@@ -423,8 +420,6 @@ fn k5_registry() -> kryprobe_core::backend::BackendRegistry {
 fn k5_open_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: "test".to_owned(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,

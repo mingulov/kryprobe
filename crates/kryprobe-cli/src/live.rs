@@ -38,25 +38,24 @@ use crate::workload::{
 use kryprobe_abi::kcrypto_agg::{KFAM_AHASH, kh_of};
 use kryprobe_core::backend::{
     Backend, BackendPlan, BackendRegistry, BackendSummary, ConfigureContext, DecodeContext,
-    DetectContext, DriverReport, FinalizeContext, PlanContext, RawEvent,
+    DetectContext, FinalizeContext, PlanContext, RawEvent,
 };
-use kryprobe_core::budget::BudgetManager;
 use kryprobe_core::capability::RuntimeCapabilities;
 use kryprobe_core::enums::{BackendId, CaptureMode, CoverageStatus};
 use kryprobe_core::error::BackendError;
 use kryprobe_core::evidence::{
     CoverageSummary, DimensionCounter, DimensionCoverage, IntegritySummary, NativeObservation,
-    SharedLosses, ValidityInterval,
+    ValidityInterval,
 };
 use kryprobe_core::ids::{IdIssuer, PlanGeneration, SessionId};
 use kryprobe_core::kcrypto::RequestRecord;
-use kryprobe_core::plan::{CapabilityRequirements, PlanBudget};
+use kryprobe_core::plan::CapabilityRequirements;
 use kryprobe_core::session::{SessionController, SessionState};
 use kryprobe_core::workload::SnapshotConsistency;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::{
-    AttachGaps, ConfiguredPoint, HookCoverage, drift_reason_for_program,
-    expected_attach_points_for, resolve_hook_coverage,
+    AttachGaps, ConfiguredPoint, HookCoverage, drift_reason_for_program, expected_attach_points,
+    resolve_hook_coverage,
 };
 use kryprobe_privilege::host::{SIGINT_SEEN, monotonic_ns, stop_waiting_for_readers};
 use kryprobe_privilege::kallsyms::{SymTable, read_kallsyms};
@@ -94,17 +93,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+mod audit;
 pub mod canary;
-pub mod telemetry;
-use self::telemetry::{
+pub use self::audit::render_enrichment_line;
+use self::audit::{
     audit_attach_line, audit_attach_line_hooks, audit_attach_line_unavailable, audit_object_line,
 };
-pub use self::telemetry::{
-    render_enrichment_line, telemetry_ctx_line, telemetry_detail_occupancy_line,
-    telemetry_miss_line, telemetry_occupancy_line, telemetry_stop_line, telemetry_tick_line,
-};
-#[cfg(test)]
-use kryprobe_privilege::kcrypto_snapshot::{AggOccupancy, CtxTerminal};
 
 /// The only source captured live in v0.1.
 pub const LIVE_SOURCE: &str = "kernel-crypto";
@@ -137,11 +131,7 @@ fn emit_audit(json_audit: bool, line: &str) {
 /// and darkened skip, always named) plus the v0.5.0 P3 AEAD
 /// lengths twins whose mains validated (L3 Y1: attach counts
 /// programs — one link per program, twins included — so the
-/// expected counts programs too), minus the AF gate-attach
-/// mask-withheld programs for the active field config (via
-/// [`expected_attach_points_for`] — same rule as the loader entry
-/// filter, so an isolated session still reads Full, never
-/// systematic Partial). A BTF failure degrades to
+/// expected counts programs too). A BTF failure degrades to
 /// empty — bring-up already failed closed by then, so this only
 /// feeds counters, never a gate. Session start calls this once
 /// and passes the pieces down; the end-of-session note re-reads
@@ -149,9 +139,7 @@ fn emit_audit(json_audit: bool, line: &str) {
 /// against a minutes-long session.
 pub(crate) fn hook_coverage() -> (usize, HookCoverage) {
     let coverage = resolve_hook_coverage().unwrap_or_default();
-    let expected =
-        expected_attach_points_for(&coverage, kryprobe_privilege::perf_fields::active_config());
-    (expected, coverage)
+    (expected_attach_points(&coverage), coverage)
 }
 
 /// One audit point word: the doctor vocabulary, except a skipped
@@ -335,58 +323,6 @@ impl Default for LiveConfig {
             workload: false,
         }
     }
-}
-
-/// Session-stop spans (R1 stop-cost gap): teardown telemetry,
-/// never validity input. Measured inside the session tail
-/// (quiesce → outcome assembly); the render span + wall total
-/// join in `cmd_report`, which emits the single stop line.
-/// `finish_us` is profile-shaped: agg = `sensor.finish()` (drain
-/// stop); lifecycle = the P7-N5 stop-phase reconcile
-/// (fence → bounded drain → close → quiet → finish).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionStop {
-    /// Stop-phase reconcile + drain stop in µs (profile-shaped,
-    /// see above).
-    pub finish_us: u64,
-    /// `backend.finalize()` in µs.
-    pub finalize_us: u64,
-    /// Report assembly (feed + integrity + coverage) in µs.
-    pub assemble_us: u64,
-    /// Session end (tick loop break) — the stop wall starts here.
-    pub ended: Instant,
-}
-
-/// Whole microseconds elapsed since `t` (saturating at `u64::MAX`
-/// seconds — stop spans never approach it).
-fn us_since(t: Instant) -> u64 {
-    let elapsed = t.elapsed();
-    elapsed
-        .as_secs()
-        .saturating_mul(1_000_000)
-        .saturating_add(u64::from(elapsed.subsec_micros()))
-}
-
-/// R1 stop telemetry (machine-readable): one line joining the
-/// session spans (`LiveOutcome.stop`) with the render + write span
-/// measured from `t_render`. `total_us` spans session end → output
-/// written; it is a SUPERSET of the sub-spans (residual =
-/// uninstrumented teardown: map/drain close, detach, the
-/// post-session agg occupancy walk, scheduling).
-/// Without session spans the total covers render + write only and
-/// the sub-spans read `null` — honest, never silent zero. Shared
-/// by the `watch` and `report` finish paths: every clean session
-/// ends with exactly one stop line.
-pub fn emit_stop_line(outcome: &LiveOutcome, t_render: std::time::Instant, stderr: &mut dyn Write) {
-    let render_us = us_since(t_render);
-    let total_us = outcome
-        .stop
-        .map_or(render_us, |spans| us_since(spans.ended).max(render_us));
-    let _ = writeln!(
-        stderr,
-        "{}",
-        telemetry_stop_line(total_us, outcome.stop.as_ref(), render_us)
-    );
 }
 
 /// Human `FENCE ...` line body (D4.3): `quiescent
@@ -702,11 +638,6 @@ pub struct LiveOutcome {
     /// was never read, e.g. hand-fed fixtures). Rendered, never a
     /// coverage input.
     pub fips: Option<crate::runtime_facts::FipsState>,
-    /// Session-stop spans (R1 telemetry): `Some` on governed
-    /// sessions that time their tail; never rendered into the
-    /// report (the renderer field-picks — this rides the stderr
-    /// telemetry line via `cmd_report` instead).
-    pub stop: Option<SessionStop>,
     /// M1 workload helper preflight (`Some` exactly when
     /// `LiveConfig.workload` is set): the verified launch target or
     /// the typed reason metadata is unavailable. Established before
@@ -2884,17 +2815,10 @@ fn drive_session_inner(
                 u64::from(snap.drops),
             );
         }
-        kryprobe_privilege::note!(
-            "{}",
-            telemetry_tick_line(barrier_id, snap.lagmax_ns.map(|ns| ns / 1000))
-        );
         sleep_tick(tick_ms, stop);
     }
-    let t_stop = Instant::now();
     hop(controller, SessionState::Quiescing, "session quiesce")?;
-    let t_finish = Instant::now();
     let terminal = sensor.finish()?;
-    let finish_us = us_since(t_finish);
     terminal
         .validate_interval()
         .map_err(|err| backend_err("live terminal interval", err))?;
@@ -2956,11 +2880,9 @@ fn drive_session_inner(
             }
         }
     }
-    // Finalize ONCE, then the shared feed ONCE.
     // All-`NotRun` baseline is core's (1B-H1): the backend ignores its
     // context — it assesses its own sensor.
     let notrun = CoverageSummary::not_run();
-    let t_finalize = Instant::now();
     let summary = backend
         .finalize(&FinalizeContext {
             session,
@@ -2968,21 +2890,11 @@ fn drive_session_inner(
             integrity: &baseline,
         })
         .map_err(|err| backend_err("live finalize", err))?;
-    let finalize_us = us_since(t_finalize);
-    let t_assemble = Instant::now();
     // Each retained terminal measurement contributes once: backend ring/who
     // indicators and shared queue refusal are disjoint owners.
     let drops = terminal.snapshot.drops;
-    let mut report = DriverReport::default();
-    // 1B-L4: checked transitions only — no field assignment.
-    report.extend_observations(observations);
-    report.push_summary(summary);
-    report
-        .feed_shared_losses(shared_losses_from_drain(&terminal.drain))
-        .map_err(|err| LiveError::Internal(format!("live shared feed: {err}")))?;
-    let integrity = report
-        .session_integrity_checked()
-        .map_err(|err| LiveError::Internal(format!("live session integrity: {err}")))?;
+    let shared = shared_losses_from_drain(&terminal.drain);
+    let integrity = summary.integrity.saturating_add(shared.into());
     // P2B terminal reconcile inputs (evaluated exactly once at
     // quiescence — the shared helper below, which the Q3
     // lane-substitution pins drive with scripted terminal
@@ -2990,7 +2902,7 @@ fn drive_session_inner(
     // drain's identities (folded above).
     let kdrop_sites = terminal.drops;
     // ADR-0013: api-returns reports surface the kernel miss terminal
-    // (workload mode keeps its own read + telemetry below — no
+    // (workload mode keeps its own read below — no
     // double-read). Fail-soft: an unreadable terminal stays `None`
     // and the coverage keeps its `unmeasured` reason counter.
     let api_misses = if cfg.workload {
@@ -2998,9 +2910,6 @@ fn drive_session_inner(
     } else {
         concrete.and_then(|c| c.session_miss_terminal(generation).ok())
     };
-    if let Some(misses) = &api_misses {
-        kryprobe_privilege::note!("{}", telemetry_miss_line(misses));
-    }
     let kernel_misses = api_misses.as_ref().and_then(measured_misses);
     let reconcile = reconcile_terminal_sample(
         &terminal,
@@ -3036,7 +2945,7 @@ fn drive_session_inner(
         drops: kdrop_sites,
         kernel_misses,
         snapshot_quiescent: matches!(terminal.fence, CloseOutcome::Quiescent(_)),
-        observations_decoded: report.observations().len() as u64,
+        observations_decoded: observations.len() as u64,
         interval: ValidityInterval {
             start_ns: terminal.started_ns,
             end_ns: Some(terminal.snapshot.monotonic_ns),
@@ -3052,11 +2961,10 @@ fn drive_session_inner(
     // Unhooked-route diagnostic (human stderr only): setup rows
     // without operation rows mean idle transforms or unhookable
     // traffic — either way the zero must not stand unexplained.
-    note_setup_without_ops(report.observations());
+    note_setup_without_ops(&observations);
     hop(controller, SessionState::Finalized, "session finalize")?;
-    let assemble_us = us_since(t_assemble);
     Ok(LiveOutcome {
-        observations: report.take_observations(),
+        observations,
         summary,
         coverage,
         integrity,
@@ -3078,12 +2986,6 @@ fn drive_session_inner(
         // D4.6: the host FIPS mode rides the outcome to the saved
         // report (read once at finalize, either profile).
         fips: Some(crate::runtime_facts::kernel_fips_state()),
-        stop: Some(SessionStop {
-            finish_us,
-            finalize_us,
-            assemble_us,
-            ended: t_stop,
-        }),
         // The helper preflight rides in at the orchestrator (it is
         // established before capture, outside the tick driver).
         workload_preflight: None,
@@ -3259,9 +3161,6 @@ fn drive_lifecycle_session_inner(
     let mut last_display: Option<Instant> = None;
     let mut display_completed = 0u64;
     let mut display_records = 0u64;
-    // R1 drain-lag telemetry: window maxima fold into the display
-    // accumulator (same cadence as the human progress line).
-    let mut display_lagmax_ns: Option<u64> = None;
     // `Unknown`-terminal records counted from the records
     // themselves: the ambiguous reducer branch emits `Unknown`
     // without touching `unfinished`, so the ledger alone cannot
@@ -3339,9 +3238,6 @@ fn drive_lifecycle_session_inner(
             let completed = sensor.take_completed()?;
             window_completed += completed.len() as u64;
             window_records += drained.records as u64;
-            if let Some(lag) = drained.lagmax_ns {
-                display_lagmax_ns = Some(display_lagmax_ns.map_or(lag, |prev| prev.max(lag)));
-            }
             decode_records(completed, &mut observations)?;
             interrupted |= SIGINT_SEEN.load(Ordering::Relaxed);
             if drained.records == 0 && !drained.busy {
@@ -3374,15 +3270,8 @@ fn drive_lifecycle_session_inner(
                 // display updates; stopping flushes the pending totals.
                 report(barrier_id, display_completed, display_records);
             }
-            // R1 drain-lag telemetry (machine-readable; the progress
-            // line above stays human-only by contract).
-            kryprobe_privilege::note!(
-                "{}",
-                telemetry_tick_line(barrier_id, display_lagmax_ns.map(|ns| ns / 1000))
-            );
             display_completed = 0;
             display_records = 0;
-            display_lagmax_ns = None;
             last_display = Some(display_now);
         }
         if stopped {
@@ -3404,8 +3293,6 @@ fn drive_lifecycle_session_inner(
     // teardown drains below can add their own omissions (those are
     // teardown-only and must not wear the cap label).
     let cap_stopped = omitted.get() > 0;
-    // R1 stop wall starts at the loop break (session end).
-    let t_stop = Instant::now();
     // Observing -> Quiescing: the loop stopped taking new work.
     hop(controller, SessionState::Quiescing, "lifecycle quiesce")?;
     // Stop-time reconciliation, P7-N5 contracted phase order
@@ -3459,11 +3346,7 @@ fn drive_lifecycle_session_inner(
     backend.note_output_omissions(omitted.get());
     // Quiescing -> Draining: queued events become evidence now.
     hop(controller, SessionState::Draining, "lifecycle drain")?;
-    // R1: the P7-N5 stop phase ends here; its wall is `finish_us`.
-    let finish_us = us_since(t_stop);
-    // Finalize ONCE, then the shared feed ONCE.
     let notrun = CoverageSummary::not_run();
-    let t_finalize = Instant::now();
     let summary = backend
         .finalize(&FinalizeContext {
             session,
@@ -3471,24 +3354,10 @@ fn drive_lifecycle_session_inner(
             integrity: &baseline,
         })
         .map_err(|err| backend_err("live lifecycle finalize", err))?;
-    let finalize_us = us_since(t_finalize);
-    let t_assemble = Instant::now();
     let ledger = sensor.ledger()?;
-    let mut report = DriverReport::default();
-    report.extend_observations(std::mem::take(&mut observations));
-    report.push_summary(summary);
-    // Empty shared feed (required, but zero): the lifecycle drain
-    // lives INSIDE the backend, so its ring reserve failures and
-    // retention drops already ride the summary integrity above —
-    // feeding the same counters here would double-count through
-    // `session_integrity` (which adds the shared feed on top of the
-    // per-backend sums). Nothing outside any backend observed loss.
-    report
-        .feed_shared_losses(SharedLosses::new(0, 0))
-        .map_err(|err| LiveError::Internal(format!("live lifecycle shared feed: {err}")))?;
-    let integrity = report
-        .session_integrity_checked()
-        .map_err(|err| LiveError::Internal(format!("live lifecycle session integrity: {err}")))?;
+    // The drain of this sensor is inside the backend, so the summary has its
+    // losses already.
+    let integrity = summary.integrity;
     let close = LifecycleCloseStats {
         unknown_terminals,
         omitted: omitted.get(),
@@ -3501,7 +3370,7 @@ fn drive_lifecycle_session_inner(
             &manifest(LifecycleProfile::RequestLifecycle),
             &read_kallsyms(),
         ),
-        report.observations().len() as u64,
+        observations.len() as u64,
         &close,
         ValidityInterval {
             start_ns: first_wall,
@@ -3527,19 +3396,6 @@ fn drive_lifecycle_session_inner(
         omitted.get(),
         unknown_terminals,
         close.backlog_bytes,
-    );
-    let assemble_us = us_since(t_assemble);
-    // R1 occupancy telemetry (machine-readable): the ledger
-    // equation + close backlog. Emitted after the span closes
-    // (telemetry never measures itself).
-    kryprobe_privilege::note!(
-        "{}",
-        telemetry_detail_occupancy_line(
-            lifecycle_totals.admitted,
-            lifecycle_totals.emitted,
-            lifecycle_totals.unfinished,
-            close.backlog_bytes,
-        )
     );
     // P2D capture window: requested from the config, actual from
     // the coverage walls (the ring-clock interval every dimension
@@ -3567,7 +3423,7 @@ fn drive_lifecycle_session_inner(
         stop_reason: lifecycle_stop_reason,
     };
     Ok(LiveOutcome {
-        observations: report.take_observations(),
+        observations,
         summary,
         coverage,
         integrity,
@@ -3582,12 +3438,6 @@ fn drive_lifecycle_session_inner(
         fence: None,
         // D4.6: FIPS mode is host state, profile-independent.
         fips: Some(crate::runtime_facts::kernel_fips_state()),
-        stop: Some(SessionStop {
-            finish_us,
-            finalize_us,
-            assemble_us,
-            ended: t_stop,
-        }),
         // The lifecycle profile carries no `KCTX` maps: workload
         // views refuse it before capture (argument layer), so these
         // stay `None` here by construction.
@@ -3823,13 +3673,9 @@ fn run_lifecycle_session_inner(
     gate_check("session", &backend.capabilities().required, runtime)?;
     // Created -> Qualified: capabilities probed present.
     hop(controller, SessionState::Qualified, "session qualify")?;
-    // Harness-style session state (fresh ids, open budgets; the
-    // driver owns the zero integrity baseline).
+    // Harness-style session state (fresh ids).
     let session = SessionId::new(1);
     let generation = PlanGeneration::new(1);
-    // Wide-open session budget is core's (1B-H1): the session gates
-    // on privilege/BTF, not on budgets.
-    let mut budget = BudgetManager::new(PlanBudget::open());
     let issuer = IdIssuer::default();
     // Qualified -> Discovering: targets and objects resolve now.
     hop(controller, SessionState::Discovering, "session discover")?;
@@ -3848,10 +3694,9 @@ fn run_lifecycle_session_inner(
     note_attaching();
     backend
         .configure(
-            &mut ConfigureContext {
+            &ConfigureContext {
                 session,
                 generation,
-                budget: &mut budget,
             },
             &plan,
         )
@@ -4393,13 +4238,9 @@ fn run_live_session_inner(
     gate_check("session", &backend.capabilities().required, runtime)?;
     // Created -> Qualified: capabilities probed present.
     hop(controller, SessionState::Qualified, "session qualify")?;
-    // Harness-style session state (fresh ids, open budgets; the
-    // driver owns the zero integrity baseline).
+    // Harness-style session state (fresh ids).
     let session = SessionId::new(1);
     let generation = PlanGeneration::new(1);
-    // Wide-open session budget is core's (1B-H1): the session gates
-    // on privilege/BTF, not on budgets.
-    let mut budget = BudgetManager::new(PlanBudget::open());
     let issuer = IdIssuer::default();
     // Qualified -> Discovering: targets and objects resolve now.
     hop(controller, SessionState::Discovering, "session discover")?;
@@ -4434,10 +4275,9 @@ fn run_live_session_inner(
     note_attaching();
     backend
         .configure(
-            &mut ConfigureContext {
+            &ConfigureContext {
                 session,
                 generation,
-                budget: &mut budget,
             },
             &plan,
         )
@@ -4630,18 +4470,9 @@ fn run_live_session_inner(
             Some(&progress),
             canary::CompletionRoute::for_receipt(canary_receipt.as_ref())?,
         )?;
-        if let Ok(occupancy) = concrete.session_occupancy(generation) {
-            kryprobe_privilege::note!("{}", telemetry_occupancy_line(&occupancy));
-        }
-        // M1 terminal ctx account (same frozen maps, next line): a
-        // session-state failure omits the line and the M1 judge fails
-        // the leg closed (no attribution evidence, no validity).
-        if let Ok(ctx) = concrete.session_ctx_terminal(generation) {
-            kryprobe_privilege::note!("{}", telemetry_ctx_line(&ctx));
-        }
         outcome.workload_preflight = workload_preflight;
         // M1 workload join: the post-finish `KCTX` walk (same frozen
-        // maps as the telemetry account above) meets the terminal
+        // maps) meets the terminal
         // natives. A refused walk on a decided gated session fails
         // the attribution while the session survives (tier-2 P2W
         // finding 2); any other unreadable walk is unusable capture
@@ -4662,7 +4493,6 @@ fn run_live_session_inner(
                     reason: "miss terminal read refused (fence unproven)".to_owned(),
                 },
             };
-            kryprobe_privilege::note!("{}", telemetry_miss_line(&misses));
             if let Some(reconcile) = outcome.terminal_reconcile.as_mut() {
                 reconcile.kernel_misses = measured_misses(&misses);
             }
@@ -4852,213 +4682,9 @@ mod tests {
         assert!(!setup_without_ops(&[alloc(), fin]));
     }
 
-    #[test]
-    fn telemetry_tick_line_vectors() {
-        // Twinned with the Python `parse_telemetry` consumer (v1).
-        assert_eq!(
-            telemetry_tick_line(3, Some(310)),
-            "kryprobe: telemetry {\"v\":1,\"tick\":3,\"lagmax_us\":310}"
-        );
-        assert_eq!(
-            telemetry_tick_line(1, None),
-            "kryprobe: telemetry {\"v\":1,\"tick\":1,\"lagmax_us\":null}"
-        );
-    }
-
-    #[test]
-    fn telemetry_occupancy_line_vector() {
-        let occ = AggOccupancy {
-            kagg: Some(4),
-            ktot: Some(1),
-            kidn: Some(4),
-            kring_pending: None,
-            kwho: Some(2),
-            kstack: Some(1),
-            kerr: Some(0),
-            kparams: Some(1),
-            // `kkeylen` rides the struct for snapshot consumers; the
-            // v1 telemetry line stays frozen (twinned consumer).
-            kkeylen: None,
-            kdrops_slots: Some(8),
-            kctx: Some(3),
-        };
-        assert_eq!(
-            telemetry_occupancy_line(&occ),
-            "kryprobe: telemetry {\"v\":1,\"occupancy\":{".to_owned()
-                + "\"kagg\":4,\"ktot\":1,\"kidn\":4,\"kring_pending\":null,"
-                + "\"kwho\":2,\"kstack\":1,\"kerr\":0,\"kparams\":1,\"kdrops_slots\":8,\"kctx\":3}}"
-        );
-    }
-
-    #[test]
-    fn telemetry_ctx_line_vector() {
-        // Twinned with the M1 `parse_ctx_telemetry` consumer: exact
-        // key order + null rendering; the frozen `parse_telemetry`
-        // ignores the `ctx` object (covered in test_parsers.py).
-        let ctx = CtxTerminal {
-            rows: Some(1024),
-            present_calls: Some(5000),
-            system_calls: Some(5026),
-            unknown_calls: Some(26),
-            drops: Some(26),
-        };
-        assert_eq!(
-            telemetry_ctx_line(&ctx),
-            "kryprobe: telemetry {\"v\":1,\"ctx\":{".to_owned()
-                + "\"rows\":1024,\"present_calls\":5000,\"system_calls\":5026,"
-                + "\"unknown_calls\":26,\"drops\":26}}"
-        );
-        let ctx_none = CtxTerminal::default();
-        assert_eq!(
-            telemetry_ctx_line(&ctx_none),
-            "kryprobe: telemetry {\"v\":1,\"ctx\":{".to_owned()
-                + "\"rows\":null,\"present_calls\":null,\"system_calls\":null,"
-                + "\"unknown_calls\":null,\"drops\":null}}"
-        );
-    }
-
-    #[test]
-    fn telemetry_miss_line_vectors() {
-        use kryprobe_privilege::kcrypto_backend::AggProgMissDelta;
-        // Twinned with the `parse_telemetry` consumer (v1): exact key
-        // order; the `misses` object is counted-as-a-line, never
-        // malformed.
-        let qualified = MissTerminal::Available(vec![
-            AggProgMissDelta {
-                section: "fexit/kcrypto_recvmsg".to_owned(),
-                program_id: 11,
-                miss_baseline: 100,
-                miss_current: 115,
-                miss_delta: 15,
-                run_delta: Some(12),
-            },
-            AggProgMissDelta {
-                section: "fexit/kcrypto_sendmsg".to_owned(),
-                program_id: 12,
-                miss_baseline: 50,
-                miss_current: 60,
-                miss_delta: 10,
-                run_delta: Some(9),
-            },
-        ]);
-        assert_eq!(
-            telemetry_miss_line(&qualified),
-            "kryprobe: telemetry {\"v\":1,\"misses\":{".to_owned()
-                + "\"programs\":2,\"miss_delta\":25,\"run_delta\":21}}"
-        );
-        // Any stats-gated program nulls the run aggregate (never
-        // zero-filled); the miss aggregate still sums.
-        let gated = MissTerminal::Available(vec![AggProgMissDelta {
-            section: "fexit/kcrypto_recvmsg".to_owned(),
-            program_id: 11,
-            miss_baseline: 100,
-            miss_current: 115,
-            miss_delta: 15,
-            run_delta: None,
-        }]);
-        assert_eq!(
-            telemetry_miss_line(&gated),
-            "kryprobe: telemetry {\"v\":1,\"misses\":{".to_owned()
-                + "\"programs\":1,\"miss_delta\":15,\"run_delta\":null}}"
-        );
-        let unavailable = MissTerminal::Unavailable {
-            reason: "miss join refused: redeploy".to_owned(),
-        };
-        assert_eq!(
-            telemetry_miss_line(&unavailable),
-            "kryprobe: telemetry {\"v\":1,\"misses\":{\"unavailable\":true}}"
-        );
-    }
-
-    #[test]
-    fn telemetry_detail_occupancy_line_vector() {
-        assert_eq!(
-            telemetry_detail_occupancy_line(30000, 30000, 0, 128),
-            "kryprobe: telemetry {\"v\":1,\"occupancy\":{".to_owned()
-                + "\"admitted\":30000,\"emitted\":30000,\"unfinished\":0,"
-                + "\"backlog_bytes\":128}}"
-        );
-    }
-
-    #[test]
-    fn telemetry_stop_line_vectors() {
-        let spans = SessionStop {
-            finish_us: 3000,
-            finalize_us: 9000,
-            assemble_us: 2000,
-            ended: Instant::now(),
-        };
-        assert_eq!(
-            telemetry_stop_line(42000, Some(&spans), 28000),
-            "kryprobe: telemetry {\"v\":1,\"stop\":{".to_owned()
-                + "\"total_us\":42000,\"finish_us\":3000,\"finalize_us\":9000,"
-                + "\"assemble_us\":2000,\"render_us\":28000}}"
-        );
-        assert_eq!(
-            telemetry_stop_line(28000, None, 28000),
-            "kryprobe: telemetry {\"v\":1,\"stop\":{".to_owned()
-                + "\"total_us\":28000,\"finish_us\":null,\"finalize_us\":null,"
-                + "\"assemble_us\":null,\"render_us\":28000}}"
-        );
-    }
-
-    #[test]
-    fn emit_stop_line_joins_spans_with_clamped_total() {
-        // R1 followup minor 3: characterization for the `us_since`
-        // refactor — spans join verbatim, the total never reads
-        // below the render span, absent spans read null with the
-        // total equal to the render span.
-        use crate::fixtures::{healthy_coverage, outcome_with};
-        let mut outcome = outcome_with(Vec::new(), healthy_coverage(0));
-        outcome.stop = Some(SessionStop {
-            finish_us: 3000,
-            finalize_us: 9000,
-            assemble_us: 2000,
-            ended: Instant::now(),
-        });
-        let mut stderr = Vec::new();
-        emit_stop_line(&outcome, Instant::now(), &mut stderr);
-        let text = String::from_utf8(stderr).expect("utf-8");
-        assert_eq!(text.lines().count(), 1, "exactly one line: {text:?}");
-        let body = text
-            .strip_prefix("kryprobe: telemetry ")
-            .expect("telemetry prefix");
-        let parsed: serde_json::Value = serde_json::from_str(body).expect("stop line parses");
-        assert_eq!(parsed["v"].as_u64(), Some(1));
-        assert_eq!(parsed["stop"]["finish_us"].as_u64(), Some(3000));
-        assert_eq!(parsed["stop"]["finalize_us"].as_u64(), Some(9000));
-        assert_eq!(parsed["stop"]["assemble_us"].as_u64(), Some(2000));
-        let total_us = parsed["stop"]["total_us"].as_u64().expect("total number");
-        let render_us = parsed["stop"]["render_us"].as_u64().expect("render number");
-        assert!(
-            total_us >= render_us,
-            "total {total_us} >= render {render_us}"
-        );
-
-        // No session spans: the total covers render + write only
-        // (equal here — one shared clock read) with null sub-spans.
-        let bare = outcome_with(Vec::new(), healthy_coverage(0));
-        let mut stderr = Vec::new();
-        emit_stop_line(&bare, Instant::now(), &mut stderr);
-        let text = String::from_utf8(stderr).expect("utf-8");
-        let body = text
-            .strip_prefix("kryprobe: telemetry ")
-            .expect("telemetry prefix");
-        let parsed: serde_json::Value = serde_json::from_str(body).expect("stop line parses");
-        assert!(parsed["stop"]["finish_us"].is_null());
-        assert!(parsed["stop"]["finalize_us"].is_null());
-        assert!(parsed["stop"]["assemble_us"].is_null());
-        assert_eq!(
-            parsed["stop"]["total_us"], parsed["stop"]["render_us"],
-            "spanless total equals render"
-        );
-    }
-
     fn runtime_with(btf: bool) -> RuntimeCapabilities {
         RuntimeCapabilities {
             kernel_release: "test".to_owned(),
-            uprobe_multi: true,
-            cookies: true,
             ringbuf: true,
             btf_present: btf,
             userns: true,
@@ -5269,7 +4895,6 @@ mod tests {
             lifecycle_totals: None,
             fence: None,
             fips: None,
-            stop: None,
             workload_preflight: None,
             workload_terminal: None,
             workload_capture: None,

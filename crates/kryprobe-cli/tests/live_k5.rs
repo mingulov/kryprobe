@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! K5 Task 6: privileged live tests — setcap roundtrip + attribution goldens.
 //!
-//! Lane tests 1–3 are `#[ignore]` (run under sudo with the k5-bpf-lane
-//! lock); they skip with a printed reason when not root or when BTF is
+//! Tests 1–3 need root (`scripts/root-tests.py`); they skip with a printed reason when not root or when BTF is
 //! absent (the `live_session.rs` harness convention — `lane_ready`).
 //! Test 4 refuses pre-load, never attaches, and runs everywhere: as root
 //! it drops to `nobody` via `setpriv`, unprivileged it runs directly.
 //!
 //! Environment prerequisites (F-C3): the attribution oracle needs
 //! `bpftrace`, the setcap nobody leg needs the `nogroup` group (see
-//! `docs/lane-environment.md`). Missing prerequisites skip LOUDLY via
-//! the env-gate marker — the only skips the sudo runner accepts
-//! (`scripts/sudo_lane.py::ENV_GATED_BODIES`).
+//! `docs/development.md`). Missing prerequisites skip LOUDLY through
+//! `kryprobe_testkit::skip_needs`, the only skip that
+//! `scripts/root-tests.py` accepts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
@@ -23,11 +22,9 @@ use std::time::{Duration, Instant};
 #[path = "support/api_return.rs"]
 mod api_return;
 
-/// Traffic generator (hash-only mode default; proven lane fixture).
+/// Traffic generator (hash-only mode default).
 fn generator_path() -> PathBuf {
-    std::env::var_os("KRYPROBE_TEST_TRAFFIC_GENERATOR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/kcrypto_gen.py"))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/kcrypto_gen.py")
 }
 
 /// Decoded agg identity: family/op/result/algorithm/driver/context.
@@ -180,17 +177,15 @@ fn scratch(name: &str) -> kryprobe_testkit::TempDir {
     kryprobe_testkit::TempDir::named(&format!("k5-t6-{name}")).expect("scratch dir")
 }
 
-/// The privileged lane supplies a root-owned, non-writable directory
-/// outside the shared TMPDIR for its one cap-granting copy.
+/// A directory that only root can write to, for the one copy of the program
+/// that gets capabilities. `/tmp` is refused for that.
 struct MintScratch(PathBuf);
 
 impl MintScratch {
     fn new() -> Self {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let root = PathBuf::from(
-            std::env::var_os("KRYPROBE_TEST_MINT_ROOT")
-                .expect("the owned privileged lane must supply KRYPROBE_TEST_MINT_ROOT"),
-        );
+        let root = std::env::var_os("KRYPROBE_TEST_MINT_ROOT");
+        let root = root.map_or_else(|| PathBuf::from("/var/lib"), PathBuf::from);
         let metadata = std::fs::metadata(&root).expect("mint test root");
         assert!(metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0);
         let path = root.join(format!("setcap-roundtrip-{}", std::process::id()));
@@ -325,8 +320,8 @@ fn snapshot_link_ids(test: &'static str) -> HashMap<u32, usize> {
 /// child's degraded completion (then panicked on its exit 3) or
 /// tripped on unrelated links and failed row asserts. A fresh
 /// `target_btf_id` link is the session's own observation proof
-/// (same id space the bringup validated; the lane lock + clean
-/// lane / snapshot exclude foreign links).
+/// (same id space the bringup validated; the snapshot excludes
+/// foreign links).
 ///
 /// Exit discipline inside the gate: exit 4 (`Unusable`, total
 /// refusal) skips; exit 3 (completed-partial) skips too — attach
@@ -1235,14 +1230,6 @@ fn nogroup_ready() -> bool {
         .is_ok_and(|text| text.lines().any(|line| line.starts_with("nogroup:")))
 }
 
-/// Loud env-gate marker (F-C3): the sudo runner accepts a skip ONLY
-/// from an allowlisted body printing this exact line
-/// (`scripts/sudo_lane.py::ENV_GATED_BODIES`; prerequisites in
-/// `docs/lane-environment.md`). Never silent, never general.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
-}
-
 /// Spawn `args` on `binary` as `nobody` (root-only path): options
 /// first, then the program — `setpriv` passes our explicit env through
 /// (the dir-or-file `bpf_dir` tier, hermetic either way).
@@ -1272,7 +1259,7 @@ fn chmod_755(path: &std::path::Path) {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the k5-bpf-lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn setcap_roundtrip_unpriv() {
     const TEST: &str = "setcap_roundtrip_unpriv";
     let _suite = suite_guard();
@@ -1291,7 +1278,7 @@ fn setcap_roundtrip_unpriv() {
         return;
     }
     if !nogroup_ready() {
-        print_env_gate_skip(TEST, "nogroup");
+        kryprobe_testkit::skip_needs(TEST, "nogroup");
         return;
     }
     let object = kcrypto_object_path();
@@ -1496,7 +1483,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
 /// counter (tier-1 round-20 U-MINOR-3) — returns false and stays
 /// loud via `assert_report`. The degraded print carries NO skip
 /// token (tier-1 round-21 U-MINOR-1): callers fall through and
-/// run the remaining asserts, and the sudo-lane runner FAILs any
+/// run the remaining asserts, and `scripts/root-tests.py` FAILs any
 /// libtest-ok body whose output matches `\bskip\b` — a degraded
 /// pass is a lane PASS.
 fn report_proves_degraded_attach(test: &str, doc: &serde_json::Value) -> bool {
@@ -1700,7 +1687,7 @@ fn degraded_attach_skip_pins_supported_shapes() {
 const ORACLE_PROGRAM: &str = "fexit:crypto_ahash_digest { @c = count(); @bytgid[pid] = count(); }\nfexit:crypto_shash_digest { @c = count(); @bytgid[pid] = count(); }";
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the k5-bpf-lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn attribution_golden_python() {
     const TEST: &str = "attribution_golden_python";
     let _suite = suite_guard();
@@ -1727,7 +1714,7 @@ fn attribution_golden_python() {
         return;
     }
     if Command::new("bpftrace").arg("--version").output().is_err() {
-        print_env_gate_skip(TEST, "bpftrace");
+        kryprobe_testkit::skip_needs(TEST, "bpftrace");
         return;
     }
     let object = kcrypto_object_path();
@@ -1806,7 +1793,7 @@ fn attribution_golden_python() {
     // link — a raw `>= 2` count is target-blind (a foreign fexit
     // link could substitute for an oracle link), while per-id
     // presence excludes extra non-oracle ids. Same-target-id
-    // foreign links remain excluded by the lane lock + start-clean
+    // foreign links remain excluded by the start-clean
     // assert, as for the gate — not by this check.
     let coverage = match kryprobe_privilege::btf_resolve::resolve_hook_coverage() {
         Ok(coverage) => coverage,
@@ -2151,7 +2138,7 @@ fn attribution_golden_python() {
             println!(
                 "{TEST}: oracle saw {oracle_count} digest firings (< 50 for 50 completed digests); kernel routes around digest ops on this host"
             );
-            print_env_gate_skip(TEST, "digest-emitting-kernel-shape");
+            kryprobe_testkit::skip_needs(TEST, "digest-emitting-kernel-shape");
             return;
         }
         TgidGate::PanicDivergence => panic!(
@@ -2220,7 +2207,7 @@ fn attribution_golden_python() {
         println!(
             "{TEST}: burst-TGID observers agree ({oracle_tgid_count} == {python_tgid_digest}) but below the burst floor (< 50 for 50 completed digests): test traffic routed around digest ops, ambient firings only"
         );
-        print_env_gate_skip(TEST, "digest-emitting-kernel-shape");
+        kryprobe_testkit::skip_needs(TEST, "digest-emitting-kernel-shape");
         return;
     }
     // Single-kh-per-alloc-identity pin (fix wave, G-I1): post-NUL
@@ -2421,7 +2408,7 @@ fn kallsyms_readable() -> bool {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the k5-bpf-lane lock"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn stack_symbol_smoke() {
     const TEST: &str = "stack_symbol_smoke";
     let _suite = suite_guard();

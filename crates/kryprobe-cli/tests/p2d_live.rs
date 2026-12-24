@@ -41,15 +41,7 @@
 //! namespaces; nonce uniqueness + success-removal, crashed runs leak
 //! one small dir each for the OS tmp cleaner).
 //!
-//! Lane discipline (same as P2A/P2BC): run under sudo holding BOTH
-//! lane locks — one invocation per leg, locks held only around the
-//! invocation:
-//!
-//! ```sh
-//! WS=/home/user/src/m/kryprobe-ws/.worktrees/kcrypto-v050-p2d
-//! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E <path of p2d_live, printed by cargo test --no-run> p2d_exclude_selftest_live --exact --nocapture --ignored'"
-//! ```
+//! `scripts/root-tests.py` runs the legs that need root.
 //!
 //! Env: `P2D_SECS` (window, default 30), `P2D_OUT` (report dir,
 //! default `evidence/kcrypto-v050-p2d/runs` under the worktree),
@@ -71,13 +63,6 @@ use std::time::{Duration, Instant};
 fn is_root() -> bool {
     // SAFETY: idempotent getter.
     unsafe { libc::geteuid() == 0 }
-}
-
-/// Print the exact lane env-gate marker (sudo_lane.py matches the
-/// complete line; any other skip text fails the body). Mirrors
-/// `canary_gate.rs` / `p2bc_session.rs` byte-for-byte.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
 }
 
 fn lane_ready(name: &str) -> bool {
@@ -103,7 +88,7 @@ fn digest_hook_present(test: &str) -> bool {
     if coverage.core.ids.contains_key("crypto_ahash_digest") {
         return true;
     }
-    print_env_gate_skip(test, "validated-digest-hook");
+    kryprobe_testkit::skip_needs(test, "validated-digest-hook");
     false
 }
 
@@ -188,8 +173,6 @@ fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
 fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: kernel_release(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,
@@ -783,14 +766,14 @@ fn join_oracle_pair(oracles: &mut [Oracle; 2]) -> Vec<(u32, Vec<(u64, u64)>)> {
 /// visible + excluded` holds, and the capture-window facts + JSON
 /// verdict words render.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2d_exclude_selftest_live() {
     let name = "p2d_exclude_selftest_live";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -1045,7 +1028,7 @@ fn p2d_exclude_selftest_live() {
 fn p2d_oracle_join_verdicts() {
     let name = "p2d_oracle_join_verdicts";
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     // Exclusive stamps dir (P2D fix2, tier-2 finding 4 — the same

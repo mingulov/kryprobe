@@ -316,8 +316,6 @@ mod tests {
 
     #[test]
     fn real_queue_refusal_and_backend_ring_indicator_roll_up_seven_three() {
-        use kryprobe_core::backend::{BackendSummary, DriverReport};
-        use kryprobe_core::enums::BackendId;
         let area = RingArea::test_area(4096);
         let mut end = 0;
         for value in [1, 2, 3] {
@@ -328,15 +326,8 @@ mod tests {
         tx.send(DrainEvent::Barrier(1)).unwrap();
         let (worker, _epoll) = worker_with(area, tx, Arc::new(AtomicBool::new(true)));
         let stats = worker.run().expect("real queue full refusal");
-        let mut report = DriverReport::default();
-        report.push_summary(BackendSummary {
-            backend: BackendId::KCrypto,
-            observations: 0,
-            integrity: crate::kcrypto_backend::integrity_for_counts(100, Some(125), 7, 0, 0)
-                .unwrap(),
-        });
-        report.feed_shared_losses(stats.shared_losses(0)).unwrap();
-        let total = report.session_integrity_checked().unwrap();
+        let own = crate::kcrypto_backend::integrity_for_counts(100, Some(125), 7, 0, 0).unwrap();
+        let total = own.saturating_add(stats.shared_losses(0).into());
         assert_eq!(
             (
                 total.ring_reservation_failures,

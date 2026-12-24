@@ -4,7 +4,7 @@
 //! Locator legs pin the D2 3-tier order (`KRYPROBE_BPF_DIR` file-or-dir →
 //! exe-dir bundled → CWD dev object) with exact per-candidate fs errors.
 //! Live legs drive `run_live_capture` (fake registries unprivileged, real
-//! backend under the BPF lane lock for the privileged proof).
+//! backend as root for the privileged proof).
 
 use std::path::PathBuf;
 
@@ -161,8 +161,6 @@ fn live_gate_fail_names_gate() {
     };
     let runtime = kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: "test".to_owned(),
-        uprobe_multi: false,
-        cookies: false,
         ringbuf: false,
         btf_present: false,
         userns: false,
@@ -249,22 +247,6 @@ fn live_registry_injection_dispatches_on_profile() {
 }
 
 #[test]
-fn live_shared_feed_exactly_once() {
-    use kryprobe_core::backend::{DriverReport, SharedFeedError};
-    use kryprobe_core::evidence::SharedLosses;
-    let mut report = DriverReport::default();
-    let first = SharedLosses::new(11, 0);
-    report
-        .feed_shared_losses(first)
-        .expect("first feed accepted");
-    let err = report
-        .feed_shared_losses(SharedLosses::new(100, 100))
-        .expect_err("second feed refuses");
-    assert_eq!(err, SharedFeedError::DuplicateFeed);
-    assert_eq!(report.shared_losses(), Some(first), "first feed stands");
-}
-
-#[test]
 fn live_config_default_tick_is_1000ms() {
     let cfg = kryprobe_cli::live::LiveConfig::default();
     assert_eq!(cfg.tick_ms, 1000);
@@ -326,8 +308,6 @@ fn open_session() -> (
         },
         kryprobe_core::capability::RuntimeCapabilities {
             kernel_release: "test".to_owned(),
-            uprobe_multi: true,
-            cookies: true,
             ringbuf: true,
             btf_present: true,
             userns: true,
@@ -342,8 +322,6 @@ static FAKE_OPEN_CAPS: kryprobe_core::backend::BackendCapabilities =
         backend: kryprobe_core::enums::BackendId::KCrypto,
         name: "fake-kcrypto",
         required: kryprobe_core::plan::CapabilityRequirements {
-            uprobe_multi: false,
-            cookies: false,
             ringbuf: false,
             btf: false,
         },
@@ -388,14 +366,13 @@ impl kryprobe_core::backend::Backend for FakeBackend {
     ) -> Result<kryprobe_core::backend::BackendPlan, kryprobe_core::error::BackendError> {
         Ok(kryprobe_core::backend::BackendPlan {
             backend: kryprobe_core::enums::BackendId::KCrypto,
-            probes: Vec::new(),
             required: FAKE_OPEN_CAPS.required,
         })
     }
 
     fn configure(
         &self,
-        _ctx: &mut kryprobe_core::backend::ConfigureContext<'_>,
+        _ctx: &kryprobe_core::backend::ConfigureContext,
         _plan: &kryprobe_core::backend::BackendPlan,
     ) -> Result<(), kryprobe_core::error::BackendError> {
         Err(kryprobe_core::error::BackendError::Denied(
@@ -537,8 +514,6 @@ fn link_count_or_none() -> Option<usize> {
 fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: "lane".to_owned(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,
@@ -797,7 +772,6 @@ mod live_proof_outcome_tests {
             lifecycle_totals: None,
             fence: None,
             fips: None,
-            stop: None,
             workload_preflight: None,
             workload_terminal: None,
             workload_capture: None,
@@ -905,7 +879,7 @@ mod live_proof_outcome_tests {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock + lease"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn live_capture_proves_session() {
     let _suite = suite_guard();
     if !lane_ready("live_capture_proves_session") {
@@ -1776,14 +1750,13 @@ impl kryprobe_core::backend::Backend for SuccessBackend {
     ) -> Result<kryprobe_core::backend::BackendPlan, kryprobe_core::error::BackendError> {
         Ok(kryprobe_core::backend::BackendPlan {
             backend: kryprobe_core::enums::BackendId::KCrypto,
-            probes: Vec::new(),
             required: FAKE_OPEN_CAPS.required,
         })
     }
 
     fn configure(
         &self,
-        _ctx: &mut kryprobe_core::backend::ConfigureContext<'_>,
+        _ctx: &kryprobe_core::backend::ConfigureContext,
         _plan: &kryprobe_core::backend::BackendPlan,
     ) -> Result<(), kryprobe_core::error::BackendError> {
         Ok(())
@@ -3241,14 +3214,13 @@ impl kryprobe_core::backend::Backend for FailingBackend {
     ) -> Result<kryprobe_core::backend::BackendPlan, kryprobe_core::error::BackendError> {
         Ok(kryprobe_core::backend::BackendPlan {
             backend: kryprobe_core::enums::BackendId::KCrypto,
-            probes: Vec::new(),
             required: FAKE_OPEN_CAPS.required,
         })
     }
 
     fn configure(
         &self,
-        _ctx: &mut kryprobe_core::backend::ConfigureContext<'_>,
+        _ctx: &kryprobe_core::backend::ConfigureContext,
         _plan: &kryprobe_core::backend::BackendPlan,
     ) -> Result<(), kryprobe_core::error::BackendError> {
         Ok(())
@@ -4834,7 +4806,7 @@ impl kryprobe_core::backend::Backend for FinalizeFailingBackend {
 
     fn configure(
         &self,
-        ctx: &mut kryprobe_core::backend::ConfigureContext<'_>,
+        ctx: &kryprobe_core::backend::ConfigureContext,
         plan: &kryprobe_core::backend::BackendPlan,
     ) -> Result<(), kryprobe_core::error::BackendError> {
         self.inner.configure(ctx, plan)
@@ -4912,53 +4884,6 @@ fn backend_finalize_failure_parks_failed_partial() {
         kryprobe_core::session::SessionState::FailedPartial,
         "failed session parks FailedPartial, never Finalized"
     );
-}
-
-#[test]
-fn selftest_out_write_failure_cannot_be_clean() {
-    // P2r/C5: the reached `--out` final-write seam through `run()`.
-    // `selftest synthetic` is deterministic and needs no privilege;
-    // an unwritable `--out` (missing parent dir, so the atomic
-    // tmp+rename cannot land) must exit not-clean with the path on
-    // stderr. Positive control first: the same command to a good
-    // writer exits 0, proving validation passed and only the write
-    // failed below.
-    let argv_ok: Vec<String> = ["kryprobe", "selftest", "synthetic"]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let code = kryprobe_cli::run(&argv_ok, &mut stdout, &mut stderr);
-    assert_eq!(
-        code,
-        0,
-        "control run must exit clean: stderr={}",
-        String::from_utf8_lossy(&stderr)
-    );
-    assert!(!stdout.is_empty(), "control run must emit JSONL");
-    let dir = scratch("out-fail");
-    let bad = dir.path().join("no-such-dir").join("synth.jsonl");
-    let argv_bad: Vec<String> = [
-        "kryprobe",
-        "selftest",
-        "synthetic",
-        "--out",
-        bad.to_str().expect("utf-8 scratch path"),
-    ]
-    .iter()
-    .map(ToString::to_string)
-    .collect();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let code = kryprobe_cli::run(&argv_bad, &mut stdout, &mut stderr);
-    assert_ne!(code, 0, "failed --out write must not exit clean");
-    let stderr_text = String::from_utf8(stderr).expect("stderr utf-8");
-    assert!(
-        stderr_text.contains("cannot write") && stderr_text.contains("no-such-dir"),
-        "stderr names the failed write: {stderr_text}"
-    );
-    assert!(stdout.is_empty(), "file run writes no stdout");
 }
 
 #[test]
@@ -5087,107 +5012,6 @@ fn report_live_unwritable_out_reaches_live_handler() {
         text.contains(missing.to_str().expect("utf-8 scratch path")),
         "verdict names the argv --out path: {text}"
     );
-    assert!(
-        !text.contains("selftest"),
-        "verdict is the live handler's, not selftest's: {text}"
-    );
-    assert!(!missing.exists(), "failure precedes any --out write");
-    // Live-handler legs through the crate-public entry: the profile
-    // comes from parsing a VALID request-lifecycle argv (P6-N8: the
-    // direct legs run request-lifecycle, not the ApiReturns default).
-    let parsed = [
-        "kryprobe",
-        "report",
-        "--system",
-        "--format",
-        "jsonl",
-        "--kcrypto-profile",
-        "request-lifecycle",
-    ]
-    .iter()
-    .map(ToString::to_string)
-    .collect::<Vec<_>>();
-    let profile = match kryprobe_cli::args::parse(&parsed)
-        .expect("valid argv parses")
-        .command
-    {
-        kryprobe_cli::args::Command::ReportLive { profile, .. } => profile,
-        other => panic!("expected ReportLive, got {other:?}"),
-    };
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let code = kryprobe_cli::cmd_report::run_report_live(
-        "bogus-source",
-        Some(0),
-        kryprobe_cli::args::ReportFormat::Jsonl,
-        Some(&good),
-        profile,
-        false,
-        false,
-        false,
-        None,
-        &kryprobe_cli::args::FilterArgs::default(),
-        kryprobe_report::workload::GroupBy::None,
-        None,
-        None,
-        &mut stdout,
-        &mut stderr,
-    );
-    assert_eq!(
-        code,
-        4,
-        "live capture attempted: stderr={}",
-        String::from_utf8_lossy(&stderr)
-    );
-    let text = String::from_utf8(stderr).expect("stderr utf-8");
-    assert!(
-        text.contains("bogus-source"),
-        "live failure names the source: {text}"
-    );
-    assert!(
-        text.contains("report:"),
-        "verdict comes from the live report handler: {text}"
-    );
-    assert!(stdout.is_empty(), "no capture output past the failure");
-    assert!(!good.exists(), "failure precedes any --out write");
-    // Fault: unwritable --out (missing parent dir) reaches the same
-    // live failure — the failure mode is the capture's, not a write's.
-    let bad = dir.path().join("no-such-dir").join("report.jsonl");
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let code = kryprobe_cli::cmd_report::run_report_live(
-        "bogus-source",
-        Some(0),
-        kryprobe_cli::args::ReportFormat::Jsonl,
-        Some(&bad),
-        profile,
-        false,
-        false,
-        false,
-        None,
-        &kryprobe_cli::args::FilterArgs::default(),
-        kryprobe_report::workload::GroupBy::None,
-        None,
-        None,
-        &mut stdout,
-        &mut stderr,
-    );
-    assert_eq!(
-        code,
-        4,
-        "unwritable --out keeps the live failure: stderr={}",
-        String::from_utf8_lossy(&stderr)
-    );
-    let text = String::from_utf8(stderr).expect("stderr utf-8");
-    assert!(text.contains("bogus-source"), "live failure named: {text}");
-    assert!(
-        !text.contains("cannot write"),
-        "no write attempted past the failure: {text}"
-    );
-    assert!(
-        !text.contains("selftest"),
-        "verdict is the live handler's, not selftest's: {text}"
-    );
     assert!(stdout.is_empty());
 }
 
@@ -5205,8 +5029,12 @@ fn stdout_write_failure_cannot_be_clean() {
     // `flush_only_failure_is_not_clean`, which drives the factored
     // main tail with an injected writer.
     let bin = env!("CARGO_BIN_EXE_kryprobe");
+    let saved = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../kryprobe-report/tests/fixtures/intervals-v1.jsonl"
+    );
     let control = std::process::Command::new(bin)
-        .args(["selftest", "synthetic"])
+        .args(["report", saved])
         .output()
         .expect("spawn control");
     assert!(
@@ -5214,10 +5042,13 @@ fn stdout_write_failure_cannot_be_clean() {
         "control run must exit clean: {}",
         String::from_utf8_lossy(&control.stderr)
     );
-    assert!(!control.stdout.is_empty(), "control run must emit JSONL");
+    assert!(
+        !control.stdout.is_empty(),
+        "control run must show the report"
+    );
     let full = std::fs::File::create("/dev/full").expect("open /dev/full");
     let out = std::process::Command::new(bin)
-        .args(["selftest", "synthetic"])
+        .args(["report", saved])
         .stdout(std::process::Stdio::from(full))
         .stderr(std::process::Stdio::piped())
         .output()
@@ -5228,27 +5059,22 @@ fn stdout_write_failure_cannot_be_clean() {
     );
     let stderr_text = String::from_utf8(out.stderr).expect("stderr utf-8");
     assert!(
-        stderr_text.contains("stdout"),
-        "stderr names stdout: {stderr_text}"
+        stderr_text.contains("cannot write standard output"),
+        "stderr names the failed write: {stderr_text}"
     );
 }
 
 #[test]
 fn live_bringup_misses_share_admission_interval() {
-    use kryprobe_cli::live::telemetry_miss_line;
     use kryprobe_privilege::kcrypto_backend::{
         AggProgMissAbs, MissTerminal, join_agg_miss_deltas, miss_terminal_from_join,
         run_bringup_with_baseline,
     };
     use std::cell::RefCell;
 
-    // CLI-level F03/BPF1 oracle: scripted bring-up through the public
-    // sequencing + join + terminal mapping, rendered by the REAL
-    // `telemetry_miss_line` (the stderr shape twinned with the Python
-    // `parse_telemetry` consumer). Three misses behind the closed fence,
-    // then five misses + seven known admitted calls from the moment it
-    // opens, no later misses: the terminal line must count the five or
-    // declare unavailability — never a measured zero.
+    // Three misses behind the closed fence, then five misses and seven
+    // counted calls from the moment it opens: the end of the capture must
+    // count the five.
     let snap = |kernel: &RefCell<(u64, u64, u64)>| {
         let got = kernel.borrow();
         vec![AggProgMissAbs {
@@ -5282,19 +5108,11 @@ fn live_bringup_misses_share_admission_interval() {
         baseline.as_ref().expect("baseline read"),
         &current,
     ));
-    // Fail-soft shape holds at every layer: Available carries the
-    // joined deltas, Unavailable carries a reason.
-    match &terminal {
-        MissTerminal::Available(deltas) => assert_eq!(deltas.len(), 1),
-        MissTerminal::Unavailable { reason } => assert!(!reason.is_empty()),
-    }
-    let line = telemetry_miss_line(&terminal);
-    assert!(
-        line.contains("\"miss_delta\":5") || line.contains("\"unavailable\":true"),
-        "terminal must count bring-up misses, got: {line}"
-    );
-    assert!(
-        !line.contains("\"miss_delta\":0"),
-        "terminal must never report measured zero for known misses, got: {line}"
+    let MissTerminal::Available(deltas) = terminal else {
+        panic!("{terminal:?}");
+    };
+    assert_eq!(
+        deltas.iter().map(|row| row.miss_delta).collect::<Vec<_>>(),
+        [5]
     );
 }

@@ -4,7 +4,6 @@
 //! Every child invocation is printed (`+ argv...`) before it runs, and the
 //! child exit code is propagated to the caller.
 
-mod bench;
 mod bpf;
 mod child;
 mod manifest;
@@ -25,15 +24,12 @@ usage: cargo xtask <command> [<lane>]
 commands:
   check        verify pinned toolchain, then fmt, clippy, doc, host tests
   build        cargo build --locked --workspace
-  build --bpf  build the BPF spine + kcrypto objects into target/kryprobe-bpf/
+  build --bpf  build the BPF objects into target/kryprobe-bpf/
   test host    cargo test --locked --workspace
-  test bpf     build BPF object + fixture, run the BPF pipeline lane
   verify generated
                schema-freeze + fixture-validation report tests
   verify supply
-               cargo-deny + audit all three locks (exit 4 when scanners absent)
-  bench [--json]
-               receipt suites: attach/drain/elf/e2e (exit 4 when denied)
+               cargo-deny + audit of both locks (exit 4 when scanners absent)
 ";
 
 fn main() {
@@ -64,20 +60,11 @@ fn run(argv: &[String]) -> i32 {
     if argv[1] == "test" && argv.len() == 3 && argv[2] == "host" {
         return run_child("cargo", &["test", "--locked", "--workspace"]);
     }
-    if argv[1] == "test" && argv.len() == 3 && argv[2] == "bpf" {
-        return bpf::test_bpf();
-    }
     if argv[1] == "verify" && argv.len() == 3 && argv[2] == "generated" {
         return run_child("cargo", &["test", "--locked", "-p", "kryprobe-report"]);
     }
     if argv[1] == "verify" && argv.len() == 3 && argv[2] == "supply" {
         return verify_supply();
-    }
-    if argv[1] == "bench" && argv.len() == 2 {
-        return bench::bench(false);
-    }
-    if argv[1] == "bench" && argv.len() == 3 && argv[2] == "--json" {
-        return bench::bench(true);
     }
     eprint!("{USAGE}");
     2
@@ -118,8 +105,8 @@ fn check() -> i32 {
 
 /// fmt + clippy + tests for the workspace-excluded GPL-2.0-only
 /// shared crate (tier-2 C3 license MAJOR): the workspace steps
-/// above skip excluded crates (same reason the BPF crates lint in
-/// the BPF lane), so the shared verdict code gets its own explicit
+/// above skip excluded crates (same reason the BPF crate is linted by
+/// `build --bpf`), so the shared verdict code gets its own explicit
 /// step on the host toolchain. Generous timeout: cold compile of a
 /// tiny crate is seconds; the bound is a hang verdict, not a budget.
 fn check_shared() -> i32 {
@@ -156,7 +143,7 @@ fn check_shared() -> i32 {
 
 /// Supply-chain lane (4B-H3): `cargo deny` (licenses + bans +
 /// advisories per `deny.toml`) then `cargo audit` for the host and
-/// both excluded BPF lockfiles (RUSTSEC per `audit.toml`). Both need
+/// the excluded BPF lockfile (RUSTSEC per `audit.toml`). Both need
 /// their scanners installed and (for fresh advisories) network —
 /// absent scanners exit 4 with the install line, never a silent pass.
 /// CI runs this on every push/PR plus a nightly schedule.
@@ -183,7 +170,6 @@ fn verify_supply() -> i32 {
     for (lock, offline) in [
         ("Cargo.lock", false),
         ("crates/bpf-kcrypto/Cargo.lock", true),
-        ("crates/bpf-spine/Cargo.lock", true),
     ] {
         let mut args = vec!["audit", "--deny", "warnings"];
         if offline {

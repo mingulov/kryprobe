@@ -165,7 +165,7 @@ shows one report at the end.
   `session_end`, or is damaged (records are missing, repeated or out of
   order). The writer puts the gap records last, so a stream that
   was cut short is not evidence of complete coverage. Streams without a
-  `session_start` (`selftest synthetic`, old import shells) exit 0 when
+  `session_start` (`selftest synthetic` until 0.11, old import shells) exit 0 when
   they validate.
 
   Replayed workload reports exit on the stored evidence
@@ -203,7 +203,7 @@ newer code at the same address, or newer code the name of the freed function.
 `origin` tells what made that first call. Its values and limits are in
 [Where calls come from](call-origin.md). It is null when the origin is unknown.
 
-`selftest synthetic`, `selftest bpf`, and `report --format jsonl` until 0.9 write
+`selftest` until 0.11 and `report --format jsonl` until 0.9 wrote
 `kryprobe.event/v0` ([schema](../schemas/event-v0.schema.json)). `report FILE` reads it.
 It refuses files in which a JSON object names a key twice.
 

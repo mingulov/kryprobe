@@ -16,7 +16,7 @@ example Debian 11, Ubuntu 22.04 or RHEL 9.
 | Download | Contents |
 |---|---|
 | `kryprobe-VERSION-1.x86_64.rpm`, `kryprobe_VERSION-1_amd64.deb` | Everything, and this manual. The best choice for most hosts. |
-| `kryprobe-VERSION-linux-x86_64` | One static program file for a quick look. It cannot use `--workload-metadata` or `selftest bpf`. |
+| `kryprobe-VERSION-linux-x86_64` | One static program file for a quick look. It cannot use `--workload-metadata`. |
 | `kryprobe-vVERSION-linux-x86_64.tar.gz` | Everything, with an installer for `/usr/local` and the dracut module for [boot capture](kcrypto-dracut-module.md) |
 
 Check the download, then install it:

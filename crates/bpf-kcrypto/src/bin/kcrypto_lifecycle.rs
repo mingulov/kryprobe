@@ -125,7 +125,7 @@
 //!   an unrewritten sentinel is refused by the verifier as a helper
 //!   id out of range, never silently misbound);
 //! - zeroing uses `volatile` stores (LLVM fuses plain zero chains into
-//!   `memset` calls — spine precedent); varying-value stores are plain;
+//!   `memset` calls); varying-value stores are plain;
 //! - no indexing (raw pointers + bounded `while` loops), no div/mod, no
 //!   `panic!`/`unwrap!`/`expect`, no `static` data beyond the maps (the
 //!   raw loader supports no `.rodata` map), no string literals or const
@@ -503,7 +503,7 @@ struct NameSlot([u8; NAME_LEN]);
 /// Zero a stack name slot through volatile 8-byte stores (plain
 /// zero chains fuse into `memset` calls and break R4; volatile
 /// stores never fuse). Raw-slot writes only — sound on
-/// uninitialized slots (the spine `MaybeUninit` idiom: callers hold
+/// uninitialized slots (the `MaybeUninit` idiom: callers hold
 /// an uninit slot, zero it here, and borrow it only after). The
 /// `NameSlot` parameter (not a bare array) carries the 8-alignment
 /// the word stores need — callers cannot pass a byte-aligned buffer
@@ -1105,7 +1105,7 @@ fn emit_edge(
         loss_inc(LLOSS_RESERVE, hook);
         return;
     };
-    // Slot init through the entry deref (spine discipline): every field
+    // Slot init through the entry deref: every field
     // written before submit; zero fields via volatile stores (plain
     // zero chains fuse into `memset` calls and break R4).
     let slot: &mut MaybeUninit<LEdge> = &mut entry;

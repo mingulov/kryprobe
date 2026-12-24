@@ -866,7 +866,7 @@ fn h02_duplicate_map_refused_typed() {
     // (`DuplicateMap`) — even when both defs carry identical dims
     // (taking the first would bless whichever the symbol order
     // happened to surface). The gate lives in the shared collector,
-    // so spine + kcrypto paths inherit it.
+    // so all paths inherit it.
     let mut maps: Vec<(&str, MapDims)> = LIFECYCLE_MAPS.to_vec();
     maps.push(maps[0]);
     let bytes = build_lifecycle_fixture(

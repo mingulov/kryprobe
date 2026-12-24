@@ -190,12 +190,6 @@ impl Sizes {
     }
 }
 
-/// Length of the keys of a map.
-pub(crate) fn map_key_len(map: &OwnedFd, stage: &str) -> Result<usize, MapOpsError> {
-    let sizes = Sizes::of(map).map_err(|errno| lookup_failed(stage, errno))?;
-    Ok(sizes.key)
-}
-
 fn lookup_failed(stage: &str, errno: i32) -> MapOpsError {
     MapOpsError::LookupFailed {
         stage: stage.to_owned(),

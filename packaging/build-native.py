@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build glibc-independent amd64/x86_64 distribution artifacts from a trusted v4 stage.
+"""Build glibc-independent amd64/x86_64 distribution artifacts from a trusted stage.
 
 Run on the source checkout that produced the stage; do not execute unknown stages.
 No root, postinstall scripts, file capabilities, container engine or network needed.
@@ -22,7 +22,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PACK = ROOT / "packaging"
-HOST = ("kryprobe", "kryprobe-workload-helper", "spine_fixture")
+HOST = ("kryprobe", "kryprobe-workload-helper")
 MUSL_NOTICE = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
 
 
@@ -48,8 +48,7 @@ OPERATOR_DOCS = (
     "docs/kcrypto-boot-capture.md", "docs/kcrypto-boot-recipes.md",
     "docs/kcrypto-dracut-module.md", "docs/kcrypto-drbg-field-guide.md",
     "docs/kcrypto-evidence.md", "docs/kcrypto-quickstart.md",
-    "docs/kcrypto-quickstart-v0.5.0.md",
-    "docs/kcrypto-support.md", "docs/policy.md", "docs/release-ledger.md", "docs/runbook.md",
+    "docs/kcrypto-support.md", "docs/policy.md", "docs/runbook.md",
     "docs/releases/v0.1.0.md", "docs/releases/v0.2.0.md", "docs/releases/v0.3.0.md",
     "docs/releases/v0.4.0.md", "docs/releases/v0.5.0.md", "docs/releases/v0.5.1.md",
     "docs/releases/v0.6.0.md", "docs/releases/v0.7.0.md", "docs/releases/v0.8.0.md",
@@ -143,8 +142,8 @@ def build(stage, vendor, out):
     # before creating outputs or calling the stage installer.
     run("sh", PACK / "check-static-host.sh", *(stage / "bin" / n for n in HOST))
     manifest = json.loads((stage / "manifest.json").read_text())
-    if manifest.get("kryprobe_release_manifest") != 4:
-        raise ValueError("six-payload stage (manifest v4) required")
+    if manifest.get("kryprobe_release_manifest") != 3:
+        raise ValueError("a stage with manifest v3 is required")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("unsupported package version")
@@ -169,7 +168,7 @@ def build(stage, vendor, out):
         licenses = root / "usr/share/licenses/kryprobe"
         normalize_notices(licenses, epoch)
         # Exact byte payload audit: the existing stage installer checks the
-        # six digests before and after the copy; recheck all three host ELFs.
+        # digests before and after the copy; recheck the host ELFs.
         run("sh", PACK / "check-static-host.sh", *(root / "usr/lib/kryprobe/bin" / n for n in HOST))
         top = tmp / "rpmbuild"
         top.mkdir()
@@ -202,7 +201,7 @@ def build(stage, vendor, out):
         single.chmod(0o755)
         notice = dist / f"kryprobe-{version}-licenses.tar.xz"
         archive_notices(licenses, notice, epoch)
-        # Installable tar keeps the existing name and six-payload layout, but
+        # Installable tar keeps the existing name and layout, but
         # now contains the same checked, glibc-independent hosts as RPM/DEB.
         archive = dist / f"kryprobe-v{version}-linux-x86_64.tar.gz"
         run(sys.executable, "-B", PACK / "build-stage-archive.py",

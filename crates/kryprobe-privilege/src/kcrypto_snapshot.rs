@@ -35,13 +35,11 @@
 //! the ring reuses [`DrainThread`], time is unprivileged `clock_gettime`.
 
 use kryprobe_abi::kcrypto_agg::{
-    KAGG_MAX_ENTRIES, KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KDROPS_SLOTS, KIDN_DROPS,
-    KPROG_LIBRARY, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kctl_from_bytes, try_fold_vagg,
-    vagg_from_bytes,
+    KAGG_MAX_ENTRIES, KAgg, KCTL_IDENT, KCTL_OVERFLOW, KCtl, KIDN_DROPS, KPROG_LIBRARY, KTOT_SLOTS,
+    VAgg, fold_vagg, kagg_from_bytes, kctl_from_bytes, try_fold_vagg, vagg_from_bytes,
 };
 use kryprobe_abi::kcrypto_ctx::{KCTL_CTX_OVERFLOW, KCtxKey, VCtx, fold_vctx};
 use kryprobe_abi::{ABI_VERSION, BACKEND_KCRYPTO, EVENT_OBSERVATION, RawEventHeader};
-use kryprobe_core::DrainConfig;
 use kryprobe_core::backend::RawEvent;
 use kryprobe_core::error::{BackendError, InputReason};
 use kryprobe_core::evidence::SharedLosses;
@@ -50,11 +48,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use crate::btf_resolve::ConfiguredKcrypto;
-use crate::drain::{DrainError, DrainEvent, DrainThread};
-use crate::fd::OwnedFd;
-use crate::mapops::{
-    MapOpsError, map_get_next_key, map_key_len, map_lookup_bytes, percpu_buffer_len,
-};
+use crate::drain::{DrainConfig, DrainError, DrainEvent, DrainThread};
+use crate::mapops::{MapOpsError, map_get_next_key, map_lookup_bytes, percpu_buffer_len};
 
 /// Snapshot row wire version (D7).
 pub const SNAPSHOT_VERSION: u8 = 0x01;
@@ -509,20 +504,6 @@ pub(crate) fn read_ktot(sensor: &ConfiguredKcrypto) -> Result<Option<TotalsBytes
     Ok(lanes.map(|lanes| totals_row(&fold_vagg(&lanes))))
 }
 
-/// Checked `KTOT` read + percpu fold over all per-program slots for
-/// the M1 receipt path (N5): same bytes as [`read_ktot`] when clean,
-/// `EOVERFLOW` when the fold refuses (lane-sum overflow or an
-/// already-saturated input word — ADR-0008 §(e)).
-/// Tick/report/legacy-terminal callers keep [`read_ktot`]
-/// (saturating fold, frozen behavior).
-pub(crate) fn read_ktot_checked(
-    sensor: &ConfiguredKcrypto,
-) -> Result<Option<TotalsBytes>, MapOpsError> {
-    let lanes = ktot_lanes(sensor, 0..KTOT_SLOTS)?;
-    let folded = lanes.map(|lanes| fold_checked(&lanes)).transpose()?;
-    Ok(folded.as_ref().map(totals_row))
-}
-
 fn fold_checked(lanes: &[VAgg]) -> Result<VAgg, MapOpsError> {
     try_fold_vagg(lanes).ok_or_else(|| MapOpsError::LookupFailed {
         stage: "snapshot/ktot-checked".to_owned(),
@@ -952,89 +933,6 @@ pub fn snapshot_rows(sensor: &ConfiguredKcrypto) -> Result<SnapshotRows, MapOpsE
     })
 }
 
-/// Resident-entry counts over the agg maps (R1 occupancy gap):
-/// every count the sealed P9 cells never gave. RESIDENCY, not loss
-/// accounting: these count live map entries at close (arrays report
-/// their slot count); drops/loss ride the snapshot `drops` and
-/// integrity fields, never this struct. Each map is counted
-/// independently; a failed walk yields `None` for that map (honest,
-/// never a silent zero) and never fails the session — occupancy is
-/// best-effort telemetry, not validity input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AggOccupancy {
-    /// Resident `KAGG` rows.
-    pub kagg: Option<u64>,
-    /// `KTOT` slots by construction (one per program, ADR-0013).
-    pub ktot: Option<u64>,
-    /// Resident `KIDN` keys (first-seen gate + drop counters).
-    pub kidn: Option<u64>,
-    /// `KRING` pending bytes: always `None` (no ringbuf-occupancy
-    /// API in aya-ebpf 0.2.1 — stated, not faked).
-    pub kring_pending: Option<u64>,
-    /// Resident `KWHO` rows.
-    pub kwho: Option<u64>,
-    /// Resident `KSTACK` ids (`None` when the stack-trace map
-    /// refuses iteration on the running kernel).
-    pub kstack: Option<u64>,
-    /// Resident `KERR` rows.
-    pub kerr: Option<u64>,
-    /// Resident `KPARAMS` rows.
-    pub kparams: Option<u64>,
-    /// Resident `KKEYLEN` rows (v0.5.0 P2).
-    pub kkeylen: Option<u64>,
-    /// `KDROPS` counter slots by construction (programs × 8 sites,
-    /// ADR-0013). Slot count, NOT drops observed — loss accounting
-    /// rides the snapshot `drops` + integrity fields.
-    pub kdrops_slots: Option<u64>,
-    /// Resident `KCTX` rows (ctx-v1).
-    pub kctx: Option<u64>,
-}
-
-/// Terminal ctx-v1 attribution account (M1 early gate): the operands
-/// of the unknown-by-difference identity from one consistent
-/// post-fence read. Every field is fail-soft (`None` = unreadable,
-/// never a silent zero); the JUDGE recomputes
-/// `unknown == system - present` and treats operands-present-but-
-/// `unknown == None` as a contradiction (invalid), distinct from an
-/// unreadable walk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct CtxTerminal {
-    /// Resident `KCTX` rows.
-    pub rows: Option<u64>,
-    /// Σ `KCTX[*].calls` (saturating; call counts never near u64::MAX).
-    pub present_calls: Option<u64>,
-    /// `KTOT` system-ledger calls.
-    pub system_calls: Option<u64>,
-    /// `system - present` (checked; `None` on missing operands or a
-    /// negative difference — see the struct docs).
-    pub unknown_calls: Option<u64>,
-    /// Exact `KCTX_DROPS` refuse-new count.
-    pub drops: Option<u64>,
-}
-
-/// Iteration safety cap: 4x the largest agg map (`KWHO`, 16,384) —
-/// a corrupt map iterator terminates here instead of spinning.
-const OCCUPANCY_WALK_CAP: u64 = 65_536;
-
-/// Count resident keys of one map fd by `get_next_key` iteration.
-/// `None` on any walk failure (honest, never a silent zero).
-fn count_map_entries(fd: &OwnedFd, stage: &str) -> Option<u64> {
-    let key_size = map_key_len(fd, stage).ok()?;
-    let mut count = 0u64;
-    let mut key: Option<Vec<u8>> = None;
-    loop {
-        if count >= OCCUPANCY_WALK_CAP {
-            return None;
-        }
-        // SAFETY: `key_size` comes from the kernel.
-        let next = unsafe { map_get_next_key(fd, key.as_deref(), key_size, stage) }.ok()?;
-        let Some(k) = next else { break };
-        key = Some(k);
-        count += 1;
-    }
-    Some(count)
-}
-
 /// Fold one `KCTX` dump into per-key totals (ADR-0008 §(e)): each
 /// `(key, per-CPU lanes)` entry folds independently via [`fold_vctx`] —
 /// counts never merge across context keys. Order-preserving.
@@ -1081,26 +979,6 @@ pub fn ctx_unknown_from_totals(
         unknown: diff.unknown,
         refused,
     })
-}
-
-/// Read [`AggOccupancy`] through retained map FDs, including after link close.
-/// Each count is an independent best-effort walk, not a consistency proof.
-#[must_use]
-pub fn snapshot_occupancy(sensor: &ConfiguredKcrypto) -> AggOccupancy {
-    let maps = &sensor.loaded.maps;
-    AggOccupancy {
-        kagg: count_map_entries(&maps.agg, "snapshot/occ-kagg"),
-        ktot: Some(u64::from(KTOT_SLOTS)),
-        kidn: count_map_entries(&maps.ident, "snapshot/occ-kidn"),
-        kring_pending: None,
-        kwho: count_map_entries(&maps.who, "snapshot/occ-kwho"),
-        kstack: count_map_entries(&maps.stack, "snapshot/occ-kstack"),
-        kerr: count_map_entries(&maps.err, "snapshot/occ-kerr"),
-        kparams: count_map_entries(&maps.params, "snapshot/occ-kparams"),
-        kkeylen: count_map_entries(&maps.keylen, "snapshot/occ-kkeylen"),
-        kdrops_slots: Some(u64::from(KDROPS_SLOTS)),
-        kctx: count_map_entries(&maps.ctx, "snapshot/occ-kctx"),
-    }
 }
 
 #[cfg(test)]

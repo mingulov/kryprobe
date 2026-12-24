@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # 4B-H1: the merge gate, automated. `cargo xtask check` (not bare
 # cargo) is the required pre-merge gate — this workflow runs it on
-# every PR and on main, plus the unprivileged BPF lane, supply-chain scans,
-# and the privileged sudo lane (4B-H2, closed: stock hosted runners
-# run the reviewed `scripts/sudo-lane.sh` via passwordless sudo —
-# BPF load/attach works there; the azure kernel only needs the
-# `algif_aead` frontend enabled for AEAD traffic).
+# every PR and on main, plus the supply-chain scans and the tests that need
+# root (4B-H2: loading and attaching BPF programs works on the hosted
+# runners; their kernel only needs the `algif_aead` module loaded).
 name: ci
 
 on:
@@ -45,12 +43,9 @@ jobs:
         run: cargo xtask build
       - name: merge gate
         run: cargo xtask check
-      - name: campaign, performance, demo and release tests
+      - name: Python and release tests
         run: |
           python3 -B -m unittest discover -s tests/direct_lib -p 'test_*.py' -v
-          python3 -B -m unittest discover -s tests/kcrypto_campaign -p 'test_*.py' -v
-          python3 -B -m unittest discover -s tests/kcrypto_perf -p 'test_*.py' -v
-          python3 -B -m unittest discover -s tests/kcrypto_qemu_demo -p 'test_*.py' -v
           python3 -B -m unittest discover -s tests/release -p 'test_*.py' -v
           KRYPROBE=${{ github.workspace }}/target/debug/kryprobe python3 -B -m unittest discover -s tests/offline_review -p 'test_*.py' -v
       - name: pin strict gate (fail-closed proof)
@@ -59,6 +54,8 @@ jobs:
         # accepts only that refusal, not any other build failure.
         run: python3 packaging/check-pin-refusal.py
 
+  # The settings of the repository require a job with this name. It shows early
+  # when the BPF objects do not build.
   bpf-lane:
     name: BPF lane (unprivileged)
     runs-on: ubuntu-latest
@@ -67,12 +64,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: ./.github/actions/build-tools
-      - name: build objects
+      - name: build, lint and check the objects
         run: cargo xtask build --bpf
-      - name: pipeline lane
-        # Honest-denial asserts hold without caps; privileged asserts
-        # run in the sudo-bpf job below.
-        run: cargo xtask test bpf
 
   sudo-bpf:
     name: privileged sudo lane
@@ -113,31 +106,8 @@ jobs:
           test -n "$REAL"
           sudo ln -sf "$REAL" /usr/local/bin/bpftool
           sudo bpftool link show
-      - name: privileged lane (reviewed runner)
-        # Invoked unprivileged: the runner builds as the runner user
-        # and elevates internally (sudo -n + private mount namespace).
-        # The reviewed EXPECTED inventory runs one privilege-refusal
-        # body as non-root and routes lab/vng guest bodies OTHER_LANE.
-        # Exit 4 with zero FAIL is the lane's documented qualified
-        # pass (hosted 6.17 < 7.0 fsession floor: the 3 lifecycle
-        # bodies + their support probe refuse typed). But exit 4
-        # ALSO means lock-held NOT_RUN (nothing executed, no
-        # summary) — so the summary check below disambiguates and
-        # keeps this job fail-closed either way.
-        run: |
-          set +e
-          scripts/sudo-lane.sh --out "$RUNNER_TEMP/sudo-lane" \
-            --traffic-generator tests/fixtures/kcrypto_gen.py
-          code=$?
-          set -e
-          test "$code" -eq 0 -o "$code" -eq 4
-          python3 - "$RUNNER_TEMP/sudo-lane/summary.json" <<'EOF'
-          import json, sys
-          summary = json.load(open(sys.argv[1]))
-          assert summary.get("complete") is True, "lane summary incomplete"
-          assert not summary["counts"].get("FAIL"), "lane has FAIL bodies"
-          print("sudo-lane verdict:", summary["counts"])
-          EOF
+      - name: tests that need root
+        run: scripts/root-tests.py
       - name: fixed direct-library count witness on an isolated WireGuard loop
         run: |
           sudo apt-get install -y --no-install-recommends wireguard-tools nftables
@@ -148,18 +118,12 @@ jobs:
         run: |
           cp -rT target/kryprobe-bpf target/debug/kryprobe-bpf
           sudo python3 -B tests/intervals/live.py target/debug/kryprobe
-      - name: lane summary receipt
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: sudo-lane-summary
-          path: ${{ runner.temp }}/sudo-lane/summary.json
-      - name: full lane evidence on failure
+      - name: output of the tests
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: sudo-lane-evidence
-          path: ${{ runner.temp }}/sudo-lane/
+          name: root-tests
+          path: target/root-tests/
 
   supply:
     name: supply chain
@@ -185,6 +149,6 @@ jobs:
       - name: audit (RUSTSEC advisories)
         run: |
           # A package that is only abandoned is printed, and does not fail.
-          for lock in Cargo.lock crates/bpf-kcrypto/Cargo.lock crates/bpf-spine/Cargo.lock; do
+          for lock in Cargo.lock crates/bpf-kcrypto/Cargo.lock; do
             cargo audit --deny unsound --deny yanked --file "$lock"
           done

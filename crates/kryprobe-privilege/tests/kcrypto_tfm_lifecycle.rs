@@ -1856,7 +1856,7 @@ fn proc_crypto_winning_driver(name: &str) -> String {
 /// deltas, zero loss, twin-clean wire bytes, and generations
 /// carrying the requested name + a resolved driver.
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn host_alloc_capture_assigns_generations() {
     let _guard = suite_guard();
     use kryprobe_privilege::kcrypto_lifecycle::sensor::LifecycleSensor;
@@ -2350,7 +2350,7 @@ fn raw_scan_trips_on_close_tail_marker() {
 /// markers traverse the guest fixture paths — the guest cells
 /// scan those; this host lane pins key/IV/plaintext/tag.)
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn lifecycle_canary_no_secret_bytes_in_views() {
     let _guard = suite_guard();
     use kryprobe_privilege::kcrypto_lifecycle::sensor::LifecycleSensor;
@@ -2527,8 +2527,7 @@ fn lifecycle_canary_no_secret_bytes_in_views() {
 // ---------------------------------------------------------------------------
 // v0.5.0 Task H2(b), canary gap 4b (lifecycle side): live-traversal
 // legs for AAD, digest, signature, and RNG-output markers through
-// the request-lifecycle sensor (NOT_RUN here; coordinator runs via
-// `scripts/sudo-lane.sh`).
+// the request-lifecycle sensor (for `scripts/root-tests.py`).
 //
 // Only the AAD marker traverses hooked lifecycle edges (the AEAD op
 // lanes chase assoclen/authsize scalars); the digest, signature, and
@@ -2541,18 +2540,6 @@ fn lifecycle_canary_no_secret_bytes_in_views() {
 /// 32B AAD marker (twin of the aggregate-side `H2_CANARY_AAD` in
 /// `kcrypto_canary.rs` — same value, separate test crate).
 const LC_CANARY_AAD: &[u8; 32] = b"KPROBE-CANARY-AD-BUFFER-01234567";
-
-/// Exact lane env-gate marker (sudo_lane.py matches the complete line).
-fn lc_print_env_gate_skip(test: &str, prereq: &str) {
-    println!("{}", lc_env_gate_skip_line(test, prereq));
-}
-
-/// The exact marker line (split from the printer so the R2-I1
-/// no-over-fix test pins the spelling byte-for-byte; mirrors the
-/// canary file's `env_gate_skip_line`).
-fn lc_env_gate_skip_line(test: &str, prereq: &str) -> String {
-    format!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md")
-}
 
 /// `accept` an op socket (asserts — broken control fails loud).
 fn lc_accept(fd: i32) -> i32 {
@@ -2715,7 +2702,7 @@ fn lc_keymat(test: &str, prereq: &str) -> Option<LcKeymat> {
             Ok(out) => out,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 println!("h2lc oracle: cannot run {prog} (missing tool)");
-                lc_print_env_gate_skip(test, prereq);
+                kryprobe_testkit::skip_needs(test, prereq);
                 return None;
             }
             Err(err) => {
@@ -2775,7 +2762,7 @@ fn lc_keymat(test: &str, prereq: &str) -> Option<LcKeymat> {
 /// keyctl sign script (tier-1 R2-I1, malfunction-as-skip class —
 /// mirror of the canary `h2_keyctl_prereq_reason`). The sign leg
 /// stages exactly two typed sentinels (`|| exit 14` padd,
-/// `|| exit 17` sign), and docs/lane-environment.md
+/// `|| exit 17` sign), and docs/development.md
 /// (`keyutils-working-pkey`) env-skips exactly these host shapes. No
 /// other code is recognized here: 15/16/18 belong to the canary
 /// scripts' encrypt/decrypt/verify stages, never to this leg, so
@@ -2794,9 +2781,8 @@ fn h2lc_keyctl_prereq_reason(code: i32) -> Option<&'static str> {
 /// `H2KeyctlOutcome`): success passes through, `PrereqAbsent`
 /// carries the env-gate reason, and `UnexpectedFailure` carries the
 /// raw status text for the loud lane-FAIL line — a crash/signal/
-/// unrecognized exit is NEVER a skip (the lane FAILs on the `SKIP:`
-/// text, never ENV_GATED_SKIP; see scripts/sudo_lane.py::
-/// body_verdict).
+/// unrecognized exit is NEVER a skip (`scripts/root-tests.py` refuses
+/// every other skip text).
 enum H2lcKeyctlOutcome {
     Success,
     PrereqAbsent(&'static str),
@@ -2863,11 +2849,6 @@ fn h2lc_keyctl_outcome_recognized_absent_is_skip_shaped() {
         );
         assert!(h2lc_keyctl_prereq_reason(code).is_some());
     }
-    // The marker the prereq-absent arm prints is lane-exact.
-    assert_eq!(
-        lc_env_gate_skip_line("lifecycle_canary_extended_markers", "keyutils-working-pkey"),
-        "SKIP (env-gated): lifecycle_canary_extended_markers requires keyutils-working-pkey; see docs/lane-environment.md"
-    );
 }
 
 #[test]
@@ -2919,7 +2900,7 @@ fn h2lc_keyctl_outcome_crash_and_stray_nonzero_stay_loud() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn lifecycle_canary_extended_markers() {
     const TEST: &str = "lifecycle_canary_extended_markers";
     const AEAD_PREREQ: &str = "afalg-aead-gcm";
@@ -2989,7 +2970,7 @@ fn lifecycle_canary_extended_markers() {
             "lifecycle AAD leg: AEAD assoclen failed: {}",
             std::io::Error::last_os_error()
         );
-        lc_print_env_gate_skip(TEST, AEAD_PREREQ);
+        kryprobe_testkit::skip_needs(TEST, AEAD_PREREQ);
         return;
     }
     let mut iv12 = [0u8; 12];
@@ -3038,7 +3019,7 @@ fn lifecycle_canary_extended_markers() {
             Ok(out) => out,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 println!("h2lc oracle: cannot run keyctl (missing tool)");
-                lc_print_env_gate_skip(TEST, SIG_PREREQ);
+                kryprobe_testkit::skip_needs(TEST, SIG_PREREQ);
                 return;
             }
             Err(err) => {
@@ -3061,7 +3042,7 @@ fn lifecycle_canary_extended_markers() {
             H2lcKeyctlOutcome::Success => {}
             H2lcKeyctlOutcome::PrereqAbsent(reason) => {
                 println!("h2lc oracle: keyctl session prereq-absent ({reason})");
-                lc_print_env_gate_skip(TEST, SIG_PREREQ);
+                kryprobe_testkit::skip_needs(TEST, SIG_PREREQ);
                 return;
             }
             H2lcKeyctlOutcome::UnexpectedFailure(status) => {
@@ -3085,7 +3066,7 @@ fn lifecycle_canary_extended_markers() {
         let rfd = unsafe { libc::socket(libc::AF_ALG, libc::SOCK_SEQPACKET, 0) };
         if rfd < 0 {
             println!("h2lc RNG leg: AF_ALG socket failed");
-            lc_print_env_gate_skip(TEST, RNG_PREREQ);
+            kryprobe_testkit::skip_needs(TEST, RNG_PREREQ);
             return;
         }
         let mut addr = [0u8; 88];
@@ -3100,7 +3081,7 @@ fn lifecycle_canary_extended_markers() {
                 "h2lc RNG leg: rng/stdrng bind failed: {}",
                 std::io::Error::last_os_error()
             );
-            lc_print_env_gate_skip(TEST, RNG_PREREQ);
+            kryprobe_testkit::skip_needs(TEST, RNG_PREREQ);
             return;
         }
         let rop = lc_accept(rfd);
@@ -3227,7 +3208,7 @@ fn lifecycle_canary_extended_markers() {
 /// (allocation/requested name/previous configuration unknown: the
 /// alloc + setkey ran pre-attach, so configs == 0 and epoch == 0).
 #[test]
-#[ignore = "BPF lane: run with scripts/sudo-lane.sh (needs root + BTF + built BPF object)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn host_op_first_seen_carries_selected_driver() {
     let _guard = suite_guard();
     use kryprobe_privilege::kcrypto_lifecycle::sensor::LifecycleSensor;

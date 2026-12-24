@@ -30,25 +30,17 @@
 //! baseline just before the first call counts). K5 Task 3 adds [`resolve_kcrypto_offsets`]
 //! (fail-soft parent/params offsets + flags for the KCFG tail).
 
-use crate::attach::{OwnedLink, attach_group_tracing, attach_kprobe};
+use crate::attach::{OwnedLink, attach_kprobe, attach_tracing};
 use crate::bpfloader::kfunc::PreemptCount;
 use crate::bpfloader::{ContextCapacity, LoadedKcrypto, LoaderError, PointStatus, load_kcrypto_as};
 use crate::btf::{Btf, SplitBtf};
 use crate::fd::OwnedFd;
 use crate::library_calls::LibraryHooks;
-use crate::local::LocalPrivilegedAuthority;
 use crate::mapops::{MapOpsError, map_update_bytes};
-use crate::probe::bpf_sys::{BPF_TRACE_FENTRY, BPF_TRACE_KPROBE_SESSION};
+use crate::probe::bpf_sys::{BPF_TRACE_FENTRY, BPF_TRACE_FEXIT, BPF_TRACE_KPROBE_SESSION};
 use crate::probe_kind::{ProbeKind, choose, read_facts};
 use kryprobe_abi::kcrypto_agg::KConfig;
-use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
-use kryprobe_core::authority::AttachAuthority;
-use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::object::{ObjectRef, ObjectRole};
-use kryprobe_core::plan::TargetScope;
-use kryprobe_core::program::ProgramId;
 use std::collections::HashMap;
-use std::path::Path;
 
 /// vmlinux BTF image (world-readable on the K0 host and the 6.12 guest).
 const VMLINUX_BTF: &str = "/sys/kernel/btf/vmlinux";
@@ -205,15 +197,8 @@ pub fn core_symbol_for_program(program: &str) -> Option<&'static str> {
 }
 
 /// v0.5.0 P3 AEAD lengths-twin program names (see
-/// [`is_aeadlen_twin`]): the mask-gated twins on the aggregate
-/// path (AF gate-attach evidence + expectation derive from these,
-/// never a second spelling).
+/// [`is_aeadlen_twin`]).
 pub const AEADLEN_TWIN_PROGRAMS: &[&str] = &["kcrypto_aeadenc_len", "kcrypto_aeaddec_len"];
-
-/// v0.5.0 P2 setkey-leg program names (see [`is_setkey_leg`]): the
-/// mask-gated setkey legs on the aggregate path (same single
-/// source as the twins above).
-pub const SETKEY_LEG_PROGRAMS: &[&str] = &["kcrypto_setkey_sk", "kcrypto_setkey_aead"];
 
 /// True iff the program is a v0.5.0 P3 AEAD lengths twin: an
 /// auxiliary recorder sharing its main leg's hook (doctor counts
@@ -224,126 +209,9 @@ pub fn is_aeadlen_twin(program: &str) -> bool {
     AEADLEN_TWIN_PROGRAMS.contains(&program)
 }
 
-/// True iff the program is a v0.5.0 P2 setkey-length leg (one per
-/// frontend family — the length join reads `hooks_ok` off both).
+/// True iff the program records the length of a key (one for each family).
 pub fn is_setkey_leg(program: &str) -> bool {
-    SETKEY_LEG_PROGRAMS.contains(&program)
-}
-
-/// True iff the route symbol's program is a v0.5.0 P2 setkey leg
-/// (AF gate-attach: index-parallel derivation over
-/// [`KCRYPTO_ROUTE_SYMBOLS`] → [`KCRYPTO_ROUTE_PROGRAMS`], never a
-/// hardcoded symbol — core symbols always read false).
-fn setkey_leg_symbol(symbol: &str) -> bool {
-    KCRYPTO_ROUTE_SYMBOLS
-        .iter()
-        .position(|name| *name == symbol)
-        .is_some_and(|index| is_setkey_leg(KCRYPTO_ROUTE_PROGRAMS[index]))
-}
-
-/// AF-gated (program, gate, validated symbol) triples (round 3):
-/// the ONE derivation behind both guards — [`resolved_gate_refusal`]
-/// (load mode) consults it, and [`load_kcrypto_staged`] stores it in
-/// [`StagedKcrypto::gated`] for the attach-mode check in
-/// [`attach_kcrypto_staged`]. Derived ONCE at load; the attach side
-/// consumes (it cannot re-derive validation from `loaded`).
-///
-/// The derivations are the SAME as the round-1 entry filter and
-/// [`expected_attach_points_for`] (never a second spelling): setkey
-/// legs via [`SETKEY_LEG_PROGRAMS`] → [`route_symbol_for_program`] →
-/// `route.ids`, AEAD twins via [`AEADLEN_TWIN_PROGRAMS`] →
-/// [`core_symbol_for_program`] → `core.ids`, masks via
-/// [`crate::perf_fields::mask_for`] on `ApiReturns`. Canonical order:
-/// setkey legs, then AEAD twins (the evidence order). Unmappable
-/// programs (table drift) are skipped — unprovable means never
-/// refuse (pins guard the tables).
-fn gated_programs(
-    core: &CoreResolution,
-    route: &RouteResolution,
-    config: crate::perf_fields::FieldConfig,
-) -> Vec<(&'static str, &'static str, &'static str)> {
-    let mask = crate::perf_fields::mask_for(
-        config,
-        crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
-    );
-    let mut gated: Vec<(&str, &str, &str)> = Vec::with_capacity(4);
-    if mask.setkey_ok == crate::perf_fields::MaskWord::Resolved {
-        for program in SETKEY_LEG_PROGRAMS {
-            let Some(symbol) = route_symbol_for_program(program) else {
-                continue; // Table drift: unmappable means unprovable — never refuse (pins guard the tables).
-            };
-            if route.ids.contains_key(symbol) {
-                gated.push((program, "setkey_ok", symbol));
-            }
-        }
-    }
-    if mask.aead_len_ok == crate::perf_fields::MaskWord::Resolved {
-        for program in AEADLEN_TWIN_PROGRAMS {
-            let Some(main) = core_symbol_for_program(program) else {
-                continue; // Same unmappable-never-refuse rule as above.
-            };
-            if core.ids.contains_key(main) {
-                gated.push((program, "aead_len_ok", main));
-            }
-        }
-    }
-    gated
-}
-
-/// Resolved-gate refusal check (AF round 2, pure): the first AF-gated
-/// program whose mask is `Resolved` for the active config, whose hook
-/// validated, but whose load status is not `Loaded` — a link/load
-/// failure, never legit (proceeding would earn P2/P3 credit with zero
-/// lengths recorded: the mains attach, the gate words read 1, the
-/// driver stamp exercises, and an unattached twin drops nothing, so
-/// `UNEXPECTED_LOSS` stays clean). `None` means bring-up may proceed.
-///
-/// Gated triples come from [`gated_programs`] (the shared round-3
-/// derivation — the SAME rule as the round-1 entry filter and
-/// [`expected_attach_points_for`], never a second spelling). The five
-/// rules: masked + `Missing` is the legit round-1 withhold; resolved +
-/// unvalidated + `Missing` is legit (no entry possible — the
-/// UNPROVEN-GATE verdict path handles credit); resolved + validated +
-/// not-loaded refuses; resolved + validated + `Loaded` proceeds;
-/// `None` (legacy/unset env) never refuses. Darkened families read
-/// through the unvalidated rule (their mains never sit in `core.ids`,
-/// so the existing Partial path is unchanged).
-fn resolved_gate_refusal(
-    core: &CoreResolution,
-    route: &RouteResolution,
-    config: Option<crate::perf_fields::FieldConfig>,
-    statuses: &[PointStatus],
-) -> Option<ConfiguredError> {
-    let config = config?;
-    let gated = gated_programs(core, route, config);
-    let refuse = |program: &str, gate: &str, symbol: &str, status: String| {
-        ConfiguredError::ResolvedGateUnattached {
-            program: program.to_owned(),
-            gate: gate.to_owned(),
-            symbol: symbol.to_owned(),
-            status,
-        }
-    };
-    for (program, gate, symbol) in gated {
-        match statuses.iter().find(|status| status.name() == program) {
-            Some(PointStatus::Loaded { .. }) => {}
-            Some(PointStatus::Missing { .. }) => {
-                return Some(refuse(program, gate, symbol, "missing".to_owned()));
-            }
-            Some(PointStatus::Unsupported { detail, .. }) => {
-                return Some(refuse(
-                    program,
-                    gate,
-                    symbol,
-                    format!("unsupported:{detail}"),
-                ));
-            }
-            None => {
-                return Some(refuse(program, gate, symbol, "absent".to_owned()));
-            }
-        }
-    }
-    None
+    ["kcrypto_setkey_sk", "kcrypto_setkey_aead"].contains(&program)
 }
 
 /// Expected attach points for an aggregate session over post-darken
@@ -367,48 +235,6 @@ pub fn expected_attach_points(coverage: &HookCoverage) -> usize {
         .filter(|(_, main)| coverage.core.ids.contains_key(*main))
         .count();
     coverage.core.ids.len() + coverage.route.ids.len() + twins
-}
-
-/// Expected attach points under an aggregate field config (AF
-/// gate-attach): the unmasked [`expected_attach_points`] base
-/// minus the validated-but-masked programs — the SAME rule as the
-/// [`load_kcrypto_staged`] entry filter (validated setkey-leg
-/// route symbols when `setkey_ok` is off, validated AEAD mains'
-/// twins when `aead_len_ok` is off, both via
-/// [`crate::perf_fields::mask_for`] on `ApiReturns`), derived,
-/// never hardcoded. `None` (legacy: no active config) and
-/// unmasked configs (`combined`, `p6-timestamp-focus`) read the
-/// base exactly. A masked symbol that never validated subtracts
-/// nothing (it contributed nothing to the base — no double
-/// exclusion with missing/drifted/darkened).
-pub fn expected_attach_points_for(
-    coverage: &HookCoverage,
-    config: Option<crate::perf_fields::FieldConfig>,
-) -> usize {
-    let base = expected_attach_points(coverage);
-    let Some(config) = config else {
-        return base;
-    };
-    let mask = crate::perf_fields::mask_for(
-        config,
-        crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
-    );
-    let mut skipped = 0;
-    if mask.setkey_ok == crate::perf_fields::MaskWord::Off {
-        skipped += coverage
-            .route
-            .ids
-            .keys()
-            .filter(|symbol| setkey_leg_symbol(symbol.as_str()))
-            .count();
-    }
-    if mask.aead_len_ok == crate::perf_fields::MaskWord::Off {
-        skipped += KCRYPTO_TWIN_SECTIONS
-            .iter()
-            .filter(|(_, main)| coverage.core.ids.contains_key(*main))
-            .count();
-    }
-    base - skipped
 }
 
 /// Drift reason for a program name through post-darken coverage
@@ -1975,25 +1801,6 @@ pub enum ConfiguredError {
         /// Per-point load/attach outcomes (diagnosable).
         points: Vec<ConfiguredPoint>,
     },
-    /// Resolved-gate recorder unattached (AF round 2 load mode,
-    /// round 3 attach mode): the active field config resolves this
-    /// gate, the hook validated, but the gated program did not load
-    /// (round 2) or did not attach (round 3) — a link/load failure,
-    /// never legit (masked or unvalidated programs legitimately read
-    /// `Missing` and never land here). Refuses bring-up loudly:
-    /// proceeding would earn P2/P3 credit with zero lengths recorded.
-    ResolvedGateUnattached {
-        /// Gated program that failed to load/attach (e.g. `kcrypto_aeadenc_len`).
-        program: String,
-        /// Resolved gate that requires it (`aead_len_ok` / `setkey_ok`).
-        gate: String,
-        /// Validated hook symbol the recorder rides (e.g. `crypto_aead_encrypt`).
-        symbol: String,
-        /// Outcome observed (load mode: `missing`,
-        /// `unsupported:<detail>`, `absent`; attach mode: `attach
-        /// failed: <detail>`, `attach outcome absent`, `absent`).
-        status: String,
-    },
     /// Another profile holds the process (no cross-profile capture).
     SessionBusy {
         /// Profile currently live in this process.
@@ -2017,17 +1824,6 @@ impl std::fmt::Display for ConfiguredError {
                     f,
                     "kcrypto attach: no point attached ({} points)",
                     points.len()
-                )
-            }
-            Self::ResolvedGateUnattached {
-                program,
-                gate,
-                symbol,
-                status,
-            } => {
-                write!(
-                    f,
-                    "kcrypto attach: resolved gate {gate} but {program} unattached (validated {symbol}; {status})"
                 )
             }
             Self::SessionBusy { live, want } => {
@@ -2063,88 +1859,6 @@ impl ConfiguredError {
     }
 }
 
-/// Zero-identity object for system-wide groups (the fexit path never
-/// reads it; same shape as the suite scaffolding).
-pub(crate) fn system_object() -> ObjectRef {
-    ObjectRef {
-        dev: 0,
-        ino: 0,
-        size: 0,
-        mtime: 0,
-        role: ObjectRole::Executable,
-    }
-}
-
-/// One AF-gated recorder carried across the F03 stage boundary
-/// (round 3): a (program, gate, validated symbol) triple derived ONCE
-/// at load by [`gated_programs`] and consumed by the attach-mode
-/// guard in [`attach_kcrypto_staged`] — the attach half cannot
-/// re-derive validation from `loaded`, so the load half carries it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GatedProgram {
-    /// Gated program name (e.g. `kcrypto_aeadenc_len`).
-    pub program: String,
-    /// Resolved gate that requires it (`aead_len_ok` / `setkey_ok`).
-    pub gate: String,
-    /// Validated hook symbol the recorder rides.
-    pub symbol: String,
-}
-
-/// Gated triples carried across the stage boundary (AF round 3):
-/// owned [`gated_programs`] derivation; legacy `None` carries
-/// nothing (mirrors the load guard's early-`None`). Sole caller: the
-/// load half of staged bring-up.
-fn carried_gated_programs(
-    core: &CoreResolution,
-    route: &RouteResolution,
-    field_config: Option<crate::perf_fields::FieldConfig>,
-) -> Vec<GatedProgram> {
-    field_config
-        .map(|config| gated_programs(core, route, config))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(program, gate, symbol)| GatedProgram {
-            program: program.to_owned(),
-            gate: gate.to_owned(),
-            symbol: symbol.to_owned(),
-        })
-        .collect()
-}
-
-/// Resolved-gate attach refusal check (AF round 3, pure): the first
-/// carried gated triple whose point lacks [`AttachOutcome::Attached`]
-/// — `Failed` OR absent (no point entry at all, or a point with no
-/// attach outcome) all refuse. Absent refuses defensively: both loop
-/// arms in [`attach_kcrypto_staged`] push an outcome today, so a
-/// missing outcome means the attach loop never saw the program — a
-/// failure mode, never legit. `None` means bring-up may proceed.
-/// Ungated programs are untouched: the at-least-one rule still holds
-/// for them (their partial attach degrades to Partial downstream).
-fn gated_attach_refusal(
-    gated: &[GatedProgram],
-    points: &[ConfiguredPoint],
-) -> Option<ConfiguredError> {
-    for triple in gated {
-        let status = match points.iter().find(|point| point.name == triple.program) {
-            Some(point) => match &point.attach {
-                Some(AttachOutcome::Attached) => continue,
-                Some(AttachOutcome::Failed { detail }) => {
-                    format!("attach failed: {detail}")
-                }
-                None => "attach outcome absent".to_owned(),
-            },
-            None => "attach entry absent".to_owned(),
-        };
-        return Some(ConfiguredError::ResolvedGateUnattached {
-            program: triple.program.clone(),
-            gate: triple.gate.clone(),
-            symbol: triple.symbol.clone(),
-            status,
-        });
-    }
-    None
-}
-
 /// Aggregate programs loaded (and KCFG-written) but NOT yet
 /// attached: the F03 staged bring-up state (BPF1). Holds the exact
 /// loaded maps + program handles. Consumed by
@@ -2156,9 +1870,6 @@ pub struct StagedKcrypto {
     /// Per-point load verdicts in parsed-program order (the attach
     /// half joins these with per-point attach outcomes).
     pub statuses: Vec<PointStatus>,
-    /// AF-gated triples derived once at load (the attach-mode guard
-    /// consumes these — see [`GatedProgram`]).
-    pub gated: Vec<GatedProgram>,
 }
 
 /// Per-symbol diagnosis for the zero-validated refusal (D4.1):
@@ -2231,21 +1942,6 @@ pub fn load_kcrypto_staged(
         darkened: _darkened,
         akcipher_base,
     } = bringup;
-    // AF gate-attach: when the active field config masks a gate,
-    // the gated programs get NO entry here (masked gates stop the
-    // program literally — attach-then-skip-count would re-trip the
-    // BPF chase-loss arms on every setkey/AEAD event and poison
-    // `UNEXPECTED_LOSS`). Withheld programs load as `Missing`
-    // (never gating) and the mask-skip evidence names them below.
-    let field_config = crate::perf_fields::active_config();
-    let mask = field_config.map(|config| {
-        crate::perf_fields::mask_for(
-            config,
-            crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
-        )
-    });
-    let setkey_off = mask.is_some_and(|gate| gate.setkey_ok == crate::perf_fields::MaskWord::Off);
-    let aead_off = mask.is_some_and(|gate| gate.aead_len_ok == crate::perf_fields::MaskWord::Off);
     // Entries from validated hooks only (D4.1): a symbol absent
     // from this kernel — or drifted, or layout-darkened —
     // supplies no entry, so its program loads as `Missing`
@@ -2253,9 +1949,6 @@ pub fn load_kcrypto_staged(
     let mut entries: Vec<(String, u32)> =
         Vec::with_capacity(core.ids.len() + route.ids.len() + KCRYPTO_TWIN_SECTIONS.len());
     for name in KCRYPTO_SYMBOLS.iter().chain(KCRYPTO_ROUTE_SYMBOLS.iter()) {
-        if setkey_off && setkey_leg_symbol(name) {
-            continue;
-        }
         if let Some(id) = core.ids.get(*name).or_else(|| route.ids.get(*name)) {
             entries.push(((*name).to_owned(), *id));
         }
@@ -2267,9 +1960,6 @@ pub fn load_kcrypto_staged(
     // family supplies no twin entries, so the twins load as
     // `Missing` (never gating) and coverage names the mains.
     for (twin_section, main) in KCRYPTO_TWIN_SECTIONS {
-        if aead_off {
-            continue;
-        }
         if let Some(id) = core.ids.get(*main) {
             entries.push(((*twin_section).to_owned(), *id));
         }
@@ -2286,23 +1976,7 @@ pub fn load_kcrypto_staged(
     }
     let (loaded, statuses) =
         load_kcrypto_as(kind, object_bytes, &entries, capacity).map_err(ConfiguredError::Load)?;
-    // AF round 2: a resolved gate whose hook validated but whose
-    // recorder did not load is a link/load failure — refuse bring-up
-    // loudly (proceeding would earn P2/P3 credit with zero lengths
-    // recorded). Masked, unvalidated, darkened, and legacy (`None`)
-    // programs legitimately read `Missing` and never refuse here.
-    if let Some(refusal) = resolved_gate_refusal(&core, &route, field_config, &statuses) {
-        return Err(refusal);
-    }
-    let mut cfg = kconfig_from_offsets(off, k5, akcipher_base);
-    // v0.5.0 perf field config (H1 prototype, additive): when the
-    // campaign driver exports KRYPROBE_PERF_FIELDS, force the masked
-    // gates off (offsets retained). Unset/empty/unknown keeps the
-    // resolved gates (unknown warns loudly inside `active_config`;
-    // `field_config` was read once above for the AF entry filter).
-    if let Some(config) = field_config {
-        cfg = crate::perf_fields::mask_kconfig(cfg, config);
-    }
+    let cfg = kconfig_from_offsets(off, k5, akcipher_base);
     map_update_bytes(
         &loaded.maps.config,
         &0u32.to_le_bytes(),
@@ -2311,38 +1985,7 @@ pub fn load_kcrypto_staged(
     )
     .map_err(ConfiguredError::Configure)?;
     crate::key_place::tell_sensor(&loaded.maps.key_at);
-    // H1 judge evidence (input-free: config + effective gate words
-    // only). The api-returns sensor never consults LCFG, so
-    // tfm_flags_present reports 0 (inactive on this profile).
-    if let Some(config) = field_config {
-        crate::note!(
-            "{}",
-            crate::perf_fields::render_evidence(
-                config,
-                crate::kcrypto_lifecycle::profile::LifecycleProfile::ApiReturns,
-                cfg.aead_len_ok != 0,
-                cfg.setkey_ok != 0,
-                false,
-            )
-        );
-        // AF gate-attach: name the mask-withheld programs (never
-        // silent — the masked programs' absence is provable from
-        // this line + the gate words above + row counts). Unmasked
-        // configs print nothing further.
-        if let Some(line) = crate::perf_fields::render_unattached_masked(config) {
-            crate::note!("{line}");
-        }
-    }
-    // AF round 3: carry the gated triples across the stage
-    // boundary — derived ONCE here by the shared `gated_programs`
-    // (the same triples the round-2 guard above consulted); the
-    // attach half consumes them (it cannot re-derive validation).
-    let gated = carried_gated_programs(&core, &route, field_config);
-    Ok(StagedKcrypto {
-        loaded,
-        statuses,
-        gated,
-    })
+    Ok(StagedKcrypto { loaded, statuses })
 }
 
 /// Staged bring-up, second half: attach every loaded point system-wide
@@ -2353,52 +1996,20 @@ pub fn load_kcrypto_staged(
 /// Per-point outcomes ride the returned sensor's `points` in
 /// parsed-program order (load verdict + attach verdict each).
 ///
-/// Each link rides its own allocator-issued [`LinkGroup`] (generation
-/// 1, single-shot bring-up issuance — the fexit attach ignores cookies
-/// and only generation-guards, so group and guard share issuance and
-/// never go stale) through the attach facet
-/// (`AttachAuthority::attach_group` on [`LocalPrivilegedAuthority`]).
-/// Each link group is labeled [`ProgramId::KCryptoFexit`] (1B-L3):
-/// link groups, allowlist checks, and diagnostics identify kcrypto
-/// programs as kcrypto — never as the uprobe self-probe.
-///
 /// Succeeds iff at least one point attaches (the load rule, mapped
-/// forward) AND every AF-gated recorder carried in
-/// [`StagedKcrypto::gated`] attaches (round 3 — a gated `link_create`
-/// failure refuses even when another program attached); a total
+/// forward); a total
 /// attach failure drops everything (RAII) and returns the per-point
 /// outcomes in the error. Per-point outcomes also ride the sensor
 /// (D4.2 — retained, never dropped, for the live audit and doctor).
 pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto, ConfiguredError> {
-    let StagedKcrypto {
-        loaded,
-        statuses,
-        gated,
-    } = staged;
+    let StagedKcrypto { loaded, statuses } = staged;
     // ADR-0009 fence: closed while hooks attach, so that no hook counts
     // before all of them do.
     crate::kcrypto_fence::hold_kernel_fence(&loaded.maps).map_err(ConfiguredError::Configure)?;
-    let authority = LocalPrivilegedAuthority;
-    let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
-    let guard = GenerationGuard {
-        generation: PlanGeneration::new(1),
-    };
     let mut links: Vec<(String, OwnedLink)> = Vec::with_capacity(loaded.progs.len());
     let mut start_links = Vec::with_capacity(loaded.starts.len());
     let mut outcomes: Vec<(String, AttachOutcome)> = Vec::with_capacity(loaded.progs.len());
     for ((name, prog), symbol) in loaded.progs.iter().zip(&loaded.symbols) {
-        let range = alloc
-            .allocate(1)
-            .map_err(|exhausted| ConfiguredError::AttachSetup {
-                detail: format!("cookie range for {name}: {exhausted}"),
-            })?;
-        let group = LinkGroup::from_range(
-            system_object(),
-            ProgramId::KCryptoFexit,
-            TargetScope::System,
-            true,
-            range,
-        );
         let attached = if loaded.kind == ProbeKind::Session {
             // A `_len` twin has its own section, but hooks the same function.
             let function = KCRYPTO_TWIN_SECTIONS
@@ -2407,7 +2018,7 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
                 .map_or(symbol.as_str(), |(_, main)| *main);
             attach_kprobe(prog, BPF_TRACE_KPROBE_SESSION, function)
         } else {
-            authority.attach_group(&group, &guard, prog, Path::new(""), &[])
+            attach_tracing(prog, BPF_TRACE_FEXIT)
         };
         // The start program follows its hook. In the other order, a call in
         // between would leave a mark that nothing takes away.
@@ -2415,12 +2026,7 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
             let Some((_, start)) = loaded.starts.iter().find(|(hook, _)| hook == name) else {
                 return Ok(link);
             };
-            start_links.push(attach_group_tracing(
-                &group,
-                &guard,
-                start,
-                BPF_TRACE_FENTRY,
-            )?);
+            start_links.push(attach_tracing(start, BPF_TRACE_FENTRY)?);
             Ok(link)
         });
         match attached {
@@ -2450,22 +2056,6 @@ pub fn attach_kcrypto_staged(staged: StagedKcrypto) -> Result<ConfiguredKcrypto,
     }
     if links.is_empty() {
         return Err(ConfiguredError::NoPointAttached { points });
-    }
-    // AF round 3: a gated recorder that loaded OK but failed
-    // `link_create` refuses bring-up loudly — the round-2 guard
-    // passed (Loaded), yet proceeding would earn P2/P3 credit with
-    // zero lengths recorded (the at-least-one rule would otherwise
-    // return a live sensor). Lives INSIDE this function so both
-    // entries are covered: the K2 atomic `load_kcrypto_configured`
-    // and direct staged-halves users (BPF1 baseline path). The
-    // total-failure arm above keeps `NoPointAttached`; this arm
-    // fires only when at least one point attached. The typed
-    // refusal names program + gate + symbol + attach detail
-    // (simple and loud — the diagnosis rides the message, and the
-    // same `ResolvedGateUnattached → Denied` backend mapping as
-    // round 2 applies).
-    if let Some(refusal) = gated_attach_refusal(&gated, &points) {
-        return Err(refusal);
     }
     Ok(ConfiguredKcrypto {
         loaded,
@@ -6278,41 +5868,6 @@ mod tests {
     }
 
     #[test]
-    fn setkey_leg_symbol_derives_from_route_table() {
-        // AF gate-attach: the entry filter keys off the
-        // index-parallel route tables, never hardcoded symbols —
-        // exactly the two setkey-leg route symbols read true, every
-        // other route symbol and every core symbol reads false.
-        let mut leg_symbols = Vec::new();
-        for symbol in KCRYPTO_ROUTE_SYMBOLS {
-            if setkey_leg_symbol(symbol) {
-                leg_symbols.push(*symbol);
-            }
-        }
-        assert_eq!(
-            leg_symbols,
-            ["crypto_skcipher_setkey", "crypto_aead_setkey"]
-        );
-        for symbol in KCRYPTO_SYMBOLS {
-            assert!(!setkey_leg_symbol(symbol), "{symbol}");
-        }
-        assert!(!setkey_leg_symbol("crypto_aead_encrypt_len"));
-        assert!(!setkey_leg_symbol("nope"));
-        // The program tables agree both ways (single source of
-        // truth for the gated names).
-        assert_eq!(SETKEY_LEG_PROGRAMS.len(), 2);
-        assert_eq!(AEADLEN_TWIN_PROGRAMS.len(), 2);
-        for program in SETKEY_LEG_PROGRAMS {
-            assert!(is_setkey_leg(program));
-            assert!(!is_aeadlen_twin(program));
-        }
-        for program in AEADLEN_TWIN_PROGRAMS {
-            assert!(is_aeadlen_twin(program));
-            assert!(!is_setkey_leg(program));
-        }
-    }
-
-    #[test]
     fn twin_main_spellings_agree() {
         // AF2-1: the round-2 guard maps twin→main via
         // `core_symbol_for_program`'s explicit arms while the entry
@@ -6330,628 +5885,6 @@ mod tests {
         for (section, main) in KCRYPTO_TWIN_SECTIONS {
             assert_eq!(section.to_string(), format!("{main}_len"));
             assert!(guarded.contains(main), "{main}");
-        }
-    }
-
-    #[test]
-    fn expected_attach_points_for_subtracts_masked_only() {
-        // AF gate-attach: the masked expectation is the unmasked
-        // base minus validated-but-masked programs only — same rule
-        // as the staged loader's entry filter. Unprivileged: pure
-        // coverage construction, no BTF reads, no env reads (the
-        // config passes explicitly, so no test pollutes another).
-        use crate::perf_fields::FieldConfig;
-        let coverage_for = |core: &[&str], route: &[&str]| HookCoverage {
-            core: CoreResolution {
-                ids: core
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| ((*name).to_owned(), i as u32 + 1))
-                    .collect(),
-                missing: Vec::new(),
-                incompatible: Vec::new(),
-            },
-            route: RouteResolution {
-                ids: route
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| ((*name).to_owned(), i as u32 + 101))
-                    .collect(),
-                missing: Vec::new(),
-                incompatible: Vec::new(),
-            },
-            darkened: Vec::new(),
-        };
-        // Full validation: base 25; legacy None reads the base.
-        let full = coverage_for(KCRYPTO_SYMBOLS, KCRYPTO_ROUTE_SYMBOLS);
-        assert_eq!(expected_attach_points_for(&full, None), 25);
-        // Unmasked configs read the base exactly (combined/default
-        // behavior unchanged; p6-focus masks nothing).
-        assert_eq!(
-            expected_attach_points_for(&full, Some(FieldConfig::Combined)),
-            25
-        );
-        assert_eq!(
-            expected_attach_points_for(&full, Some(FieldConfig::P6TimestampFocus)),
-            25
-        );
-        // Isolated configs drop exactly their masked programs.
-        assert_eq!(
-            expected_attach_points_for(&full, Some(FieldConfig::P2Only)),
-            23
-        );
-        assert_eq!(
-            expected_attach_points_for(&full, Some(FieldConfig::P3Only)),
-            23
-        );
-        assert_eq!(
-            expected_attach_points_for(&full, Some(FieldConfig::P1Only)),
-            21
-        );
-        assert_eq!(
-            expected_attach_points_for(&full, Some(FieldConfig::P4Only)),
-            21
-        );
-        // Masked-but-never-validated subtracts nothing (no double
-        // exclusion with missing/drifted/darkened): route-only
-        // coverage without setkey symbols keeps its base under p3.
-        let route_only = coverage_for(&[], &["crypto_ahash_init", "crypto_rng_reset"]);
-        assert_eq!(expected_attach_points(&route_only), 2);
-        assert_eq!(
-            expected_attach_points_for(&route_only, Some(FieldConfig::P3Only)),
-            2
-        );
-        assert_eq!(
-            expected_attach_points_for(&route_only, Some(FieldConfig::P2Only)),
-            2
-        );
-        // One validated setkey symbol under p3 drops exactly one.
-        let one_setkey = coverage_for(&[], &["crypto_ahash_init", "crypto_aead_setkey"]);
-        assert_eq!(
-            expected_attach_points_for(&one_setkey, Some(FieldConfig::P3Only)),
-            1
-        );
-        // Twins: validated mains under p2 drop their twins; p3
-        // (aead resolved) keeps them.
-        let aead_only = coverage_for(&["crypto_aead_encrypt", "crypto_aead_decrypt"], &[]);
-        assert_eq!(
-            expected_attach_points_for(&aead_only, Some(FieldConfig::P2Only)),
-            2
-        );
-        assert_eq!(
-            expected_attach_points_for(&aead_only, Some(FieldConfig::P3Only)),
-            4
-        );
-        // Missing mains under p2: twins already excluded from the
-        // base, nothing further to subtract.
-        let no_aead = coverage_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"], &[]);
-        assert_eq!(
-            expected_attach_points_for(&no_aead, Some(FieldConfig::P2Only)),
-            2
-        );
-    }
-
-    #[test]
-    fn resolved_gate_refusal_ignores_masked_missing() {
-        // AF round 2, rule 1: masked (Off) + Missing is the LEGIT
-        // round-1 withhold — never refuse, however many gated
-        // programs read Missing. Unprivileged: pure coverage +
-        // status construction, no BTF reads, no env reads.
-        use crate::perf_fields::FieldConfig;
-        let core = core_for(KCRYPTO_SYMBOLS);
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        // p3-only masks the setkey legs: both Missing, twins Loaded.
-        let statuses = vec![
-            missing_status(SETKEY_LEG_PROGRAMS[0]),
-            missing_status(SETKEY_LEG_PROGRAMS[1]),
-            loaded_status(AEADLEN_TWIN_PROGRAMS[0]),
-            loaded_status(AEADLEN_TWIN_PROGRAMS[1]),
-        ];
-        assert_eq!(
-            resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &statuses),
-            None
-        );
-        // p2-only masks the twins: mirror image.
-        let statuses = vec![
-            loaded_status(SETKEY_LEG_PROGRAMS[0]),
-            loaded_status(SETKEY_LEG_PROGRAMS[1]),
-            missing_status(AEADLEN_TWIN_PROGRAMS[0]),
-            missing_status(AEADLEN_TWIN_PROGRAMS[1]),
-        ];
-        assert_eq!(
-            resolved_gate_refusal(&core, &route, Some(FieldConfig::P2Only), &statuses),
-            None
-        );
-        // p1-only masks both families: all four Missing, still legit.
-        let statuses = SETKEY_LEG_PROGRAMS
-            .iter()
-            .chain(AEADLEN_TWIN_PROGRAMS.iter())
-            .copied()
-            .map(missing_status)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            resolved_gate_refusal(&core, &route, Some(FieldConfig::P1Only), &statuses),
-            None
-        );
-    }
-
-    #[test]
-    fn resolved_gate_refusal_ignores_unvalidated_missing() {
-        // AF round 2, rule 2: resolved + main/symbol NOT validated +
-        // Missing is LEGIT (no entry possible; the UNPROVEN-GATE
-        // verdict path handles credit) — never refuse.
-        use crate::perf_fields::FieldConfig;
-        // No AEAD mains validated, no setkey symbols validated.
-        let core = core_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"]);
-        let route = route_for(&["crypto_ahash_init", "crypto_rng_reset"]);
-        let all_missing = SETKEY_LEG_PROGRAMS
-            .iter()
-            .chain(AEADLEN_TWIN_PROGRAMS.iter())
-            .copied()
-            .map(missing_status)
-            .collect::<Vec<_>>();
-        // Resolved on one side each (p3: aead; p2: setkey), and both
-        // sides (combined): no validated hook, no refusal.
-        for config in [
-            FieldConfig::P3Only,
-            FieldConfig::P2Only,
-            FieldConfig::Combined,
-        ] {
-            assert_eq!(
-                resolved_gate_refusal(&core, &route, Some(config), &all_missing),
-                None,
-                "{config:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn resolved_gate_refusal_refuses_validated_missing() {
-        // AF round 2, rule 3: resolved + validated + Missing is a
-        // LINK/LOAD FAILURE — refuse loudly, naming program + gate +
-        // symbol. `Unsupported` and absent (no status at all) refuse
-        // likewise: any non-loaded outcome is never legit here.
-        use crate::perf_fields::FieldConfig;
-        let core = core_for(KCRYPTO_SYMBOLS);
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        // p3-only (aead resolved): enc twin Missing refuses.
-        let statuses = vec![
-            loaded_status(AEADLEN_TWIN_PROGRAMS[1]),
-            missing_status(AEADLEN_TWIN_PROGRAMS[0]),
-        ];
-        let err = resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &statuses)
-            .expect("validated resolved Missing refuses");
-        assert!(
-            matches!(err, ConfiguredError::ResolvedGateUnattached { .. }),
-            "typed refusal, got {err:?}"
-        );
-        let text = err.to_string();
-        assert!(text.contains("kcrypto_aeadenc_len"), "{text}");
-        assert!(text.contains("aead_len_ok"), "{text}");
-        assert!(text.contains("crypto_aead_encrypt"), "{text}");
-        // p2-only (setkey resolved): aead setkey leg Missing refuses.
-        let statuses = vec![
-            loaded_status(SETKEY_LEG_PROGRAMS[0]),
-            missing_status(SETKEY_LEG_PROGRAMS[1]),
-        ];
-        let err = resolved_gate_refusal(&core, &route, Some(FieldConfig::P2Only), &statuses)
-            .expect("validated resolved Missing refuses");
-        let text = err.to_string();
-        assert!(text.contains("kcrypto_setkey_aead"), "{text}");
-        assert!(text.contains("setkey_ok"), "{text}");
-        assert!(text.contains("crypto_aead_setkey"), "{text}");
-        // A verifier/capability refusal refuses with its reason.
-        let statuses = vec![PointStatus::Unsupported {
-            name: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
-            detail: "verifier".to_owned(),
-        }];
-        let err = resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &statuses)
-            .expect("validated resolved Unsupported refuses");
-        assert!(err.to_string().contains("unsupported:verifier"), "{err}");
-        // No status at all (program absent from the object) refuses.
-        let err = resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &[])
-            .expect("validated resolved absent refuses");
-        assert!(err.to_string().contains("absent"), "{err}");
-    }
-
-    #[test]
-    fn resolved_gate_refusal_accepts_validated_loaded() {
-        // AF round 2, rule 4: resolved + validated + Loaded is normal
-        // — proceed. Qualified kernels (all validated, links succeed)
-        // behave byte-identically to round 1: the check returns None
-        // and prints nothing.
-        use crate::perf_fields::FieldConfig;
-        let core = core_for(KCRYPTO_SYMBOLS);
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        let all_loaded = SETKEY_LEG_PROGRAMS
-            .iter()
-            .chain(AEADLEN_TWIN_PROGRAMS.iter())
-            .copied()
-            .map(loaded_status)
-            .collect::<Vec<_>>();
-        // Combined and p6-focus resolve everything and mask nothing.
-        for config in [FieldConfig::Combined, FieldConfig::P6TimestampFocus] {
-            assert_eq!(
-                resolved_gate_refusal(&core, &route, Some(config), &all_loaded),
-                None,
-                "{config:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn resolved_gate_refusal_ignores_legacy_none() {
-        // AF round 2, rule 5: `None` (legacy/unset env) is base
-        // behavior exactly as today — never refuse (no mask to
-        // consult), even with every hook validated and every gated
-        // program Missing.
-        let core = core_for(KCRYPTO_SYMBOLS);
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        let all_missing = SETKEY_LEG_PROGRAMS
-            .iter()
-            .chain(AEADLEN_TWIN_PROGRAMS.iter())
-            .copied()
-            .map(missing_status)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            resolved_gate_refusal(&core, &route, None, &all_missing),
-            None
-        );
-    }
-
-    #[test]
-    fn resolved_gate_refusal_ignores_darkened() {
-        // AF round 2, darkened families: mains stripped from
-        // `core.ids` (into `incompatible` with `layout unproven`
-        // reasons) read through the unvalidated rule — never refuse,
-        // and the existing Partial path is unchanged.
-        use crate::perf_fields::FieldConfig;
-        let mut core = core_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"]);
-        core.incompatible = vec![
-            CoreDrift {
-                symbol: "crypto_aead_encrypt".to_owned(),
-                reason: "layout unproven: aead offsets".to_owned(),
-            },
-            CoreDrift {
-                symbol: "crypto_aead_decrypt".to_owned(),
-                reason: "layout unproven: aead offsets".to_owned(),
-            },
-        ];
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        let statuses = vec![
-            missing_status(AEADLEN_TWIN_PROGRAMS[0]),
-            missing_status(AEADLEN_TWIN_PROGRAMS[1]),
-        ];
-        assert_eq!(
-            resolved_gate_refusal(&core, &route, Some(FieldConfig::P3Only), &statuses),
-            None
-        );
-    }
-
-    #[test]
-    fn gated_attach_refusal_refuses_failed() {
-        // AF round 3: gated + attach-Failed refuses bring-up — the
-        // tier-2 hole (loaded OK, `link_create` failed, another
-        // program attached). Typed variant naming program + gate +
-        // symbol + attach detail. Unprivileged: pure construction.
-        let gated = vec![GatedProgram {
-            program: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
-            gate: "aead_len_ok".to_owned(),
-            symbol: "crypto_aead_encrypt".to_owned(),
-        }];
-        // The gated twin failed its link; an ungated main attached
-        // (the at-least-one rule would otherwise return a live
-        // sensor) — still refuses.
-        let points = vec![
-            attached_point("kcrypto_aeadenc"),
-            failed_point(AEADLEN_TWIN_PROGRAMS[0], "ENOMEM"),
-        ];
-        let err = gated_attach_refusal(&gated, &points).expect("gated attach-Failed refuses");
-        assert!(
-            matches!(err, ConfiguredError::ResolvedGateUnattached { .. }),
-            "typed refusal, got {err:?}"
-        );
-        let text = err.to_string();
-        assert!(text.contains("kcrypto_aeadenc_len"), "{text}");
-        assert!(text.contains("aead_len_ok"), "{text}");
-        assert!(text.contains("crypto_aead_encrypt"), "{text}");
-        assert!(text.contains("attach failed: ENOMEM"), "{text}");
-        // Setkey-leg side: same rule, other gate.
-        let gated = vec![GatedProgram {
-            program: SETKEY_LEG_PROGRAMS[1].to_owned(),
-            gate: "setkey_ok".to_owned(),
-            symbol: "crypto_aead_setkey".to_owned(),
-        }];
-        let points = vec![
-            attached_point("kcrypto_aeadenc"),
-            failed_point(SETKEY_LEG_PROGRAMS[1], "EPERM"),
-        ];
-        let err = gated_attach_refusal(&gated, &points).expect("gated attach-Failed refuses");
-        let text = err.to_string();
-        assert!(text.contains("kcrypto_setkey_aead"), "{text}");
-        assert!(text.contains("setkey_ok"), "{text}");
-        assert!(text.contains("crypto_aead_setkey"), "{text}");
-        assert!(text.contains("attach failed: EPERM"), "{text}");
-    }
-
-    #[test]
-    fn gated_attach_refusal_refuses_absent() {
-        // AF round 3: gated + absent outcome refuses defensively —
-        // both no point entry at all and a point with no attach
-        // outcome (the attach loop never saw the program).
-        let gated = vec![GatedProgram {
-            program: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
-            gate: "aead_len_ok".to_owned(),
-            symbol: "crypto_aead_encrypt".to_owned(),
-        }];
-        // No point entry for the gated program (only an attached
-        // ungated main) refuses.
-        let points = vec![attached_point("kcrypto_aeadenc")];
-        let err = gated_attach_refusal(&gated, &points).expect("gated absent-entry refuses");
-        assert!(
-            matches!(err, ConfiguredError::ResolvedGateUnattached { .. }),
-            "typed refusal, got {err:?}"
-        );
-        assert!(err.to_string().contains("attach entry absent"), "{err}");
-        // A point entry with no attach outcome refuses likewise.
-        let points = vec![
-            attached_point("kcrypto_aeadenc"),
-            ConfiguredPoint {
-                name: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
-                load: loaded_status(AEADLEN_TWIN_PROGRAMS[0]),
-                attach: None,
-            },
-        ];
-        let err = gated_attach_refusal(&gated, &points).expect("gated outcome-None refuses");
-        assert!(err.to_string().contains("attach outcome absent"), "{err}");
-    }
-
-    #[test]
-    fn gated_attach_refusal_accepts_attached() {
-        // AF round 3: gated + Attached proceeds — qualified kernels
-        // (all validated, all links succeed) behave byte-identically
-        // to round 2: the check returns None and prints nothing.
-        let gated = vec![
-            GatedProgram {
-                program: SETKEY_LEG_PROGRAMS[0].to_owned(),
-                gate: "setkey_ok".to_owned(),
-                symbol: "crypto_skcipher_setkey".to_owned(),
-            },
-            GatedProgram {
-                program: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
-                gate: "aead_len_ok".to_owned(),
-                symbol: "crypto_aead_encrypt".to_owned(),
-            },
-        ];
-        let points = vec![
-            attached_point(SETKEY_LEG_PROGRAMS[0]),
-            attached_point(AEADLEN_TWIN_PROGRAMS[0]),
-            attached_point("kcrypto_aeadenc"),
-        ];
-        assert_eq!(gated_attach_refusal(&gated, &points), None);
-    }
-
-    #[test]
-    fn gated_attach_refusal_ignores_ungated_partial() {
-        // AF round 3: non-gated partial attach keeps the at-least-one
-        // rule — an ungated Failed outcome never refuses when every
-        // gated recorder attached (Partial coverage path preserved).
-        let gated = vec![GatedProgram {
-            program: AEADLEN_TWIN_PROGRAMS[0].to_owned(),
-            gate: "aead_len_ok".to_owned(),
-            symbol: "crypto_aead_encrypt".to_owned(),
-        }];
-        let points = vec![
-            attached_point(AEADLEN_TWIN_PROGRAMS[0]),
-            failed_point("kcrypto_skdec", "ENOMEM"),
-        ];
-        assert_eq!(gated_attach_refusal(&gated, &points), None);
-        // Empty gated list (masked/legacy configs carry nothing):
-        // any partial attach proceeds.
-        let points = vec![
-            attached_point("kcrypto_aeadenc"),
-            failed_point("kcrypto_skdec", "ENOMEM"),
-        ];
-        assert_eq!(gated_attach_refusal(&[], &points), None);
-    }
-
-    #[test]
-    fn gated_carry_derivation_agreement() {
-        // AF round 3: the carried gated list derives by the SAME rule
-        // as rounds 1–2 (never a second spelling) — setkey legs via
-        // `SETKEY_LEG_PROGRAMS` → `route_symbol_for_program` →
-        // `route.ids`, twins via `AEADLEN_TWIN_PROGRAMS` →
-        // `core_symbol_for_program` → `core.ids`, masks via
-        // `mask_for` on `ApiReturns` — in canonical order (setkey
-        // legs, then AEAD twins). Twin side included: carried twin
-        // mains agree with `KCRYPTO_TWIN_SECTIONS` (the AF2-1 pin
-        // extended to the carried list).
-        use crate::perf_fields::FieldConfig;
-        let core = core_for(KCRYPTO_SYMBOLS);
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        // Combined (nothing masked): all four, canonical order.
-        let gated = gated_programs(&core, &route, FieldConfig::Combined);
-        assert_eq!(
-            gated,
-            vec![
-                (
-                    SETKEY_LEG_PROGRAMS[0],
-                    "setkey_ok",
-                    route_symbol_for_program(SETKEY_LEG_PROGRAMS[0]).unwrap(),
-                ),
-                (
-                    SETKEY_LEG_PROGRAMS[1],
-                    "setkey_ok",
-                    route_symbol_for_program(SETKEY_LEG_PROGRAMS[1]).unwrap(),
-                ),
-                (
-                    AEADLEN_TWIN_PROGRAMS[0],
-                    "aead_len_ok",
-                    core_symbol_for_program(AEADLEN_TWIN_PROGRAMS[0]).unwrap(),
-                ),
-                (
-                    AEADLEN_TWIN_PROGRAMS[1],
-                    "aead_len_ok",
-                    core_symbol_for_program(AEADLEN_TWIN_PROGRAMS[1]).unwrap(),
-                ),
-            ]
-        );
-        // Twin side agrees with the twin-sections table mains.
-        let twin_mains: Vec<&str> = KCRYPTO_TWIN_SECTIONS
-            .iter()
-            .map(|(_, main)| *main)
-            .collect();
-        let carried_mains: Vec<&str> = gated[2..].iter().map(|(_, _, main)| *main).collect();
-        assert_eq!(carried_mains, twin_mains);
-        // p3-only masks the setkey legs: twins only.
-        let gated = gated_programs(&core, &route, FieldConfig::P3Only);
-        assert_eq!(gated.len(), 2);
-        assert!(gated.iter().all(|(_, gate, _)| *gate == "aead_len_ok"));
-        // p2-only masks the twins: setkey legs only.
-        let gated = gated_programs(&core, &route, FieldConfig::P2Only);
-        assert_eq!(gated.len(), 2);
-        assert!(gated.iter().all(|(_, gate, _)| *gate == "setkey_ok"));
-        // p1-only masks both families: nothing carried, nothing to
-        // refuse at attach (round-1 withhold stays legit).
-        assert!(gated_programs(&core, &route, FieldConfig::P1Only).is_empty());
-        // Unvalidated hooks (no AEAD mains, no setkey symbols):
-        // nothing carried under any resolving config.
-        let core = core_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"]);
-        let route = route_for(&["crypto_ahash_init", "crypto_rng_reset"]);
-        for config in [
-            FieldConfig::P3Only,
-            FieldConfig::P2Only,
-            FieldConfig::Combined,
-        ] {
-            assert!(
-                gated_programs(&core, &route, config).is_empty(),
-                "{config:?}"
-            );
-        }
-        // Darkened AEAD family (mains stripped from `core.ids`):
-        // no twin carried — the existing Partial path is unchanged.
-        let mut core = core_for(&["crypto_alloc_tfm_node", "crypto_skcipher_encrypt"]);
-        core.incompatible = vec![CoreDrift {
-            symbol: "crypto_aead_encrypt".to_owned(),
-            reason: "layout unproven: aead offsets".to_owned(),
-        }];
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        let gated = gated_programs(&core, &route, FieldConfig::Combined);
-        assert!(
-            gated
-                .iter()
-                .all(|(program, _, _)| !is_aeadlen_twin(program))
-        );
-        // Load/attach scope agreement: the round-2 guard consults
-        // exactly the carried triples — with every gated program
-        // Missing, refusal fires iff the carried list is non-empty.
-        let core = core_for(KCRYPTO_SYMBOLS);
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        for config in [
-            FieldConfig::Combined,
-            FieldConfig::P6TimestampFocus,
-            FieldConfig::P3Only,
-            FieldConfig::P2Only,
-            FieldConfig::P1Only,
-            FieldConfig::P4Only,
-        ] {
-            let carried = gated_programs(&core, &route, config);
-            let all_missing = SETKEY_LEG_PROGRAMS
-                .iter()
-                .chain(AEADLEN_TWIN_PROGRAMS.iter())
-                .copied()
-                .map(missing_status)
-                .collect::<Vec<_>>();
-            assert_eq!(
-                resolved_gate_refusal(&core, &route, Some(config), &all_missing).is_some(),
-                !carried.is_empty(),
-                "{config:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn carried_gated_none_is_empty() {
-        // AF3-1: legacy `None` carries no triples across the stage
-        // boundary — the attach guard iterates zero triples and never
-        // refuses (mirrors the load guard's early-`None`).
-        use crate::perf_fields::FieldConfig;
-        let core = core_for(KCRYPTO_SYMBOLS);
-        let route = route_for(KCRYPTO_ROUTE_SYMBOLS);
-        assert!(carried_gated_programs(&core, &route, None).is_empty());
-        // Sanity: a masked config carries its gated triples through
-        // the same helper (p3-only: setkey masked, so the AEAD twins
-        // are the gated ones).
-        let carried = carried_gated_programs(&core, &route, Some(FieldConfig::P3Only));
-        assert_eq!(carried.len(), AEADLEN_TWIN_PROGRAMS.len());
-        assert!(
-            carried
-                .iter()
-                .all(|triple| is_aeadlen_twin(&triple.program))
-        );
-    }
-
-    /// Core buckets validating exactly `names` (AF round-2 refusal
-    /// tests: pure construction, no BTF reads).
-    fn core_for(names: &[&str]) -> CoreResolution {
-        CoreResolution {
-            ids: names
-                .iter()
-                .enumerate()
-                .map(|(i, name)| ((*name).to_owned(), i as u32 + 1))
-                .collect(),
-            missing: Vec::new(),
-            incompatible: Vec::new(),
-        }
-    }
-
-    /// Route buckets validating exactly `names` (same seam as
-    /// [`core_for`]).
-    fn route_for(names: &[&str]) -> RouteResolution {
-        RouteResolution {
-            ids: names
-                .iter()
-                .enumerate()
-                .map(|(i, name)| ((*name).to_owned(), i as u32 + 101))
-                .collect(),
-            missing: Vec::new(),
-            incompatible: Vec::new(),
-        }
-    }
-
-    /// A `Loaded` load verdict for `program` (refusal-test seam).
-    fn loaded_status(program: &str) -> PointStatus {
-        PointStatus::Loaded {
-            name: program.to_owned(),
-        }
-    }
-
-    /// A `Missing` load verdict for `program` (refusal-test seam).
-    fn missing_status(program: &str) -> PointStatus {
-        PointStatus::Missing {
-            name: program.to_owned(),
-        }
-    }
-
-    /// An attached point for `program` (round-3 refusal-test seam:
-    /// `Loaded` + `Attached`).
-    fn attached_point(program: &str) -> ConfiguredPoint {
-        ConfiguredPoint {
-            name: program.to_owned(),
-            load: loaded_status(program),
-            attach: Some(AttachOutcome::Attached),
-        }
-    }
-
-    /// A link-failed point for `program` (round-3 refusal-test seam:
-    /// `Loaded` + `Failed`).
-    fn failed_point(program: &str, detail: &str) -> ConfiguredPoint {
-        ConfiguredPoint {
-            name: program.to_owned(),
-            load: loaded_status(program),
-            attach: Some(AttachOutcome::Failed {
-                detail: detail.to_owned(),
-            }),
         }
     }
 

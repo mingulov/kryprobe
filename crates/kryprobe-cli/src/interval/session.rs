@@ -10,10 +10,8 @@ use crate::obstacles;
 use crate::runtime_facts::{FipsState, kernel_fips_state};
 use kryprobe_abi::kcrypto_ctx::KCtxKey;
 use kryprobe_core::backend::{BackendRegistry, ConfigureContext};
-use kryprobe_core::budget::BudgetManager;
 use kryprobe_core::enums::BackendId;
 use kryprobe_core::ids::{PlanGeneration, SessionId};
-use kryprobe_core::plan::PlanBudget;
 use kryprobe_privilege::bpfloader::ContextCapacity;
 use kryprobe_privilege::btf_resolve::AttachGaps;
 use kryprobe_privilege::host::{self, STALL_LIMIT};
@@ -279,14 +277,12 @@ fn configure(
     }
     concrete.stage_session_inputs(object);
     concrete.stage_context_capacity(capacity);
-    let mut budget = BudgetManager::new(PlanBudget::open());
     live::note_attaching();
     backend
         .configure(
-            &mut ConfigureContext {
+            &ConfigureContext {
                 session,
                 generation,
-                budget: &mut budget,
             },
             &plan,
         )

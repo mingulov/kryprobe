@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! T10: CLI end-to-end (spawns the `kryprobe` binary) + parser unit tests.
 
-use kryprobe_testkit::assert_golden;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -25,12 +24,6 @@ fn stdout_of(output: &Output) -> String {
 
 fn stderr_of(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).expect("stderr utf-8")
-}
-
-fn golden_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/goldens")
-        .join(name)
 }
 
 #[test]
@@ -144,60 +137,10 @@ fn degraded_doctor_names_the_next_step() {
     }
 }
 
-#[test]
-fn backends_golden_case() {
-    let output = run(&["backends"]);
-    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
-    if !btf_available() {
-        // BTF-absent hosts render `kcrypto: unavailable (...)`; the golden
-        // pins the BTF-present `available` render, so skip the golden here
-        // (BTF-adaptive, like the doctor markers below).
-        assert!(
-            stdout_of(&output).contains("kcrypto: unavailable ("),
-            "missing unavailable kcrypto row"
-        );
-        return;
-    }
-    assert_golden(&golden_path("backends.txt"), &output.stdout);
-}
-
-#[test]
-fn backends_json_shape_case() {
-    for args in [&["--json", "backends"][..], &["backends", "--json"][..]] {
-        let output = run(args);
-        assert!(
-            output.status.success(),
-            "args {args:?}: {}",
-            stderr_of(&output)
-        );
-        let json: serde_json::Value =
-            serde_json::from_str(&stdout_of(&output)).expect("backends json");
-        let backends = json["backends"].as_array().expect("backends array");
-        assert_eq!(backends.len(), 2);
-        let ids: Vec<&str> = backends
-            .iter()
-            .map(|b| b["id"].as_str().expect("id"))
-            .collect();
-        assert_eq!(ids, ["synthetic", "kcrypto"]);
-        let caps = &backends[0]["capabilities"];
-        for gate in ["uprobe_multi", "cookies", "ringbuf", "btf"] {
-            assert!(caps[gate].is_boolean(), "gate {gate}");
-        }
-        // K2.3: the live kcrypto row mirrors synthetic's capabilities shape.
-        let kcrypto_caps = &backends[1]["capabilities"];
-        for gate in ["uprobe_multi", "cookies", "ringbuf", "btf"] {
-            assert!(kcrypto_caps[gate].is_boolean(), "kcrypto gate {gate}");
-        }
-    }
-}
-
-const PROBE_NAMES: [&str; 24] = [
+const PROBE_NAMES: [&str; 21] = [
     "kernel_release",
     "bpf_syscall",
     "map_create",
-    "prog_load_minimal",
-    "uprobe_multi_link_self",
-    "attach_cookies",
     "ringbuf_create",
     "btf_present",
     // W8: session-kfunc capability gate, beside the BTF row it reads.
@@ -262,12 +205,8 @@ fn doctor_human_markers_case() {
             "missing probe {name}"
         );
     }
-    assert!(
-        stdout.contains("backend synthetic: active (test-only)"),
-        "missing synthetic row"
-    );
-    // ADR-0004: kernel-only scope — no p11/openssl backend rows.
-    for retired in ["backend p11:", "backend openssl:"] {
+    // ADR-0004: kernel-only scope, and nothing of the old self-test.
+    for retired in ["backend p11:", "backend openssl:", "backend synthetic:"] {
         assert!(
             !stdout.contains(retired),
             "retired row {retired} still rendered"
@@ -351,7 +290,12 @@ fn doctor_json_shape_case() {
             );
         }
     }
-    assert_eq!(json["backends"].as_array().expect("backends").len(), 2);
+    let backends = json["backends"].as_array().expect("backends");
+    assert_eq!(backends.len(), 1);
+    assert_eq!(backends[0]["id"], "kcrypto");
+    let state = backends[0]["state"].as_str().expect("state");
+    assert_eq!(state == "available", btf_available(), "{backends:?}");
+    assert_eq!(state == "available", backends[0]["note"].is_null());
     // K2.3: coverage profile + verdict (exact keys, brief-exact spellings).
     assert_eq!(json["coverage_profile"], "kernel-crypto-v1");
     let verdict = &json["verdict"];
@@ -442,48 +386,6 @@ fn inspect_bad_pid_case() {
 }
 
 #[test]
-fn selftest_synthetic_twice_identical_case() {
-    let first = run(&["selftest", "synthetic"]);
-    assert!(first.status.success(), "stderr: {}", stderr_of(&first));
-    let second = run(&["selftest", "synthetic"]);
-    assert!(second.status.success(), "stderr: {}", stderr_of(&second));
-    assert!(!first.stdout.is_empty());
-    assert_eq!(
-        first.stdout, second.stdout,
-        "synthetic output must be byte-identical"
-    );
-    let stderr = stderr_of(&first);
-    assert!(
-        stderr.contains("phase returned"),
-        "stderr summary: {stderr}"
-    );
-    assert!(stderr.contains("integrity:"), "stderr summary: {stderr}");
-}
-
-#[test]
-fn selftest_synthetic_out_case() {
-    let scratch = kryprobe_testkit::TempDir::named("cli").expect("temp dir");
-    let file = scratch.path().join("synth.jsonl");
-    let output = run(&["selftest", "synthetic", "--out", file.to_str().unwrap()]);
-    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
-    assert!(output.stdout.is_empty(), "file mode prints no stdout");
-    let via_file = std::fs::read(&file).expect("read out file");
-    let via_stdout = run(&["selftest", "synthetic"]);
-    assert_eq!(via_file, via_stdout.stdout);
-}
-
-#[test]
-fn report_on_selftest_output_case() {
-    let scratch = kryprobe_testkit::TempDir::named("cli-r").expect("temp dir");
-    let file = scratch.path().join("synth.jsonl");
-    let synth = run(&["selftest", "synthetic", "--out", file.to_str().unwrap()]);
-    assert!(synth.status.success());
-    let output = run(&["report", file.to_str().unwrap()]);
-    assert!(output.status.success(), "stderr: {}", stderr_of(&output));
-    assert!(stdout_of(&output).contains("phase "));
-}
-
-#[test]
 fn report_invalid_case() {
     let scratch = kryprobe_testkit::TempDir::named("cli-i").expect("temp dir");
     let dir = scratch.path();
@@ -505,9 +407,7 @@ fn usage_errors_case() {
         vec!["doctor", "--bogus"],
         vec!["doctor", "extra"],
         vec!["selftest"],
-        vec!["selftest", "bogus"],
-        vec!["selftest", "bpf", "--calls", "0"],
-        vec!["selftest", "bpf", "--calls", "abc"],
+        vec!["backends"],
         vec!["report", "a", "b"],
     ] {
         let output = run(&args);
@@ -530,7 +430,7 @@ fn non_utf8_argument_refuses_without_writing_case() {
     let dir = scratch("non-utf8-arg");
     let output = Command::new(kryprobe())
         .current_dir(dir.path())
-        .args(["selftest", "synthetic", "--out"])
+        .args(["report", "--system", "--out"])
         .arg(std::ffi::OsStr::from_bytes(b"bad\xffname.jsonl"))
         .output()
         .expect("spawn kryprobe");
@@ -625,48 +525,10 @@ fn parser_inspect_case() {
     assert!(parsed(&["kryprobe", "inspect", "--pid", "1", "--bogus"]).is_err());
 }
 
-#[test]
-fn parser_selftest_case() {
-    let args = parsed(&["kryprobe", "selftest", "synthetic"]).expect("synth");
-    assert!(matches!(
-        args.command,
-        CliCommand::SelftestSynthetic { out: None }
-    ));
-    let args = parsed(&["kryprobe", "selftest", "synthetic", "--out", "f"]).expect("synth out");
-    assert!(matches!(
-        args.command,
-        CliCommand::SelftestSynthetic { out: Some(_) }
-    ));
-    let args = parsed(&["kryprobe", "selftest", "bpf"]).expect("bpf defaults");
-    assert!(matches!(
-        args.command,
-        CliCommand::SelftestBpf {
-            calls: 200,
-            out: None
-        }
-    ));
-    let args = parsed(&[
-        "kryprobe", "selftest", "bpf", "--calls", "20000", "--out", "f",
-    ])
-    .expect("bpf full");
-    assert!(matches!(
-        args.command,
-        CliCommand::SelftestBpf {
-            calls: 20000,
-            out: Some(_)
-        }
-    ));
-    assert!(parsed(&["kryprobe", "selftest", "token-smoke"]).is_err());
-    assert!(parsed(&["kryprobe", "selftest"]).is_err());
-    assert!(parsed(&["kryprobe", "selftest", "bogus"]).is_err());
-    assert!(parsed(&["kryprobe", "selftest", "bpf", "--calls", "0"]).is_err());
-    assert!(parsed(&["kryprobe", "selftest", "synthetic", "--calls", "5"]).is_err());
-}
-
 // ---------------------------------------------------------------------------
 // K3 Task 2: watch + live report renders (hand-fed outcomes, no privilege)
 // + binary behavior (unpriv exit-4 honesty, parse errors) + privileged
-// live proof (ignored, lane lock + lease).
+// live proof (ignored, needs root).
 // ---------------------------------------------------------------------------
 
 use kryprobe_core::backend::BackendSummary;
@@ -899,7 +761,6 @@ fn outcome_with(
         lifecycle_totals: None,
         fence: None,
         fips: None,
-        stop: None,
         // Non-workload fixture: no helper, no terminal, no capture.
         workload_preflight: None,
         workload_terminal: None,
@@ -1253,7 +1114,7 @@ fn report_bad_source_is_parse_error_case() {
     assert!(stderr_of(&output).contains("usage:"));
 }
 
-// --- Privileged live proof (lane lock + lease; honest skip otherwise). ---
+// --- Privileged live proof (needs root; honest skip otherwise). ---
 
 /// Suite serialization lock: live sessions attach system-wide sensors.
 static LANE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1338,7 +1199,7 @@ fn traffic() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock + lease"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn watch_live_proves_traffic_case() {
     let _guard = lane_guard();
     if !lane_ready("watch_live_proves_traffic_case") {
@@ -1366,7 +1227,7 @@ fn watch_live_proves_traffic_case() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock + lease"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn report_live_proves_json_case() {
     let _guard = lane_guard();
     if !lane_ready("report_live_proves_json_case") {
@@ -1726,7 +1587,7 @@ fn select_violation_trigger(md5_binds: bool, sha256_binds: bool) -> ViolationTri
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock + lease"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn check_live_violation_exit10_case() {
     let _guard = lane_guard();
     if !lane_ready("check_live_violation_exit10_case") {
@@ -1828,7 +1689,7 @@ fn violation_trigger_both_dead_fails_loud() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo with the lane lock + lease"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn check_live_clean_exit3_inconclusive_case() {
     let _guard = lane_guard();
     if !lane_ready("check_live_clean_exit3_inconclusive_case") {
@@ -1896,8 +1757,4 @@ fn kernel_only_surface_rejects_import() {
     assert!(!stdout_of(&out).contains("p11scope"));
     let help = stdout_of(&run(&["--help"]));
     assert!(!help.contains("import FILE"));
-    let backends = stdout_of(&run(&["backends"]));
-    assert!(!backends.lines().any(|l| l.starts_with("p11:")));
-    assert!(!backends.lines().any(|l| l.starts_with("openssl:")));
-    assert!(backends.contains("kcrypto:"));
 }

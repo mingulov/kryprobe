@@ -30,14 +30,7 @@ use kryprobe_abi::kcrypto_agg::{
     KRES_OK, KRES_QUEUED, KTOT_SLOTS, VAgg, fold_vagg, kagg_from_bytes, kcrypto_ident_hash,
     kctl_from_bytes, kctl_pack_head, kctl_pack_lens, kh_of, vagg_from_bytes,
 };
-use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
-use kryprobe_core::authority::AttachAuthority;
-use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::object::{ObjectRef, ObjectRole};
-use kryprobe_core::plan::TargetScope;
-use kryprobe_core::program::ProgramId;
-use kryprobe_privilege::LocalPrivilegedAuthority;
-use kryprobe_privilege::attach::OwnedLink;
+use kryprobe_privilege::attach::{OwnedLink, attach_tracing};
 use kryprobe_privilege::bpfloader::{LoadedKcrypto, LoaderError, PointStatus, load_kcrypto};
 use kryprobe_privilege::btf_resolve::{
     FIRST_MEMBER_LINKS, FamilyNeed, KCRYPTO_ROUTE_SYMBOLS, KCRYPTO_SYMBOLS, KCRYPTO_TWIN_SECTIONS,
@@ -46,13 +39,14 @@ use kryprobe_privilege::btf_resolve::{
     resolve_kcrypto_offsets, resolve_member_offset, resolve_route_btf_ids,
     resolve_route_func_presence, route_symbol_for_program,
 };
-use kryprobe_privilege::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
 use kryprobe_privilege::kcrypto_fence::{CloseOutcome, close_kernel_fence};
 use kryprobe_privilege::mapops::{
     map_get_next_key, map_lookup_bytes, map_update_bytes, possible_cpus,
 };
+use kryprobe_privilege::probe::bpf_sys::BPF_TRACE_FEXIT;
 use kryprobe_testkit::alg_fixture;
-use std::path::{Path, PathBuf};
+use kryprobe_testkit::capture_gate::{CaptureVerdict, CellSums, GateCell, check_cells};
+use std::path::PathBuf;
 
 /// Workspace-relative path of the built kcrypto object.
 fn kcrypto_object_path() -> PathBuf {
@@ -81,17 +75,6 @@ fn is_root() -> bool {
 
 fn btf_available() -> bool {
     std::fs::metadata("/sys/kernel/btf/vmlinux").is_ok()
-}
-
-/// Loud env-gate marker (F-C3): the sudo runner accepts a skip ONLY
-/// from an allowlisted body printing this exact line
-/// (`scripts/sudo_lane.py::ENV_GATED_BODIES`; prerequisites in
-/// `docs/lane-environment.md`). Byte-identical to the helper in
-/// `kryprobe-cli/tests/live_k5.rs` (separate test targets cannot
-/// share it — keep the format strings in sync by review). Never
-/// silent, never general.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
 }
 
 /// Any-kind validated count (tier-1 round-13 S-MAJOR-5): the
@@ -185,16 +168,6 @@ fn require_any_core_hook(test: &str, symbols: &[&str]) -> bool {
         symbols.join("/")
     );
     false
-}
-
-fn object() -> ObjectRef {
-    ObjectRef {
-        dev: 0,
-        ino: 0,
-        size: 0,
-        mtime: 0,
-        role: ObjectRole::Executable,
-    }
 }
 
 /// Lane akcipher-link word (tier-2 C2): mirrors production's optional
@@ -426,22 +399,10 @@ impl Sensor {
             "kcrypto_agg/kcfg",
         )
         .expect("KCFG init");
-        let mut alloc = CookieAllocator::new(PlanGeneration::new(1));
         let mut links = Vec::with_capacity(want);
         let mut unattached = Vec::new();
         for (name, prog) in &loaded.progs {
-            let range = alloc.allocate(1).expect("group range fits");
-            let group = LinkGroup::from_range(
-                object(),
-                ProgramId::UprobeMultiSelfProbe,
-                TargetScope::System,
-                true,
-                range,
-            );
-            let guard = GenerationGuard {
-                generation: PlanGeneration::new(1),
-            };
-            match LocalPrivilegedAuthority.attach_group(&group, &guard, prog, Path::new(""), &[]) {
+            match attach_tracing(prog, BPF_TRACE_FEXIT) {
                 Ok(link) => links.push(link),
                 Err(err) => {
                     // Tier-1 round-13 S-MAJOR-2: production's staged
@@ -1004,8 +965,7 @@ fn gate_aead(rows: &[AggRow]) -> CaptureVerdict {
 }
 
 fn gate_hash(rows: &[AggRow]) -> CaptureVerdict {
-    // G1 kernel-shape-aware hash cells (see `kcrypto_driver`'s
-    // `gate_capture`): digest rows select the digest cells,
+    // Hash cells follow the shape of the kernel: digest rows select the digest cells,
     // final-only rows (5.14 routing, zero bytes by design; clone
     // finalize lands there too, shash legs absent) select the
     // final cells with shash legs exact-zero, neither shape is
@@ -1561,7 +1521,7 @@ fn assert_no_overflow(sensor: &Sensor, ring: &[KCtl], what: &str) {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn skcipher_exactness() {
     let _guard = suite_guard();
     if !lane_ready("skcipher_exactness") {
@@ -1618,9 +1578,8 @@ fn skcipher_exactness() {
     assert_no_overflow(&sensor, &ring, "skcipher");
     // Per-identity exactness (P4: fixture truth vs sensor delta).
     // BOUNDED 48..=50 (G9 kworker-miss finding: cbc(aes) is
-    // cryptd-async here and ~1% of kworker completions never reach BPF
-    // — see the kcrypto_driver comment + evidence/review-remain/
-    // g9-kworker-miss/). Shape stays exact.
+    // cryptd-async here and ~1% of kworker completions never reach BPF:
+    // docs/kcrypto-support.md, "Missed calls on busy CPUs"). Shape stays exact.
     let enc = sum_rows(&rows, KFAM_SK, KOP_ENC, KRES_OK, "cbc(aes)");
     assert!(
         (48..=50).contains(&enc.calls) && enc.bytes == enc.calls * 32 && enc.ok == enc.calls,
@@ -1663,7 +1622,7 @@ fn skcipher_exactness() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn aead_exactness_and_bad_tag_errors() {
     let _guard = suite_guard();
     if !lane_ready("aead_exactness_and_bad_tag_errors") {
@@ -1781,7 +1740,7 @@ fn kwho_live_stride_matches_abi_twin() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn hash_points_observed() {
     let _guard = suite_guard();
     if !lane_ready("hash_points_observed") {
@@ -2005,7 +1964,7 @@ fn hash_points_observed() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn burst_exactness_near_million() {
     let _guard = suite_guard();
     if !lane_ready("burst_exactness_near_million") {
@@ -2072,7 +2031,7 @@ fn burst_exactness_near_million() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn kcfg_roundtrip_matches_resolver() {
     let _guard = suite_guard();
     if !lane_ready("kcfg_roundtrip_matches_resolver") {
@@ -2379,7 +2338,7 @@ fn rsa_keymat(test: &str) -> Option<RsaKeymat> {
             Ok(out) => out,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 println!("akcipher oracle: cannot run {prog} (missing tool)");
-                print_env_gate_skip(
+                kryprobe_testkit::skip_needs(
                     "akcipher_sync_terminal_error_is_err_with_first_errno",
                     "keyutils-and-ENOSYS-pkey-decrypt",
                 );
@@ -2482,7 +2441,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         // denied) is breakage — loud SKIP (lane FAIL).
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             println!("ENOSYS probe: cannot run keyctl (missing tool)");
-            print_env_gate_skip(
+            kryprobe_testkit::skip_needs(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
@@ -2498,7 +2457,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         // the pad): the lane cannot be established here — env-gate.
         Some(14) => {
             println!("ENOSYS probe: padd failed (needs pkcs8_key_parser)");
-            print_env_gate_skip(
+            kryprobe_testkit::skip_needs(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
@@ -2506,7 +2465,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         }
         Some(15) => {
             println!("ENOSYS probe: encrypt failed (FIPS pkcs1pad refusal?)");
-            print_env_gate_skip(
+            kryprobe_testkit::skip_needs(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
@@ -2526,7 +2485,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
             println!(
                 "ENOSYS probe: host decrypts (decrypt-capable); the ENOSYS lane needs a failing decrypt"
             );
-            print_env_gate_skip(
+            kryprobe_testkit::skip_needs(
                 "akcipher_sync_terminal_error_is_err_with_first_errno",
                 "keyutils-and-ENOSYS-pkey-decrypt",
             );
@@ -2555,7 +2514,7 @@ fn probe_decrypt_enosys(km: &RsaKeymat) -> bool {
         println!(
             "ENOSYS probe: decrypt fails, but not ENOSYS (PROBE_RC={probe_rc:?}; not the ENOSYS lane)"
         );
-        print_env_gate_skip(
+        kryprobe_testkit::skip_needs(
             "akcipher_sync_terminal_error_is_err_with_first_errno",
             "keyutils-and-ENOSYS-pkey-decrypt",
         );
@@ -2726,7 +2685,7 @@ fn dump_kerr(sensor: &Sensor) -> Vec<(u64, i32)> {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn akcipher_sync_terminal_error_is_err_with_first_errno() {
     let _guard = suite_guard();
     if !lane_ready("akcipher_sync_terminal_error_is_err_with_first_errno") {
@@ -2853,7 +2812,7 @@ fn akcipher_sync_terminal_error_is_err_with_first_errno() {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn queued_lengths_and_kerr_stay_honest() {
     let _guard = suite_guard();
     if !lane_ready("queued_lengths_and_kerr_stay_honest") {
@@ -2937,7 +2896,7 @@ fn dump_kparams(sensor: &Sensor) -> Vec<u64> {
 }
 
 #[test]
-#[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn unproven_params_yield_rows_without_params() {
     let _guard = suite_guard();
     if !lane_ready("unproven_params_yield_rows_without_params") {
@@ -2952,7 +2911,7 @@ fn unproven_params_yield_rows_without_params() {
         println!(
             "unproven-params oracle: host proves params; this contract covers the fail-soft path only"
         );
-        print_env_gate_skip(
+        kryprobe_testkit::skip_needs(
             "unproven_params_yield_rows_without_params",
             "unproven-params-host",
         );

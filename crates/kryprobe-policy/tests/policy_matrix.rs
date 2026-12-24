@@ -348,7 +348,7 @@ fn declared_source_allows_a_complete_empty_capture_to_be_clean() {
             &policy,
             &[],
             &complete_coverage(),
-            BackendId::Synthetic
+            BackendId::OpenSsl
         ),
         PolicyVerdict::Inconclusive { .. }
     ));
@@ -358,13 +358,13 @@ fn declared_source_allows_a_complete_empty_capture_to_be_clean() {
 fn declared_source_refuses_contradictory_observation_backends() {
     let mut observed = [obs(
         1,
-        BackendId::Synthetic,
+        BackendId::OpenSsl,
         EvidencePhase::Returned,
         agg_payload("skcipher", "encrypt", "ok", "cbc(aes)", "aesni", "process"),
     )];
-    observed[0].native_result = NativeResult::Synthetic { code: 0 };
+    observed[0].native_result = NativeResult::OpenSsl { code: 0 };
     let mut failures = Vec::new();
-    for (source, algorithm) in [("kernel-crypto", "md5"), ("synthetic", "cbc(aes)")] {
+    for (source, algorithm) in [("kernel-crypto", "md5"), ("openssl", "cbc(aes)")] {
         let text = policy_yaml(&deny_rule(
             "r",
             source,
@@ -403,11 +403,11 @@ fn declared_source_violation_survives_foreign_observations() {
     );
     let mut foreign = obs(
         2,
-        BackendId::Synthetic,
+        BackendId::OpenSsl,
         EvidencePhase::Returned,
         agg_payload("shash", "digest", "ok", "md5", "other", "process"),
     );
-    foreign.native_result = NativeResult::Synthetic { code: 0 };
+    foreign.native_result = NativeResult::OpenSsl { code: 0 };
     let policy = parse_policy(&policy_yaml(&deny_rule(
         "no-md5",
         "kernel-crypto",
@@ -835,7 +835,7 @@ fn module_never_matches_kcrypto() {
     // source) match by glob.
     let import = obs(
         3,
-        BackendId::Synthetic,
+        BackendId::OpenSsl,
         EvidencePhase::Completed,
         serde_json::json!({
             "row": "agg",
@@ -846,7 +846,7 @@ fn module_never_matches_kcrypto() {
         ("      module: aesni_intel\n", "exact"),
         ("      module: \"aesni_*\"\n", "glob"),
     ] {
-        let text = policy_yaml(&deny_rule("r", "synthetic", matches, "deny"));
+        let text = policy_yaml(&deny_rule("r", "openssl", matches, "deny"));
         let policy = parse_policy(&text).expect("parses");
         assert!(
             is_violation(&evaluate(

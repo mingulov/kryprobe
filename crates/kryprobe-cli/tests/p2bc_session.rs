@@ -15,15 +15,7 @@
 //!   SIGINT-flag set before capture (as if during attach) — R4
 //!   with `terminal.state = interrupted` in v1.
 //!
-//! Lane discipline (same as P2A): run under sudo holding BOTH lane
-//! locks — one invocation per leg, locks held only around the
-//! invocation:
-//!
-//! ```sh
-//! WS=/home/user/src/m/kryprobe-ws/.worktrees/kcrypto-v050-p2bc
-//! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E <path of p2bc_session, printed by cargo test --no-run> p2bc_happy_v1_v4 --exact --nocapture --ignored'"
-//! ```
+//! `scripts/root-tests.py` runs these legs.
 //!
 //! Env: `P2BC_SECS` (happy-leg window, default 8), `P2BC_OUT`
 //! (report dir, default `evidence/kcrypto-v050-p2bc/runs` under the
@@ -34,13 +26,6 @@ use std::path::PathBuf;
 fn is_root() -> bool {
     // SAFETY: idempotent getter.
     unsafe { libc::geteuid() == 0 }
-}
-
-/// Print the exact lane env-gate marker (sudo_lane.py matches the
-/// complete line; any other skip text fails the body). Mirrors
-/// `canary_gate.rs` / `kcrypto_canary.rs` byte-for-byte.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
 }
 
 fn lane_ready(name: &str) -> bool {
@@ -66,7 +51,7 @@ fn digest_hook_present(test: &str) -> bool {
     if coverage.core.ids.contains_key("crypto_ahash_digest") {
         return true;
     }
-    print_env_gate_skip(test, "validated-digest-hook");
+    kryprobe_testkit::skip_needs(test, "validated-digest-hook");
     false
 }
 
@@ -141,8 +126,6 @@ fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
 fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: kernel_release(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,
@@ -245,14 +228,14 @@ mod native_canary;
 /// canary's own 32 are the pre-live oracle: exactly 32 pre-live
 /// counted calls at our tgid, zero measured.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2bc_happy_v1_v4() {
     let name = "p2bc_happy_v1_v4";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -380,14 +363,14 @@ fn p2bc_happy_v1_v4() {
 /// exactly N counted digests (post-live oracle: its measured
 /// calls equal N exactly, with zero pre-live rows).
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2bc_oracle_and_flood() {
     let name = "p2bc_oracle_and_flood";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -488,14 +471,14 @@ fn p2bc_oracle_and_flood() {
 /// window — R5b refusal with the explicit reason in v1 (all rows
 /// pre_live, terminal failed).
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2bc_wrong_family_refuses_with_v1() {
     let name = "p2bc_wrong_family_refuses_with_v1";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -576,7 +559,7 @@ fn p2bc_wrong_family_refuses_with_v1() {
 /// `terminal.state = interrupted` in v1. The flag resets at scope
 /// end (guard), so no later test in this process observes it.
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn p2bc_interrupt_during_canary_writes_interrupted_v1() {
     struct FlagReset;
     impl Drop for FlagReset {
@@ -590,7 +573,7 @@ fn p2bc_interrupt_during_canary_writes_interrupted_v1() {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     stage_object();

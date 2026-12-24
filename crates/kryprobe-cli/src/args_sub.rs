@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Options of `inspect`, `selftest`, `check`, `caps` and `boot`.
+//! Options of `inspect`, `check`, `caps` and `boot`.
 
 use crate::args::{ArgsError, BootAction, Command, FilterArgs, usage};
 use kryprobe_privilege::kcrypto_lifecycle::profile::LifecycleProfile;
@@ -268,9 +268,6 @@ pub(crate) fn output_paths_dependent(a: &Path, b: &Path) -> bool {
     traverses_entry(a, b) || traverses_entry(b, a)
 }
 
-/// Default fixture calls for `selftest bpf` (matches the T7 lane).
-const DEFAULT_CALLS: u64 = 200;
-
 /// Only `--source` spelling accepted in v0.1 (kp2 §2: the CLI carries a
 /// source concept from the start; kernel-only scope per ADR-0004, so no
 /// other source is accepted).
@@ -302,61 +299,6 @@ pub(crate) fn parse_inspect(args: &[String], json: bool) -> Result<Command, Args
         return Err(usage("inspect: missing --pid N"));
     };
     Ok(Command::Inspect { pid, json })
-}
-
-/// Parses `selftest synthetic|bpf` plus each lane's flags.
-pub(crate) fn parse_selftest(args: &[String]) -> Result<Command, ArgsError> {
-    let Some((target, rest)) = args.split_first() else {
-        return Err(usage("selftest: missing target"));
-    };
-    match target.as_str() {
-        "synthetic" => {
-            let out = parse_out_only(rest, "selftest synthetic")?;
-            Ok(Command::SelftestSynthetic { out })
-        }
-        "bpf" => {
-            let mut calls = DEFAULT_CALLS;
-            let mut out = None;
-            let mut rest = rest;
-            while let Some((arg, tail)) = rest.split_first() {
-                match arg.as_str() {
-                    "--calls" => {
-                        let (value, next) = take_value(tail, "--calls", "selftest bpf")?;
-                        calls = value
-                            .parse()
-                            .map_err(|_| usage("selftest bpf: invalid --calls"))?;
-                        if calls == 0 {
-                            return Err(usage("selftest bpf: --calls must be >= 1"));
-                        }
-                        rest = next;
-                    }
-                    "--out" => {
-                        let (value, next) = take_value(tail, "--out", "selftest bpf")?;
-                        out = Some(PathBuf::from(value));
-                        rest = next;
-                    }
-                    other => return Err(usage(format!("selftest bpf: unexpected '{other}'"))),
-                }
-            }
-            Ok(Command::SelftestBpf { calls, out })
-        }
-        other => Err(usage(format!("selftest: unknown target '{other}'"))),
-    }
-}
-
-/// Only `--out FILE` is accepted after the target.
-fn parse_out_only(args: &[String], what: &str) -> Result<Option<PathBuf>, ArgsError> {
-    let mut out = None;
-    let mut rest = args;
-    while let Some((arg, tail)) = rest.split_first() {
-        if arg != "--out" {
-            return Err(usage(format!("{what}: unexpected '{arg}'")));
-        }
-        let (value, next) = take_value(tail, "--out", what)?;
-        out = Some(PathBuf::from(value));
-        rest = next;
-    }
-    Ok(out)
 }
 
 /// Takes the value after a single-value `--flag`. Refused as usage

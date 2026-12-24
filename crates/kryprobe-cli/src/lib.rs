@@ -10,7 +10,6 @@ pub mod args;
 mod args_report;
 mod args_sub;
 pub mod boot;
-pub mod cmd_backends;
 pub mod cmd_boot;
 pub mod cmd_caps;
 pub mod cmd_check;
@@ -19,7 +18,6 @@ pub mod cmd_doctor;
 pub mod cmd_inspect;
 pub mod cmd_report;
 mod cmd_run;
-pub mod cmd_selftest;
 #[cfg(test)]
 mod fixtures;
 pub mod help;
@@ -32,9 +30,7 @@ mod privacy;
 pub mod request_filter;
 mod rng_reference;
 pub mod runtime_facts;
-pub mod selftest_bpf;
 pub mod selftest_filter;
-pub mod selftest_synth;
 pub mod token;
 pub mod verdict;
 pub mod workload;
@@ -92,12 +88,7 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             let text = text.unwrap_or_else(|| std::io::stdout().is_terminal());
             library_counts::run(set, duration, text, stdout, stderr)
         }
-        Command::Backends { json } => cmd_backends::run(json, stdout, stderr),
         Command::Inspect { pid, json } => cmd_inspect::run(pid, json, stdout, stderr),
-        Command::SelftestSynthetic { out } => selftest_synth::run(out.as_deref(), stdout, stderr),
-        Command::SelftestBpf { calls, out } => {
-            selftest_bpf::run(calls, out.as_deref(), stdout, stderr)
-        }
         Command::CapsGrant {
             bin,
             receipt,

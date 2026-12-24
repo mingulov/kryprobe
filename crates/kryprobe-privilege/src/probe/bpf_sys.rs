@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Raw `bpf()` syscall plumbing + UAPI attr layouts (T6c1 split).
 //!
-//! Micro-borrow: the `BPF_LINK_CREATE uprobe_multi` attr layout and the
-//! `expected_attach_type = BPF_TRACE_UPROBE_MULTI` requirement follow the
-//! osslscope `bpf-sys` pattern (reimplemented against UAPI `linux/bpf.h`).
-//!
 //! Errno discipline: `libc::syscall` returns -1 with the code in
 //! thread-local errno (NOT `-errno` as the return value), so every error
 //! path must call [`last_errno`] immediately after the syscall.
@@ -30,8 +26,6 @@ pub const BPF_PROG_TYPE_KPROBE: u32 = 2;
 pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
 /// `BPF_MAP_TYPE_RINGBUF` map type id.
 pub const BPF_MAP_TYPE_RINGBUF: u32 = 27;
-/// `BPF_TRACE_UPROBE_MULTI` expected attach type id.
-pub const BPF_TRACE_UPROBE_MULTI: u32 = 48;
 /// `BPF_OBJ_PIN` command id (R2: the attr must be exactly 20 bytes).
 pub const BPF_OBJ_PIN: u32 = 6;
 /// `BPF_PROG_TYPE_TRACING` program type id (fexit, K1 Task 2; the
@@ -167,36 +161,6 @@ pub struct TokenAttr {
     pub flags: u32,
     /// Bpffs mount fd the token delegates.
     pub bpffs_fd: u32,
-}
-
-/// `BPF_LINK_CREATE uprobe_multi` attr, UAPI field order.
-#[repr(C)]
-#[derive(Debug)]
-pub struct LinkUprobeMulti {
-    /// Program fd to link.
-    pub prog_fd: u32,
-    /// Target fd (unused for uprobe_multi, zero).
-    pub target: u32,
-    /// Expected attach type (`BPF_TRACE_UPROBE_MULTI`).
-    pub attach_type: u32,
-    /// Link creation flags.
-    pub link_flags: u32,
-    /// Userspace pointer to the target path string.
-    pub path: u64,
-    /// Userspace pointer to the offsets array.
-    pub offsets: u64,
-    /// Userspace pointer to the ref-counter offsets array.
-    pub ref_ctr_offsets: u64,
-    /// Userspace pointer to the cookies array.
-    pub cookies: u64,
-    /// Offset/cookie array length.
-    pub cnt: u32,
-    /// Uprobe-multi flags.
-    pub um_flags: u32,
-    /// Target pid filter (0 for all).
-    pub pid: u32,
-    /// Padding, must be zero.
-    pub pad: u32,
 }
 
 /// `BPF_LINK_CREATE` attr for `kprobe.multi` and `kprobe.session` links.

@@ -15,13 +15,8 @@
 //!
 //! Config via env: `P2A_OUT` (report dir; default
 //! `<worktree>/evidence/kcrypto-v050-p2a/runs`), `P2A_SECS` (window secs,
-//! default 8). Run under sudo holding BOTH lane locks — one invocation per
-//! leg, locks held only around the invocation:
-//!
-//! ```sh
-//! flock /tmp/kryprobe-bpf-lane.lock -c "flock $WS/.artifacts/locks/kcrypto-v050-p2.lock -c \
-//!   'sudo -E <path of canary_gate, printed by cargo test --no-run> canary_gate_idle --exact --nocapture'"
-//! ```
+//! default 8).
+//! `scripts/root-tests.py` runs it.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -29,13 +24,6 @@ use std::path::PathBuf;
 fn is_root() -> bool {
     // SAFETY: idempotent getter.
     unsafe { libc::geteuid() == 0 }
-}
-
-/// Print the exact lane env-gate marker (sudo_lane.py matches the
-/// complete line; any other skip text fails the body). Mirrors
-/// `kcrypto_canary.rs::env_gate_skip_line` byte-for-byte.
-fn print_env_gate_skip(test: &str, prereq: &str) {
-    println!("SKIP (env-gated): {test} requires {prereq}; see docs/lane-environment.md");
 }
 
 fn lane_ready(name: &str) -> bool {
@@ -72,9 +60,9 @@ fn digest_hook_present(test: &str) -> bool {
         "incompatible/darkened"
     };
     // Kernel-shape env-gate (lane F-C3): the bucket detail rides stderr so
-    // the marker line stays byte-exact for sudo_lane.py.
+    // the marker line stays as `scripts/root-tests.py` expects it.
     eprintln!("canary_gate: {test} digest hook {bucket} on this kernel");
-    print_env_gate_skip(test, "validated-digest-hook");
+    kryprobe_testkit::skip_needs(test, "validated-digest-hook");
     false
 }
 
@@ -161,8 +149,6 @@ fn live_config(secs: u64) -> kryprobe_cli::live::LiveConfig {
 fn lane_runtime() -> kryprobe_core::capability::RuntimeCapabilities {
     kryprobe_core::capability::RuntimeCapabilities {
         kernel_release: "p2a-leg".to_owned(),
-        uprobe_multi: true,
-        cookies: true,
         ringbuf: true,
         btf_present: true,
         userns: true,
@@ -541,14 +527,14 @@ fn assert_terminal_integrity(
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn canary_gate_idle() {
     let name = "canary_gate_idle";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -587,14 +573,14 @@ fn canary_gate_idle() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn canary_gate_afalg() {
     let name = "canary_gate_afalg";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     stage_object();
@@ -649,14 +635,14 @@ fn canary_gate_afalg() {
 }
 
 #[test]
-#[ignore = "BPF lane: run under sudo holding both P2 locks (bpf + kcrypto-v050-p2)"]
+#[ignore = "needs root: scripts/root-tests.py"]
 fn canary_gate_overcount() {
     let name = "canary_gate_overcount";
     if !lane_ready(name) || !digest_hook_present(name) {
         return;
     }
     if !kryprobe_privilege::canary::hash_alg_available("sha256") {
-        print_env_gate_skip(name, "afalg-hash-sha256");
+        kryprobe_testkit::skip_needs(name, "afalg-hash-sha256");
         return;
     }
     stage_object();

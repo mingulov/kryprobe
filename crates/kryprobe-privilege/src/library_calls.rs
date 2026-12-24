@@ -13,11 +13,11 @@
 
 pub(crate) mod functions;
 
-use crate::attach::{AttachError, OwnedLink, attach_group_tracing, attach_session_to_all};
+use crate::attach::{OwnedLink, attach_session_to_all, attach_tracing};
 use crate::bpfloader::LoadedKcrypto;
 use crate::bpfloader::instantiate::{in_parallel, load_library_fexit, load_library_session};
 use crate::btf::{Btf, SplitBtf};
-use crate::btf_resolve::{system_object, vmlinux_btf_bytes};
+use crate::btf_resolve::vmlinux_btf_bytes;
 use crate::fd::OwnedFd;
 use crate::kallsyms::read_kallsyms;
 use crate::kcrypto_backend::{MissError, link_misses, program_misses};
@@ -27,10 +27,6 @@ use crate::probe::bpf_sys::BPF_TRACE_FEXIT;
 use crate::probe_kind::read_facts;
 use functions::{FUNCTIONS, Function};
 use kryprobe_abi::kcrypto_library::LibraryFunction;
-use kryprobe_core::ProgramId;
-use kryprobe_core::attach::{CookieAllocator, GenerationGuard, LinkGroup};
-use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::plan::TargetScope;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -389,7 +385,7 @@ impl LibraryHooks {
             let one = &found[index];
             let program = load_library_fexit(&loaded.library, one.number.into(), one.id, module)
                 .map_err(|err| err.to_string())?;
-            let link = attach_fexit(&program).map_err(|err| err.to_string())?;
+            let link = attach_tracing(&program, BPF_TRACE_FEXIT).map_err(|err| err.to_string())?;
             Ok::<_, String>((program, link))
         });
         for (one, attached) in found.iter().zip(attached) {
@@ -432,28 +428,6 @@ fn has_code(name: &str, code: &BTreeSet<&str>, observed: &BTreeSet<&'static str>
         .iter()
         .any(|found| found.split('.').next() == Some(name));
     code.contains(name) || (copies && !parts.iter().all(|part| observed.contains(part.as_str())))
-}
-
-fn attach_fexit(program: &OwnedFd) -> Result<OwnedLink, AttachError> {
-    let generation = PlanGeneration::new(1);
-    let range = CookieAllocator::new(generation)
-        .allocate(1)
-        .map_err(|err| AttachError::Rejected {
-            reason: err.to_string(),
-        })?;
-    let group = LinkGroup::from_range(
-        system_object(),
-        ProgramId::KCryptoFexit,
-        TargetScope::System,
-        true,
-        range,
-    );
-    attach_group_tracing(
-        &group,
-        &GenerationGuard { generation },
-        program,
-        BPF_TRACE_FEXIT,
-    )
 }
 
 #[cfg(test)]

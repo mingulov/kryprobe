@@ -1,4 +1,0 @@
-synthetic: active (test-only)
-  requires: uprobe_multi=false cookies=false ringbuf=false btf=false
-kcrypto: available
-  requires: uprobe_multi=false cookies=false ringbuf=false btf=true

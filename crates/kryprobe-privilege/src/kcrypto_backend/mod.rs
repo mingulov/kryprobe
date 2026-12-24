@@ -50,7 +50,7 @@ pub use object::{
     profile_pins_enforced, resolve_kcrypto_object, resolve_lifecycle_object, sha256_hex,
 };
 pub use observe::{observation_for_ctx, observation_for_who};
-pub use snapshot_ctx::{CtxSnapshot, snapshot_ctx, snapshot_ctx_rows, snapshot_ctx_terminal};
+pub use snapshot_ctx::{CtxSnapshot, snapshot_ctx, snapshot_ctx_rows};
 pub use snapshot_drops::{
     KDROP_DESTROY, KDROP_SITES, SnapshotError, fold_drop_lanes, snapshot_drops, snapshot_twin_drops,
 };
@@ -77,7 +77,6 @@ pub(crate) use snapshot_who::{fold_vwho, stack_ips_from_bytes};
 // 1A-M10: the unit tests stayed in this file, so their imports live
 // here behind cfg(test); production names moved to the phases.
 use crate::bpfloader::ContextCapacity;
-use crate::bpfloader::KCRYPTO_MAPS;
 use crate::bpfloader::PointStatus;
 use crate::btf_resolve::{
     AttachOutcome, BtfError, ConfiguredError, ConfiguredKcrypto, ConfiguredPoint, HookCoverage,
@@ -101,14 +100,13 @@ use kryprobe_core::backend::{
     DecodeContext, DetectContext, DetectedInstance, DuplicateBackend, FinalizeContext, PlanContext,
     RawEvent,
 };
-use kryprobe_core::budget::BudgetKind;
 use kryprobe_core::enums::{BackendId, CaptureMode};
 use kryprobe_core::error::{
     BackendError, BudgetReason, DeniedReason, InternalError, SafetyReason, UnsupportedReason,
 };
 use kryprobe_core::evidence::{IntegritySummary, NativeObservation};
 use kryprobe_core::ids::PlanGeneration;
-use kryprobe_core::plan::{CapabilityRequirements, OffsetProbe};
+use kryprobe_core::plan::CapabilityRequirements;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -119,26 +117,10 @@ pub const KCRYPTO_CAPABILITIES: BackendCapabilities = BackendCapabilities {
     backend: BackendId::KCrypto,
     name: "kcrypto",
     required: CapabilityRequirements {
-        uprobe_multi: false,
-        cookies: false,
         ringbuf: false,
         btf: true,
     },
 };
-
-/// kcrypto BPF maps held per configured sensor, in
-/// [`KCRYPTO_MAPS`] creation order: `KAGG`, `KTOT`, `KIDN`,
-/// `KRING`, `KCFG` (K1 five) + `KWHO`/`KSTACK`/`KERR`/`KPARAMS` (K5
-/// attribution four) + `KDROPS` (fix-wave pre-`KTOT` site counters) +
-/// `KCTX`/`KCTX_DROPS`/`KCTLCLOSED`/`KCTXOVF`/`KCTLCOUNT` (ctx-v1
-/// five) + `KATTRLOSS` (F02 WHO-loss flag) + `KQSKIP` (tier-2 C5
-/// queued-omission counter). The `StateEntries`
-/// charge on first configure derives from the manifest length
-/// (the message contract is maps-count, so the charge tracks
-/// the loaded map count — never a stale literal).
-fn kcrypto_map_count() -> u64 {
-    KCRYPTO_MAPS.len() as u64
-}
 
 /// Kernel-crypto backend: a system-wide fexit sensor owned by `configure`
 /// plus a decode counter. `Send + Sync` via the mutex + atomics (the sensor
@@ -283,11 +265,7 @@ impl Backend for SharedKcryptoBackend {
         self.inner.plan(ctx, instance, mode)
     }
 
-    fn configure(
-        &self,
-        ctx: &mut ConfigureContext<'_>,
-        plan: &BackendPlan,
-    ) -> Result<(), BackendError> {
+    fn configure(&self, ctx: &ConfigureContext, plan: &BackendPlan) -> Result<(), BackendError> {
         self.inner.configure(ctx, plan)
     }
 
@@ -357,24 +335,6 @@ pub fn register_kcrypto_profile(
     }
 }
 
-/// Charge one budget kind, mapping refusal to a typed exhaustion error
-/// (the [`SyntheticBackend`](kryprobe_core::synthetic::SyntheticBackend) pattern).
-/// Shared with the lifecycle backend (same charging semantics).
-pub(crate) fn charge(
-    ctx: &mut ConfigureContext<'_>,
-    kind: BudgetKind,
-    amount: u64,
-) -> Result<(), BackendError> {
-    ctx.budget.charge(kind, amount).map_err(|omission| {
-        let name = match kind {
-            BudgetKind::Links => "links",
-            BudgetKind::StateEntries => "state_entries",
-            _ => "budget",
-        };
-        BackendError::Exhausted(BudgetReason::with_detail(name, &omission.to_string()))
-    })
-}
-
 /// BTF resolution failure: the whole backend is unavailable (D4 — honest;
 /// BTF-complete kernels carry all 9 long-standing APIs). Shared by `detect`
 /// and the `Resolve` arm of [`configured_error_to_backend`], and by the
@@ -428,10 +388,7 @@ fn points_summary(points: &[ConfiguredPoint], coverage: Option<&HookCoverage>) -
 /// `Configure → Internal` (post-load map-write failure is a defect marker),
 /// `AttachSetup → Denied`, `NoPointAttached → Unsupported` iff every point
 /// is `Missing` (whole backend unavailable — honest) else `Denied`,
-/// `SessionBusy → Unsafe` (cross-profile exclusion),
-/// `ResolvedGateUnattached → Denied` (resolved gate + validated hook +
-/// unloaded recorder is a link/load failure, never an unavailable
-/// backend). Shared with the lifecycle backend (same taxonomy for both
+/// `SessionBusy → Unsafe` (cross-profile exclusion). Shared with the lifecycle backend (same taxonomy for both
 /// profiles' bring-up).
 pub(crate) fn configured_error_to_backend(err: ConfiguredError) -> BackendError {
     match err {
@@ -480,9 +437,6 @@ pub(crate) fn configured_error_to_backend(err: ConfiguredError) -> BackendError 
                 ),
             ))
         }
-        refusal @ ConfiguredError::ResolvedGateUnattached { .. } => BackendError::Denied(
-            DeniedReason::with_detail("kcrypto_resolved_gate_unattached", &refusal.to_string()),
-        ),
     }
 }
 
@@ -563,29 +517,13 @@ impl Backend for KCryptoBackend {
         _instance: &DetectedInstance,
         _mode: CaptureMode,
     ) -> Result<BackendPlan, BackendError> {
-        // D4.1: probe ordinals size from validated hooks (core +
-        // route post-darken), not the fixed 9 — partial-family
-        // sessions plan exactly what bring-up will attach.
-        let coverage = resolve_hook_coverage().map_err(|err| btf_unsupported(&err))?;
-        let points = coverage.core.ids.len() + coverage.route.ids.len();
         Ok(BackendPlan {
             backend: BackendId::KCrypto,
-            probes: (0..points)
-                .map(|ordinal| OffsetProbe {
-                    file_offset: 0,
-                    cookie: 0,
-                    descriptor_id: ordinal as u32,
-                })
-                .collect(),
             required: KCRYPTO_CAPABILITIES.required,
         })
     }
 
-    fn configure(
-        &self,
-        ctx: &mut ConfigureContext<'_>,
-        _plan: &BackendPlan,
-    ) -> Result<(), BackendError> {
+    fn configure(&self, ctx: &ConfigureContext, _plan: &BackendPlan) -> Result<(), BackendError> {
         // Serialize bring-up with close/read/finalize; no temporary second
         // sensor can escape while a concurrent configure replaces state.
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -640,11 +578,6 @@ impl Backend for KCryptoBackend {
             start_counting,
         )
         .map_err(configured_error_to_backend)?;
-        // Charge only after the load succeeds (a failed configure charges
-        // nothing); the sensor stashes only after the charges land, so a
-        // refused charge drops the fresh sensor and leaves state unconfigured.
-        charge(ctx, BudgetKind::Links, sensor.links.len() as u64)?;
-        charge(ctx, BudgetKind::StateEntries, kcrypto_map_count())?;
         let started_ns = sensor.counting_since_ns;
         *state = Some(ConfiguredSession::new(
             ctx.generation,
@@ -779,26 +712,6 @@ mod tests {
         let (reason, detail) = denied_reason(&err);
         assert_eq!(reason, "kcrypto_attach_setup");
         assert_eq!(detail.as_deref(), Some("no cookies"));
-    }
-
-    #[test]
-    fn resolved_gate_refusal_maps_to_denied() {
-        // AF round 2: the typed resolved-gate refusal surfaces as
-        // Denied (a link/load failure on a validated hook — never
-        // Unsupported, never swallowed), with program + gate +
-        // symbol in the detail.
-        let err = configured_error_to_backend(ConfiguredError::ResolvedGateUnattached {
-            program: "kcrypto_aeadenc_len".to_owned(),
-            gate: "aead_len_ok".to_owned(),
-            symbol: "crypto_aead_encrypt".to_owned(),
-            status: "missing".to_owned(),
-        });
-        let (reason, detail) = denied_reason(&err);
-        assert_eq!(reason, "kcrypto_resolved_gate_unattached");
-        let detail = detail.expect("detail");
-        assert!(detail.contains("kcrypto_aeadenc_len"), "{detail}");
-        assert!(detail.contains("aead_len_ok"), "{detail}");
-        assert!(detail.contains("crypto_aead_encrypt"), "{detail}");
     }
 
     fn point(name: &str, load: PointStatus, attach: Option<AttachOutcome>) -> ConfiguredPoint {
@@ -1370,31 +1283,6 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_ring_loss_is_owned_once_in_driver_rollup() {
-        use kryprobe_core::backend::DriverReport;
-        let snap = hand_snapshot(&[100], Some(100));
-        let mut report = DriverReport::default();
-        report.push_summary(BackendSummary {
-            backend: BackendId::KCrypto,
-            observations: 0,
-            integrity: integrity_for_snapshot(&snap, 7, 0, 0).expect("valid rows"),
-        });
-        report
-            .feed_shared_losses(crate::kcrypto_snapshot::shared_losses_from_drain(
-                &crate::drain::DrainStats {
-                    queue_drops: 3,
-                    ..Default::default()
-                },
-            ))
-            .expect("single transport feed");
-        let rolled = report.session_integrity_checked().expect("fed report");
-        assert_eq!(
-            (rolled.ring_reservation_failures, rolled.user_queue_drops),
-            (7, 3)
-        );
-    }
-
-    #[test]
     fn kdrop_site_names_pin_eight() {
         // Fix wave (G-C1): the KDROPS site order is a BPF/userspace
         // contract — index order pins exactly (destroy is separately
@@ -1601,10 +1489,9 @@ mod tests {
         // A real OS lifetime signal: a duplicated owner would keep this peer
         // open after cleanup. No fd-number reuse or timing assumption.
         let link = unsafe { crate::fd::OwnedFd::from_raw_fd(owned.into_raw_fd()) };
-        sensor.links.push((
-            "owned test link".to_owned(),
-            crate::attach::OwnedLink::from_fd(link),
-        ));
+        sensor
+            .links
+            .push(("owned test link".to_owned(), crate::attach::OwnedLink(link)));
         *backend.state.lock().unwrap() = Some(ConfiguredSession::new(
             generation,
             sensor,
@@ -1722,11 +1609,14 @@ mod tests {
     #[test]
     fn terminal_ctx_refuses_without_quiescent_receipt() {
         // F-01: unfenced and Pending sessions omit the line (Err);
-        // only a Quiescent receipt reaches the walk (fail-soft Nones
-        // on the inert-fd sensor — the gate, not the walk, is under
-        // test here).
+        // only a Quiescent receipt reaches the walk, which fails on
+        // the inert-fd sensor.
         let backend = KCryptoBackend::new();
         let generation = PlanGeneration::new(6);
+        let refusal = || match backend.session_ctx_rows(generation) {
+            Err(BackendError::Internal(err)) => format!("{err:?}"),
+            other => panic!("{other:?}"),
+        };
         let fresh = || {
             ConfiguredSession::new(
                 generation,
@@ -1738,29 +1628,19 @@ mod tests {
         };
         // Unfenced (no finish yet): refuse.
         *backend.state.lock().unwrap() = Some(fresh());
-        assert!(backend.session_ctx_terminal(generation).is_err());
+        assert!(refusal().contains("kcrypto_ctx_unfenced"));
         // Pending fence: refuse.
         let mut pending = fresh();
         pending.fence_outcome = Some(crate::kcrypto_fence::CloseOutcome::Pending);
         *backend.state.lock().unwrap() = Some(pending);
-        assert!(backend.session_ctx_terminal(generation).is_err());
-        // Quiescent: reach the walk (all-None on inert FDs).
+        assert!(refusal().contains("kcrypto_ctx_pending_fence"));
+        // Quiescent: reach the walk.
         let mut proven = fresh();
         proven.fence_outcome = Some(crate::kcrypto_fence::CloseOutcome::Quiescent(
             crate::kcrypto_fence::QuiescentReceipt { fence_ns: 1 },
         ));
         *backend.state.lock().unwrap() = Some(proven);
-        let terminal = backend.session_ctx_terminal(generation).unwrap();
-        assert_eq!(
-            (
-                terminal.rows,
-                terminal.present_calls,
-                terminal.system_calls,
-                terminal.unknown_calls,
-                terminal.drops
-            ),
-            (None, None, None, None, None)
-        );
+        assert!(refusal().contains("kcrypto_ctx_rows"));
     }
 
     #[test]
@@ -1844,7 +1724,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "BPF lane: run with `cargo xtask test bpf`"]
+    #[ignore = "needs root: scripts/root-tests.py"]
     fn finish_session_quiescent_under_hammer_freezes_terminal() {
         // F1 (M1 review): the adversarial close — 4 threads hammering
         // AF_ALG roundtrips while `finish_session` runs the
@@ -2013,9 +1893,9 @@ mod tests {
         );
         // First terminal read BEFORE stop/join: stability immediately
         // after receipt, while refused post-close traffic still flies.
-        let terminal = backend
-            .session_ctx_terminal(generation)
-            .expect("terminal ctx after Quiescent");
+        let first = backend
+            .session_ctx_rows(generation)
+            .expect("contexts after Quiescent");
         stop.store(true, Ordering::Relaxed);
         for hammer in hammers {
             hammer.join().expect("hammer joins");
@@ -2025,39 +1905,11 @@ mod tests {
         // never reads ready, so readiness still implies success).
         let first_err = first_err.lock().unwrap().clone();
         assert!(first_err.is_none(), "hammer traffic failed: {first_err:?}");
-        let (Some(rows), Some(present), Some(system), Some(unknown), Some(drops)) = (
-            terminal.rows,
-            terminal.present_calls,
-            terminal.system_calls,
-            terminal.unknown_calls,
-            terminal.drops,
-        ) else {
-            panic!("torn terminal read: {terminal:?}");
-        };
-        // `unknown` is Some, so `checked_sub` succeeded: the direct
-        // subtraction below cannot underflow.
-        assert_eq!(unknown, system - present, "unknown-by-difference holds");
-        assert!(rows > 0 && system > 0, "hammer traffic observed");
-        let terminal2 = backend
-            .session_ctx_terminal(generation)
-            .expect("second terminal read");
-        assert_eq!(
-            (
-                terminal2.rows,
-                terminal2.present_calls,
-                terminal2.system_calls,
-                terminal2.unknown_calls,
-                terminal2.drops
-            ),
-            (
-                Some(rows),
-                Some(present),
-                Some(system),
-                Some(unknown),
-                Some(drops)
-            ),
-            "terminal frozen from receipt across the join"
-        );
+        assert!(!first.0.is_empty(), "hammer traffic observed");
+        let second = backend
+            .session_ctx_rows(generation)
+            .expect("second read of the contexts");
+        assert_eq!(first, second, "nothing counts after the receipt");
     }
 
     #[test]

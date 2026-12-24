@@ -14,7 +14,7 @@ ADR your change touches, then the owning code.
 | [ADR-0004](decisions/ADR-0004.md) | Kernel-crypto-only product scope | Accepted (owner-directed 2026-09-24) |
 | [ADR-0005](decisions/ADR-0005.md) | kcrypto lifecycle semantics + payload-v1 | Accepted (T05, 2026-09-24) |
 | [ADR-0006](decisions/ADR-0006.md) | fsession lifecycle sensor, kernel floor 7.0+ | Accepted (T06 round-8 rework, 2026-09-25) |
-| [ADR-0007](decisions/ADR-0007.md) | dual session drivers — batch vs live-loop split blessed | Accepted (krypto-driver-seam Task 1, 2026-10-01) |
+| [ADR-0007](decisions/ADR-0007.md) | dual session drivers — batch vs live-loop split blessed | Superseded in 0.12.0: the batch driver was removed |
 | [ADR-0008](decisions/ADR-0008.md) | M1 workload-context accounting contract (ctx-v1) | Accepted (M1 Task 01, 2026-10-02) |
 | [ADR-0009](decisions/ADR-0009.md) | M1 fence mechanism — per-CPU count, no BPF atomics | Accepted (M1 Task 02, 2026-10-03) |
 | [ADR-0010](decisions/ADR-0010.md) | M1 fence close order + visibility grace | Accepted (M1 Task 02, 2026-10-03; amends ADR-0009) |

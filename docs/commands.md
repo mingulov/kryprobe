@@ -23,9 +23,6 @@ kryprobe boot finalize [--run-root DIR] [--store-root DIR] [--boot-id ID]
 kryprobe boot persist [--run-root DIR] [--store-root DIR] [--boot-id ID]
 kryprobe boot units [--prefix P] [--out-dir DIR]
 kryprobe inspect --pid N [--json]
-kryprobe backends [--json]
-kryprobe selftest synthetic [--out FILE]
-kryprobe selftest bpf [--calls N] [--out FILE]
 ```
 
 Short forms: `-o` for `--out`, `-v` for `--verbose`, `-V` for `--version`, `-h`
@@ -139,7 +136,6 @@ exit code is 3. `--filter-origin` needs root.
 - **`check`** compares one capture with a policy: see [policy](policy.md).
 - **`boot`** records a system start: see [boot capture](kcrypto-boot-capture.md).
 - **`inspect`** shows user, capabilities, namespaces and cgroup of one process.
-- **`backends`** and **`selftest`** are for work on KryProbe itself.
 - `report --compare-rng-reference FILE` compares the counts of a saved session with
   [one known pattern of the random number generator](kcrypto-drbg-field-guide.md).
 - [Older reports](older-reports.md): `--format json`, `--group-by`, `--require-ready`
@@ -150,12 +146,11 @@ exit code is 3. `--filter-origin` needs root.
 Variables cannot change what a privileged KryProbe loads: as root, or with
 capabilities, it takes its BPF files only from the directory `kryprobe-bpf` beside
 the program, and only when they are the ones it was built with. It then ignores the
-variables of the first two lines.
+first of these variables.
 
 | Variable | Meaning |
 |---|---|
 | `KRYPROBE_BPF_DIR` | directory of the BPF files |
-| `KRYPROBE_BPF_OBJ`, `KRYPROBE_FIXTURE` | the parts of `selftest bpf` |
 | `KRYPROBE_BOOT_RUN_ROOT`, `KRYPROBE_BOOT_STORE_ROOT`, `KRYPROBE_BOOT_ID` | the same as the options of `boot`, which come first |
 
-Those for builds are in [the lane environment](https://github.com/mingulov/kryprobe/blob/main/docs/lane-environment.md).
+Those for builds are in [Work on KryProbe itself](https://github.com/mingulov/kryprobe/blob/main/docs/development.md).

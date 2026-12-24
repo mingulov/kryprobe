@@ -1,6 +1,6 @@
 # kryprobe product ownership (4B-M7: rewritten against the real tree).
 # Paths relative to the product repo root. Single owner until backend
-# maintainers exist; every thin-spine shared contract (manifests, ABI,
+# maintainers exist; every shared contract (manifests, ABI,
 # schemas, decisions) has one writer.
 
 # Workspace roots: manifests, lockfile, toolchain, supply-chain policy.
@@ -15,10 +15,8 @@
 /scripts/ @mingulov
 /.github/ @mingulov
 
-# BPF crates (pinned nightly) + lane notes.
-/crates/bpf-spine/ @mingulov
+# BPF crate (pinned nightly).
 /crates/bpf-kcrypto/ @mingulov
-/bpf/ @mingulov
 
 # Host crates.
 /crates/kryprobe-abi/ @mingulov

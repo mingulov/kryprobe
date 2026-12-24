@@ -43,7 +43,7 @@
 //!   compile error, not a silent call); this includes the return-value
 //!   reader (a fixed, independently validated trampoline slot);
 //! - zeroing uses `volatile` stores (LLVM fuses plain zero chains into
-//!   `memset` calls — spine precedent); varying-value stores are plain;
+//!   `memset` calls); varying-value stores are plain;
 //! - no indexing (raw pointers + bounded `while` loops), no div/mod, no
 //!   `panic!`/`unwrap`/`expect`, no `static` data beyond the maps (the
 //!   raw loader supports no `.rodata` map), no string literals or const
@@ -1468,7 +1468,7 @@ fn emit_ctl(kind: u8, key_hash: u64, head: u64, lens: u64, now: u64) {
         }
         return;
     };
-    // Slot init through the entry deref (spine discipline): every field
+    // Slot init through the entry deref: every field
     // written before submit; zero fields via volatile stores (plain
     // zero chains fuse into `memset` calls and break R4).
     let slot: &mut MaybeUninit<KCtl> = &mut entry;
