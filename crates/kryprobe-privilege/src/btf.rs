@@ -1160,7 +1160,7 @@ impl<'a> Btf<'a> {
         if rec.kind != KIND_INT {
             return Err(bad(format!("{what} is kind {}, not INT", rec.kind)));
         }
-        // T07-R4-02: exact byte-size comparison — the old
+        // Exact byte-size comparison — the old
         // `size * 8` multiplication wrapped on malformed sizes
         // (fail-open pass in release, panic in debug/test).
         if rec.size_or_type != want / 8 {
@@ -1425,7 +1425,7 @@ impl<'a> Btf<'a> {
         self.member_typed_in(root, type_name, member)
     }
 
-    /// Id-rooted member lookup core (T07-R3-09): `root` is an
+    /// Id-rooted member lookup core: `root` is an
     /// already-bound STRUCT/UNION id (from [`Btf::find_struct`] or a
     /// verified chase), so repeated consultations of one name cannot
     /// drift across duplicate BTF definitions. `type_name` is the
@@ -1580,7 +1580,7 @@ impl<'a> Btf<'a> {
             )));
         }
         let (elem, nelems) = self.array_shape(arr)?;
-        // T07-R3-06: the element must prove an 8-bit zero-offset
+        // The element must prove an 8-bit zero-offset
         // VALUE, not just 1-byte storage — a 4-bit value in a
         // 1-byte container would copy a lying char.
         self.int_value_bits(elem, 8, &format!("{type_name}.{member} array element"))?;
@@ -1710,7 +1710,7 @@ impl<'a> Btf<'a> {
                 raw
             };
             if mtype == 0 {
-                // T07-R5-01: a zero-type (VOID) member overlapping
+                // A zero-type (VOID) member overlapping
                 // word 0 fails the word — the id carries no proof,
                 // so an overlapping VOID view is an unproven
                 // overlapping sibling exactly like N1 (skipping it
@@ -1803,7 +1803,7 @@ impl<'a> Btf<'a> {
     /// `off` must sit inside the parent struct/union (a member
     /// offset past the parent's size — corrupt or drifted BTF —
     /// refuses instead of reading the next object as the member).
-    /// The parent extent comes from the bound `root` id (T07-R3-09),
+    /// The parent extent comes from the bound `root` id,
     /// never a re-looked-up name.
     /// Prove the `[off, off + width)` read window sits inside the
     /// already-bound STRUCT/UNION `root` (R6-m1: the aggregate
@@ -1862,7 +1862,7 @@ impl<'a> Btf<'a> {
                 break;
             }
         }
-        // T07-R3-10: a cycle or an over-long chain is INCOMPLETE
+        // A cycle or an over-long chain is INCOMPLETE
         // (`TraversalIncomplete`), never `MissingType` — the name may
         // well denote a struct past the break. Only a genuinely absent
         // name, a VOID end, or a non-aggregate end (the name denotes
@@ -2028,7 +2028,7 @@ impl<'a> Btf<'a> {
             }
             let base = bits / 8;
             if wanted {
-                // T07-R2-02: the sought member's TYPE extent must
+                // The sought member's TYPE extent must
                 // sit inside its immediate carrier (a nested member
                 // that fits the root but escapes its carrier is
                 // corrupt/drifted BTF — the read would chase an
@@ -4325,7 +4325,7 @@ mod tests {
 
     #[test]
     fn r4_shifted_or_narrow_int_counter_refuses() {
-        // T07-R2-01: 4-byte storage proves nothing alone — a
+        // 4-byte storage proves nothing alone — a
         // shifted 16-bit value (offset 16) or a narrow 16-bit
         // value (offset 0) in a 4-byte container must refuse:
         // the BPF reads the full u32, not the value.
@@ -4374,7 +4374,7 @@ mod tests {
 
     #[test]
     fn r4_nested_carrier_escape_refuses() {
-        // T07-R2-02: a purported 8-byte pointer at carrier offset
+        // A purported 8-byte pointer at carrier offset
         // 8 inside a 4-byte anonymous carrier, inside a 64-byte
         // root — fits the root, escapes the carrier: the read
         // would chase an adjacent word as the member.
@@ -4426,7 +4426,7 @@ mod tests {
 
     #[test]
     fn r4_empty_embedded_refuses() {
-        // T07-R2-02: a zero-size embedded struct proves no extent
+        // A zero-size embedded struct proves no extent
         // — further offsets would add past it.
         let mut img = Img::new();
         let base_name = img.str("crypto_tfm");
@@ -4451,7 +4451,7 @@ mod tests {
 
     #[test]
     fn r3_narrow_byte_element_name_refuses() {
-        // T07-R3-06: a 1-byte container with a 4-bit value is not a
+        // A 1-byte container with a 4-bit value is not a
         // byte the BPF can copy as a driver-name char — the
         // element encoding must prove 8-bit zero-offset, like
         // every other lifecycle read.
@@ -4484,7 +4484,7 @@ mod tests {
 
     #[test]
     fn r3_union_counter_views_must_agree() {
-        // T07-R3-08: overlapping counter views must ALL prove,
+        // Overlapping counter views must ALL prove,
         // regardless of member order — a full-width alias must not
         // launder a shifted sibling (and order must not decide).
         for raw_first in [true, false] {

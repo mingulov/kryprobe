@@ -453,7 +453,7 @@ fn t07_lcfg_v3_carries_chase_offsets() {
 
 #[test]
 fn t07_lcfg_verify_checks_tail_against_written() {
-    // T07: the read-back must equal the written bytes in full — a
+    // The read-back must equal the written bytes in full — a
     // corrupted offset word would mis-chase in BPF, so shape-only
     // verification no longer suffices.
     use kryprobe_privilege::btf_resolve::LifecycleOffsets;
@@ -2133,7 +2133,7 @@ fn t74_setkey_narrow_len_refused() {
 
 #[test]
 fn t74_setkey_shifted_len_refused() {
-    // T07-R2-01: 4-byte storage with a shifted 16-bit value is
+    // 4-byte storage with a shifted 16-bit value is
     // not a length word — the unshifted u32 copy would misread
     // it exactly like a narrowed counter.
     assert_config_bad_proto(

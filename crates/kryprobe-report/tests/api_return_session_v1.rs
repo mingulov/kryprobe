@@ -780,7 +780,7 @@ fn assembly_refuses_complete_contradictions() {
     }
 }
 
-/// F2/F10 decision evidence (P2B): `foreign_error_rows` is always
+/// F2/F10 decision evidence: `foreign_error_rows` is always
 /// present, the driven sums are well-shaped, `ktot_gap` admits
 /// null (skewed walks), and `capture_tgid` is a bounded uint.
 /// Validator and typed model agree on every mutation.

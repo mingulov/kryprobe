@@ -49,7 +49,7 @@ fn kcrypto_obs(
             serde_json::Value::String(algorithm.to_owned()),
         );
     }
-    // Live export requires a supported capture profile (F01).
+    // Live export requires a supported capture profile.
     payload.insert(
         "capture_profile".to_owned(),
         serde_json::Value::String("api-returns".to_owned()),

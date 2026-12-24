@@ -613,7 +613,7 @@ pub struct LifecycleMaps {
 /// pairs (sections, not bare names: the attach dispatch routes on
 /// the `fentry/`/`fexit/` prefix each program was parsed from).
 ///
-/// No `try_clone` by design (T06): the sensor has exactly one owner.
+/// No `try_clone` by design: the sensor has exactly one owner.
 /// The live-tick duplication (H1(b) pattern) arrives with the T08
 /// backend wiring, alongside its first user.
 #[derive(Debug)]

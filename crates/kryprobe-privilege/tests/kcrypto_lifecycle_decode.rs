@@ -206,7 +206,7 @@ fn decode_record_v7_return_carries_no_chase() {
 
 #[test]
 fn decode_record_v7_submit_carries_driver() {
-    // T07-04/F05: the submit's driver word decodes verbatim (empty
+    // The submit's driver word decodes verbatim (empty
     // when the chase was unreadable); a missing NUL or invalid
     // UTF-8 is drift.
     let raw = decode_record(&edge_bytes_tfm(

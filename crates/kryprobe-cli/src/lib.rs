@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! kryprobe CLI: the outermost ring (T10).
+//! kryprobe CLI: the outermost ring.
 //!
 //! Exit codes: see [`help::USAGE`].
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! T13: streaming render/validate are byte-identical to the batch pass.
+//! Streaming render/validate are byte-identical to the batch pass.
 
 use kryprobe_report::{
     MAX_VALIDATE_LINE_BYTES, ValidationFinding, render_summary, render_summary_reader,
@@ -406,7 +406,7 @@ fn soak_observation(clock: u64) -> String {
 /// Minimal bulk record: unknown kind, so only envelope/shape/clock checks
 /// apply. `format!`, not `serde_json`, keeps debug-mode generation fast.
 /// Same `session:soak` id as the envelopes: one summary covers one
-/// session (A1), so the soak stream must stay single-session to validate
+/// session, so the soak stream must stay single-session to validate
 /// clean.
 fn soak_probe(clock: u64) -> String {
     format!(

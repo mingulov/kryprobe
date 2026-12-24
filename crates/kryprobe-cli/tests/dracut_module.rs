@@ -463,7 +463,7 @@ fn install_aborts_on_any_failed_helper() {
         println!("SKIP: install_aborts_on_any_failed_helper needs bash on PATH");
         return;
     }
-    // Fail-loud install (F1): failing ANY single helper — a BPF
+    // Fail-loud install: failing ANY single helper — a BPF
     // source passing check() then vanishing before its copy, a dead
     // mkdir, a dead link — aborts the whole run with a named fatal,
     // and no later helper runs (in particular the wants link is

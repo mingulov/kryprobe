@@ -120,7 +120,7 @@ fn payload_str<'a>(payload: &'a serde_json::Value, key: &str) -> &'a str {
 
 /// Stage match (D3): only agg rows carry a stage — totals/ident rows
 /// are carriers/markers and never match. `Executed` requires proved
-/// completion (F03): a bare API return, however selected, is
+/// completion: a bare API return, however selected, is
 /// `Returned`, never execution. `Selected` additionally requires a
 /// successful result (D4.5): failed allocations present as
 /// `Selected` phase but selected nothing, so they must never fire

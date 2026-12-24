@@ -17,13 +17,13 @@
 //!
 //! Honest limitations (single exit edge only):
 //! - `lat` stays 0 (no duration from one edge; C4). `first_ns`/`last_ns`
-//!   stamp the first/last SEEN exit edge (C4).
+//!   stamp the first/last SEEN exit edge.
 //! - A call in a softirq names no process, user or cgroup.
 //! - Identity chase failures (null/exotic inputs) skip the observation
 //!   entirely (including `KTOT`): `KTOT` counts attributed observations,
 //!   so it equals the `KAGG` sum whenever `KAGG` does not overflow.
 //! - A queued verdict on a raw leg (ahash five + skcipher/AEAD four, extended
-//!   tier-2 C5: the request lifetime is unproven on the queued path) skips
+//!   The request lifetime is unproven on the queued path) skips
 //!   length, chase, and name reads alike: the return count lands in `KTOT` only
 //!   (zero bytes), counted separately in `KQSKIP`, so `KTOT` exceeds the `KAGG`
 //!   sum by exactly the queued-omission count (`KTOT == ΣKAGG + KQSKIP`).
@@ -157,7 +157,7 @@ const KDROPS_ARGNULL: u32 = 2;
 const KDROPS_CHASE: u32 = 3;
 const KDROPS_NAME: u32 = 4;
 /// Destroy exclusion, separately keyed: live transform identity is
-/// unavailable at the exit edge (C7), so this is expected, never a loss
+/// unavailable at the exit edge, so this is expected, never a loss
 /// signal. Excluded from loss verdicts, still counted (never silent).
 const KDROPS_DESTROY: u32 = 5;
 // Sites 6–7 are spare, reserved (BPF never writes them).
@@ -316,7 +316,7 @@ pub struct KAgg {
 /// Aggregate counters + latency histogram (120B): `KAGG`/`KTOT` value.
 ///
 /// Field order is the brief's verbatim `VAgg { calls, bytes, ok, errors,
-/// queued, first_ns, last_ns, lat }` (C8).
+/// queued, first_ns, last_ns, lat }`.
 #[repr(C)]
 pub struct VAgg {
     pub calls: u64,
@@ -1457,7 +1457,7 @@ fn emit_ctl(kind: u8, key_hash: u64, head: u64, lens: u64, now: u64) {
 /// identity in `KIDN` (saturating) and emit one `OVERFLOW` event on the
 /// first overflow per identity (ring volume stays identity-bounded).
 /// A concurrent inserter winning the race just moves the count (benign);
-/// a full `KIDN` stays SILENT by design (C9): a per-observation `OVERFLOW`
+/// a full `KIDN` stays SILENT by design: a per-observation `OVERFLOW`
 /// here would flood the ring (kp2 S7: rare control events only).
 /// Observable instead via the `KTOT`-vs-sum gap (K2 publishes as
 /// `attribution_overflow`) + the `KIDN` dump showing full; totals preserved.
@@ -2292,7 +2292,7 @@ fn forget_name(base: *mut u8) -> u32 {
 /// Record one attributed observation: build the key (volatile-zeroed,
 /// then filled), update `KTOT` always, update-or-insert `KAGG` (overflow
 /// path on map-full), then the first-seen `KIDN` gate + `IDENT` event.
-/// A full `KIDN` stays SILENT by design (C9): a per-observation `OVERFLOW`
+/// A full `KIDN` stays SILENT by design: a per-observation `OVERFLOW`
 /// here would flood the ring (kp2 S7: rare control events only).
 /// Observable instead via the `KTOT`-vs-sum gap (K2 publishes as
 /// `attribution_overflow`) + the `KIDN` dump showing full; totals preserved.
@@ -2387,7 +2387,7 @@ fn observe(
     // First-seen gate: exactly one `IDENT` per identity (the `is_ok`
     // resolves the concurrent-inserter race). A full `KIDN` (insert
     // failed AND the key is still absent — not a lost race) stays SILENT
-    // by design (C9): an identity beyond the table size gets no ring event,
+    // by design: an identity beyond the table size gets no ring event,
     // because a per-observation `OVERFLOW` here would flood the ring
     // (kp2 S7: rare control events only). Observable via the
     // `KTOT`-vs-sum gap (K2 `attribution_overflow`) + the `KIDN` dump

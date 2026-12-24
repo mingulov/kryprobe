@@ -1160,7 +1160,7 @@ pub fn finish_workload_report(
             .as_ref()
             .expect("launchable identity");
         // The serve re-verifies the preflight pin and fd-execs the
-        // same image (C1 A1): a post-preflight replacement refuses.
+        // same image: a post-preflight replacement refuses.
         let pinned = PinnedHelper {
             path: helper.clone(),
             identity: *identity,
@@ -1180,7 +1180,7 @@ pub fn finish_workload_report(
             HashMap::new();
         let mut merged_names: Option<DisplayNames> = None;
         // Zero captured keys split into zero requests: preserve the
-        // frozen empty-request refusal (C2 C5) — an empty key set is
+        // frozen empty-request refusal — an empty key set is
         // what `SnapshotRequest::validate` refuses with `ParseFailed`
         // (snapshot.rs), so the finish degrades exactly as if that
         // single empty request had been encoded: typed refusal, no
@@ -2470,7 +2470,7 @@ mod tests {
         );
     }
 
-    /// P2C B1: a carried receipt forces complete→v4 even with
+    /// A carried receipt forces complete→v4 even with
     /// absent-default rows (the gated path never emits v2).
     #[test]
     fn receipts_force_complete_to_v4() {

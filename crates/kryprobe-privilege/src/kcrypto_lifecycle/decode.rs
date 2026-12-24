@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Raw-edge decode: v7 `LEdge` bytes → T05 `Edge` events (P3: the v5
-//! submit-side driver word (F05) + return-side no-chase twin (R2) +
+//! submit-side driver word + return-side no-chase twin (R2) +
 //! entry-side scalar request metadata with submit-lifetime binding;
 //! P4: callback halves — `edge = LEDGE_CALLBACK` with a qualified
 //! site — validated by the twin and joined through the decoder-owned

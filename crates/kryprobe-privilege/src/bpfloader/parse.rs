@@ -285,7 +285,7 @@ const SHF_EXECINSTR: u64 = 0x4;
 /// never a program despite the exec flag).
 const SHT_NULL: u32 = 0;
 
-/// Parse a request-lifecycle object (T06): license, lifecycle dims,
+/// Parse a request-lifecycle object: license, lifecycle dims,
 /// one insn stream per `fentry/*`+`fexit/*` section pair (main section
 /// ++ `.text` when present), required-site gate, relocs applied,
 /// reachability gated. No syscalls.

@@ -136,7 +136,7 @@ impl JsonlWriter {
         let Some(phase) = obs.phase.as_wire_str() else {
             return Err(ReportError::SucceededPhase);
         };
-        // F01: a canonical class representative is not an exact native
+        // A canonical class representative is not an exact native
         // errno — export null rather than an unqualified code.
         let canonical = obs
             .backend_payload
@@ -161,7 +161,7 @@ impl JsonlWriter {
             EvidencePhase::Returned | EvidencePhase::Completed => ("not_applicable", None),
             EvidencePhase::Succeeded => return Err(ReportError::SucceededPhase),
         };
-        // F01: api-returns rows carry aggregate window bounds, never a
+        // Api-returns rows carry aggregate window bounds, never a
         // per-request duration — export null rather than window width.
         let api_returns = obs
             .backend_payload

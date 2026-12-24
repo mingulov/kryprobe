@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! T10: CLI end-to-end (spawns the `kryprobe` binary) + parser unit tests.
+//! CLI end-to-end (spawns the `kryprobe` binary) + parser unit tests.
 
 use kryprobe_testkit::lane::{btf_available, is_root, kcrypto_object_path};
 use std::path::PathBuf;
@@ -896,7 +896,7 @@ fn report_json_handfed_shape_case() {
         text.starts_with("{\"observations\":"),
         "key order: {text:?}"
     );
-    // T07-R2-09: the hand-fed aggregate fixture honestly reports no
+    // The hand-fed aggregate fixture honestly reports no
     // registry snapshot (null, not a fabricated inventory).
     assert!(doc["enrichment"].is_null(), "no silent inventory: {text:?}");
     // D4.3: the hand-fed fixture closed no fence (null, never a
@@ -905,7 +905,7 @@ fn report_json_handfed_shape_case() {
     // D4.6: the hand-fed fixture read no FIPS mode (null, never a
     // guessed mode).
     assert!(doc["fips"].is_null(), "no silent mode: {text:?}");
-    // P2D: the hand-fed fixture captured no window (null, never
+    // The hand-fed fixture captured no window (null, never
     // zero-fabricated) and saw no SIGINT.
     assert!(
         doc["capture_window"].is_null(),

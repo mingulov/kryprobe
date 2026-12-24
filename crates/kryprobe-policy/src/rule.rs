@@ -49,10 +49,10 @@ pub enum Stage {
     /// Transform/selection observed (`phase == Selected` on agg rows).
     Selected,
     /// API invocation returned (`phase == Returned` on agg rows): the
-    /// call came back, with no claim about provider entry (F03).
+    /// call came back, with no claim about provider entry.
     Returned,
     /// Real execution proved (`phase == Completed` on agg rows): only
-    /// observations carrying completion evidence match (F03).
+    /// observations carrying completion evidence match.
     Executed,
 }
 

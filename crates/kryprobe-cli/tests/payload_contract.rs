@@ -181,7 +181,7 @@ fn payload_contract_producer_emits_pinned_shapes() {
         sorted(K::WINDOW_KEYS),
         "window block pins first/last"
     );
-    // Lifecycle rows (T06): grounded + unknown envelopes through the
+    // Lifecycle rows: grounded + unknown envelopes through the
     // production lifecycle `decode` seam emit exactly the pinned set.
     let lifecycle = kryprobe_privilege::kcrypto_lifecycle::backend::LifecycleBackend::new();
     for (terminal, status, duration) in [
@@ -228,7 +228,7 @@ fn payload_contract_producer_emits_pinned_shapes() {
         );
         assert_eq!(obs.backend_payload[K::STATUS], status);
     }
-    // Lifecycle AEAD rows (T10): an AEAD-meta record emits EXACTLY
+    // Lifecycle AEAD rows: an AEAD-meta record emits EXACTLY
     // the same pinned set — the v2 scalars ride the reducer as
     // opaque facts, and the report boundary (P6) versions any
     // public emission. No unpinned keys surface early.

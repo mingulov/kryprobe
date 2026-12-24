@@ -82,7 +82,7 @@
 //! ## 6. Early callback (callback before return)
 //!
 //! Legal (a fast worker may complete before the submitter's exit run
-//! records). The relation covers every submit from admission (§8), so
+//! records). The relation covers every submit from admission, so
 //! the early callback joins its token and its truth is RETAINED; the
 //! later `-EINPROGRESS` return joins (by invocation, as always) and
 //! the retained terminal emits. First terminal truth wins; a later

@@ -524,7 +524,7 @@ pub enum BtfError {
         reason: String,
     },
     /// Duplicate BTF definitions of one name with a chain linking a
-    /// DIFFERENT def than the bound entry def (T07-R3-09): offsets
+    /// DIFFERENT def than the bound entry def: offsets
     /// from one def cannot be mixed with a chase rooted in another.
     IncompatibleDefinitions {
         /// Duplicated type name.
@@ -537,7 +537,7 @@ pub enum BtfError {
         via: String,
     },
     /// Member/type search hit a traversal limit or a type cycle
-    /// (T07-R3-10): the search is INCOMPLETE — never a proven
+    ///: the search is INCOMPLETE — never a proven
     /// absence. Mapping this to `MissingMember`/`MissingType` would
     /// let an unreachable `refcnt` select always-final mode and
     /// retire retained releases unconditionally.
@@ -695,7 +695,7 @@ impl From<ResolveError> for BtfError {
 /// Explicit-offset reads for the aggregate kcrypto BPF (all u32 byte
 /// offsets): the K0 P2 identity chain plus `task_struct.flags`
 /// (kthread via [`PF_KTHREAD`]) plus the AEAD/ahash length reads
-/// (C2). Enter the BPF via the CONFIG map (G6 option (a)).
+///. Enter the BPF via the CONFIG map (G6 option (a)).
 ///
 /// D3: this is the AGGREGATE consumer's own set — the lifecycle's
 /// `sk_base` prerequisite it never used is gone (it lives in
@@ -3912,7 +3912,7 @@ mod tests {
         assert!(resolve_lifecycle_offsets_from(&bytes).is_err());
     }
 
-    /// Duplicate-`crypto_tfm` fixture (T07-R3-09): a divergent DECOY
+    /// Duplicate-`crypto_tfm` fixture: a divergent DECOY
     /// def (fully valid shape, `__crt_alg` @24) plus the REAL def (the
     /// `lifecycle_fixture` [7] layout: `__crt_alg` @32, refcnt @40).
     /// The `skcipher`/`async_request` chains ALWAYS link the REAL def
@@ -4010,7 +4010,7 @@ mod tests {
 
     #[test]
     fn synthetic_lifecycle_duplicate_tfm_divergent_chain_refuses() {
-        // T07-R3-09: entry lookups first-match the DECOY (`__crt_alg`
+        // Entry lookups first-match the DECOY (`__crt_alg`
         // @24) while the alloc/invoke chains root in the REAL def
         // (`__crt_alg` @32) — mixing the two would hand BPF a 24 the
         // real chase never proves. Refuse, naming the rival defs.
@@ -4138,7 +4138,7 @@ mod tests {
     }
 
     /// Lifecycle image whose `crypto_tfm` hides `refcnt` behind a
-    /// SELF-CYCLIC anonymous carrier (T07-R3-10): carrier C's only
+    /// SELF-CYCLIC anonymous carrier: carrier C's only
     /// member is anonymous of type C — the search never terminates
     /// with a proven answer.
     fn lifecycle_cyclic_refcnt_fixture() -> Vec<u8> {
@@ -4205,7 +4205,7 @@ mod tests {
 
     #[test]
     fn synthetic_lifecycle_refcnt_behind_nine_anon_refuses_incomplete() {
-        // T07-R3-10: `refcnt` 9 anonymous levels deep EXCEEDS the
+        // `refcnt` 9 anonymous levels deep EXCEEDS the
         // 8-level search — an incomplete traversal must HARD-error,
         // never soft-absent (soft absence would select always-final
         // mode and retire retained releases unconditionally).
@@ -4228,7 +4228,7 @@ mod tests {
 
     #[test]
     fn synthetic_lifecycle_refcnt_anon_cycle_refuses_incomplete() {
-        // T07-R3-10: a self-cyclic anonymous carrier never yields a
+        // A self-cyclic anonymous carrier never yields a
         // proven answer — incomplete, not absent.
         let bytes = lifecycle_cyclic_refcnt_fixture();
         assert!(matches!(
@@ -4692,7 +4692,7 @@ mod tests {
             (off.task_real_parent, off.task_tgid, off.task_comm),
             (0, 0, 0)
         );
-        // Each ctx-v1 lifetime member fails soft INDEPENDENTLY (F5):
+        // Each ctx-v1 lifetime member fails soft INDEPENDENTLY:
         // a missing `group_leader` zeroes only its own pair (BPF then
         // emits the unknown-lifetime bucket), never the parent
         // group or the start-time pair.

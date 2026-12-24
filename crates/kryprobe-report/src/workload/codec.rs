@@ -528,7 +528,7 @@ impl WorkloadReport {
                 "correlation": coverage_wire(self.coverage.correlation),
             },
         });
-        // P2C: v3 windows encode state-only (frozen bytes); v4
+        // V3 windows encode state-only (frozen bytes); v4
         // windows encode the full measured window plus the paired
         // readiness carry-over (both present or both absent).
         if let Some(window) = &self.window {

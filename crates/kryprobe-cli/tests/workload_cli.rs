@@ -881,7 +881,7 @@ fn report_pins_launch_budget_with_typed_diagnostics() {
         launches <= MAX_REPORT_CHUNKS,
         "launches within report budget: {launches} <= {MAX_REPORT_CHUNKS}"
     );
-    // Typed per-chunk diagnostics (F07) fold exactly: every chunk
+    // Typed per-chunk diagnostics fold exactly: every chunk
     // measured the canned counters, so the aggregate is the
     // three-fold checked sum.
     let chunk = HelperDiagnostics {

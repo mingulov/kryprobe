@@ -260,7 +260,7 @@ impl DrainThread {
                 reason: format!("max_entries {max_entries} is not a power of two"),
             });
         }
-        // CLOEXEC clone (T16 B11): a plain `dup` would clear the flag
+        // CLOEXEC clone: a plain `dup` would clear the flag
         // and leak this fd through any later exec (cf. `EPOLL_CLOEXEC`
         // below).
         let owned = map_fd

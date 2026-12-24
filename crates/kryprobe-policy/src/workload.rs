@@ -21,7 +21,7 @@ use kryprobe_core::workload::{
     AttributionEvidence, ContextIdentity, ScopeDecision, ScopePartition, WorkloadIdentity,
     WorkloadObservation, decide_workload_scope,
 };
-// Selectors are the shared core contract (F04): the pure
+// Selectors are the shared core contract: the pure
 // constructors, refusal, and classifier live in
 // `kryprobe_core::workload::scope` so scoped policy evaluation,
 // report assembly, and replay decode recompute partitions from one

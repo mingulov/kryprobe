@@ -107,7 +107,7 @@ pub const COMPLETION_COVERAGE: &str = "completion_coverage";
 /// Capture-profile value: single-edge fexit API-return sensor
 /// (T02; the only profile in v0.1).
 pub const CAPTURE_API_RETURNS: &str = "api-returns";
-/// Capture-profile value: fentry+fexit edge-pairing sensor (T06).
+/// Capture-profile value: fentry+fexit edge-pairing sensor.
 pub const CAPTURE_REQUEST_LIFECYCLE: &str = "request-lifecycle";
 /// Count-unit value: one API-invocation return, not one delivered
 /// kernel operation and not one completed request.

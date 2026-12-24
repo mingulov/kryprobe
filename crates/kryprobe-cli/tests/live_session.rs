@@ -2125,7 +2125,7 @@ fn live_success_path_scripted_sensor_three_ticks() {
     // 3 ticks × (2 distinct agg + totals + ident + who), latest-per-key:
     // 2 agg + totals + who + 3 idents = 7 observations; decode serves
     // agg/totals/ident every tick (12 calls).
-    // H-T3(1): guard BEFORE construction — the fake backend parses its
+    // Guard BEFORE construction — the fake backend parses its
     // table once at construction, and that parse must not land in a
     // concurrent test's count window.
     let _suite = suite_guard();
@@ -2851,7 +2851,7 @@ fn live_observations_bounded_by_row_keys_not_ticks() {
     // H2/H-T3(2): 5 identical ticks accumulate latest-per-key (2 agg +
     // totals + who = 4) plus every disjoint ident (5) — 9 total, not
     // 5x5=25. Memory is O(keys + idents), never O(ticks x rows).
-    // H-T3(1): guard before construction (see the 3-tick test).
+    // Guard before construction (see the 3-tick test).
     let _suite = suite_guard();
     let mut controller = attached_controller();
     let tick = |wall: u64| kryprobe_privilege::kcrypto_snapshot::SnapshotRows {
@@ -2948,7 +2948,7 @@ fn live_corrupt_snapshot_row_fails_closed() {
     // H3: the in-loop single parse is also the corruption gate — a
     // garbage row fails the tick typed (`Internal`), never panics and
     // never decodes half a row.
-    // H-T3(1): guard before construction (see the 3-tick test).
+    // Guard before construction (see the 3-tick test).
     let _suite = suite_guard();
     let mut controller = attached_controller();
     let mut bad = vec![0u8; 382];
@@ -3885,7 +3885,7 @@ fn live_lifecycle_unconfigured_sensor_refuses_typed() {
     );
 }
 
-/// Scripted drain outcomes for sustained-drain tests (T07-R3-05):
+/// Scripted drain outcomes for sustained-drain tests:
 /// `drain_tick` serves one scripted `(records, busy)` outcome per
 /// call, `take_completed` serves one scripted batch per take; past
 /// either script, drains go quiet and takes go empty. Sets the
@@ -4040,7 +4040,7 @@ impl kryprobe_cli::live::LifecycleSessionSensor for BurstLifecycleSensor<'_> {
 #[test]
 fn live_lifecycle_tick_drains_to_quiet() {
     let _suite = suite_guard();
-    // T07-R3-05: one tick sustains three drain rounds (busy, busy,
+    // One tick sustains three drain rounds (busy, busy,
     // quiet) — the burst collapses into a SINGLE window (one
     // progress call with the summed rows/records), not three
     // sleep-separated ticks that let the ring drop mid-burst.
@@ -4112,7 +4112,7 @@ fn live_lifecycle_tick_drains_to_quiet() {
 #[test]
 fn live_lifecycle_drain_round_cap_bounds_flood() {
     let _suite = suite_guard();
-    // T07-R3-05: an endless busy producer cannot starve the window
+    // An endless busy producer cannot starve the window
     // — the per-tick round cap bounds the sustained loop (the
     // first window drains exactly 8 rounds), the window still
     // elapses (progress flows), and the stop flag ends the session

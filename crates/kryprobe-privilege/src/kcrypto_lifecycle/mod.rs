@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Gated lifecycle capture: named profiles + raw-edge decode (T06).
+//! Gated lifecycle capture: named profiles + raw-edge decode.
 //!
 //! Sensor owner: [`load_lifecycle_configured`] resolves the manifest's
 //! BTF ids, loads the lifecycle object, and attaches every required
@@ -41,7 +41,7 @@ use crate::mapops::{MapOpsError, map_lookup_bytes, map_update_bytes};
 /// per required edge. Dropping detaches (RAII links) and releases the
 /// maps/programs.
 ///
-/// No `try_clone` by design (T06): the sensor has exactly one owner
+/// No `try_clone` by design: the sensor has exactly one owner
 /// (this struct, single-threaded drain). The live-tick handle
 /// duplication (H1(b) pattern) arrives with the T08 backend wiring,
 /// which restores cloning alongside its first real user.

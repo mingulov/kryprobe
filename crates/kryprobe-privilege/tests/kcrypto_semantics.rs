@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! T02: kcrypto return/delivery evidence semantics (api-returns profile).
+//! Kcrypto return/delivery evidence semantics (api-returns profile).
 //!
 //! S03/S04 regression fixtures: a selected driver without driver-body
 //! execution proof, no complete-delivery claim from internal
@@ -87,7 +87,7 @@ fn s03_error_row_carries_driver_without_execution_proof() {
         obs.native_code.is_none(),
         "no exact native errno is carried"
     );
-    // api-returns validity states (T02):
+    // api-returns validity states:
     assert_eq!(payload["capture_profile"], "api-returns");
     assert_eq!(payload["count_unit"], "api_invocation_return");
     assert_eq!(payload["completion_coverage"], "unobserved");

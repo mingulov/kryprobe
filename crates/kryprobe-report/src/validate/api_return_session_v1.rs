@@ -283,7 +283,7 @@ pub struct ReadinessReceipt {
     /// null, so without the decision tally a live verdict would be
     /// a bare assertion no terminal counter can reconstruct).
     pub driven_agg_calls: u64,
-    /// Summed counted-set who calls at the decision (F10).
+    /// Summed counted-set who calls at the decision.
     pub driven_who_calls: u64,
     /// KTOT-vs-sum gap at the decision (F10; `None` when the
     /// non-atomic walks skewed and no gap value exists).

@@ -278,7 +278,7 @@ const KFUNC_COOKIE_SENTINEL: usize = 0x5F4B_0002;
 /// scalars (validity-gated by `mflags`), `assoclen` / `authsize`
 /// the AEAD entry-side scalars (AEAD submits only),
 /// `fam`/`dir` the wire-pinned family/direction, and `drv`
-/// the runtime-selected driver behind the submit's transform (F05).
+/// the runtime-selected driver behind the submit's transform.
 /// Submit edges only: returns carry `tfm` 0 + zero metadata + empty
 /// `drv` (R2 extended: the exit run never chases — the request may be
 /// freed already).
@@ -1746,7 +1746,7 @@ fn destroy_run(ctx: &FEntryContext) -> i32 {
     }
     let mem: u64 = ctx.arg(0);
     let tfm: u64 = ctx.arg(1);
-    // T07-03: the wire key is arg1 — the canonical `crypto_tfm` base
+    // The wire key is arg1 — the canonical `crypto_tfm` base
     // for EVERY family (destroy's contract, not the skcipher-only
     // frontend offset — a shash destroy can no longer misjoin
     // through a wrong word). A null/ERR `mem` kernel-returns-early,

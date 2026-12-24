@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! S05: staged release package binds one binary to exactly the BPF
-//! objects it allows (T03). Correct object accepted; missing,
+//! objects it allows. Correct object accepted; missing,
 //! modified, and wrong-family objects refused before load; empty
 //! required pins fail the build. Owned temp dirs only — no global
 //! install, no capabilities.

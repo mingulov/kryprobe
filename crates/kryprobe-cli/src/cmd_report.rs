@@ -946,7 +946,7 @@ fn render_report_json_with_privacy(
             buf.extend_from_slice(b"\"");
         }
     }
-    // T07-R2-09: the ledger's enrichment verdict rides the JSON
+    // The ledger's enrichment verdict rides the JSON
     // report — available/unavailable/not-attempted, never dropped.
     buf.extend_from_slice(b",\"enrichment\":");
     match &outcome.enrichment {
@@ -970,7 +970,7 @@ fn render_report_json_with_privacy(
     buf.extend_from_slice(b"\",\"missing\":");
     serde_json::to_writer(&mut buf, &missing)
         .map_err(|err| format!("defect: verdict dims do not serialize: {err}"))?;
-    // P2D: SIGINT is a verdict word (a clean partial and an
+    // SIGINT is a verdict word (a clean partial and an
     // interrupted window both read `partial` + exit 3 — the
     // `interrupted` word plus `capture_window.stop_reason` tell
     // them apart).
@@ -1012,11 +1012,11 @@ fn render_report_json_with_privacy(
             buf.extend_from_slice(b"}");
         }
     }
-    // P2D: `--exclude-selftest` totals ride the doc they filter
+    // `--exclude-selftest` totals ride the doc they filter
     // (absent without the flag): excluded rows/calls plus the
     // `raw = visible + excluded` identity over the keyed who
     // population, so a filtered render stays auditable.
-    // P2W: gated renders bind the doc to its raw session/v1 (the
+    // Gated renders bind the doc to its raw session/v1 (the
     // `--session-out` bytes share the session id) and label the
     // observations all-session (terminal cumulatives — pre-live
     // included; measured claims live in the v1 measured rows, never
@@ -1374,7 +1374,7 @@ pub(crate) fn finish_report_live_with_privacy(
     if let Some(opts) = workload {
         return finish_report_workload(&outcome, opts, format, out, stdout, stderr);
     }
-    // P2D: `--exclude-selftest` cuts first (provenance is
+    // `--exclude-selftest` cuts first (provenance is
     // capture truth; the submitter view below filters the visible
     // remainder, so its tallies stay coherent with the render).
     // Without the flag the totals stay `None` and every surface
@@ -1507,10 +1507,10 @@ fn write_live_report(
                 outcome.lifecycle_totals.is_some(),
                 &extra_trailer,
             );
-            // T07-R2-09: the enrichment verdict trailers the human
+            // The enrichment verdict trailers the human
             // report (same line as `watch` — one shared renderer).
             text.push_str(&crate::live::render_enrichment_line(&outcome.enrichment));
-            // P2D: every live human render carries the full WINDOW
+            // Every live human render carries the full WINDOW
             // line (stdout and saved bytes alike — the v0.4.0 B3
             // saved-only suffix is gone from this path, which
             // resolves the tier-1 finding-5 P2D obligation: the
@@ -1518,7 +1518,7 @@ fn write_live_report(
             // v3 live-workload save — so a gated live save can never
             // carry both lines).
             text.push_str(&render_window_line(&live_window_of(outcome)));
-            // P2W: gated renders name their scope and session (the
+            // Gated renders name their scope and session (the
             // verdict/exit join above already drove validation): the
             // aggregates are all-session terminal cumulatives —
             // pre-live canary traffic included, measured claims
@@ -1560,7 +1560,7 @@ fn write_live_report(
             return 1;
         }
         ReportFormat::Jsonl => {
-            // T11/P6: lifecycle outcomes export the versioned
+            // Lifecycle outcomes export the versioned
             // session envelope (validated observations + coverage
             // + receipt); aggregate outcomes keep the frozen
             // event-v0 stream, byte-untouched.
@@ -1954,7 +1954,7 @@ pub fn run_report_live(
         let _ = writeln!(stderr, "report: {detail}");
         return 1;
     }
-    // P2W: the session destination preflights exactly like --out
+    // The session destination preflights exactly like --out
     // (exit 1, before any capture — a write that is certain to
     // fail refuses before burning a capture).
     if let Some(path) = session_out
@@ -1963,7 +1963,7 @@ pub fn run_report_live(
         let _ = writeln!(stderr, "report: {detail}");
         return 1;
     }
-    // T11/P6: the versioned-envelope ADR decided — lifecycle
+    // The versioned-envelope ADR decided — lifecycle
     // outcomes export the session envelope (validated observations
     // + coverage + receipt), so jsonl + request-lifecycle runs the
     // capture instead of refusing. The frozen event-v0 envelope
@@ -1995,7 +1995,7 @@ pub fn run_report_live(
         profile: profile.as_str().to_owned(),
         requested_duration_secs: Some(report_window_secs(duration)),
     };
-    // P2W: the gated entry point runs the counted canary before
+    // The gated entry point runs the counted canary before
     // measuring (no ungated fallback — a requested gate that
     // cannot run refuses typed); ordinary capture keeps the
     // ungated entry point byte-identically.
@@ -2398,7 +2398,7 @@ mod tests {
             ]
         );
         assert!(text.starts_with("{\"observations\":"), "brief key order");
-        // P2D: the capture window closes the doc (mirrors the v4
+        // The capture window closes the doc (mirrors the v4
         // window fields; the hand-fed fixture renders null, and no
         // `excluded_selftest` rides without the flag).
         assert!(
@@ -2414,7 +2414,7 @@ mod tests {
             text.contains(",\"fence\":null,\"fips\":null,\"enrichment\":"),
             "fence key placement: {text}"
         );
-        // T07-R2-09: enrichment rides between integrity and
+        // Enrichment rides between integrity and
         // verdict; the aggregate fixture never snapshots (null).
         assert!(
             text.contains(",\"enrichment\":null,\"verdict\":"),
@@ -2435,7 +2435,7 @@ mod tests {
 
     #[test]
     fn json_and_human_carry_enrichment_verdict() {
-        // T07-R2-09: every enrichment arm reaches BOTH user
+        // Every enrichment arm reaches BOTH user
         // surfaces — the JSON key and the human trailer line — so
         // an unreadable `/proc/crypto` never looks like available
         // enrichment.
@@ -2812,13 +2812,13 @@ mod tests {
         assert_eq!(code, 0);
         let human = String::from_utf8(stdout).expect("utf-8");
         assert!(human.contains("COMPLETE\n"), "human trailer kept");
-        // T07-R2-09: the enrichment verdict trailers the tables
+        // The enrichment verdict trailers the tables
         // (aggregate fixture: honestly not attempted).
         assert!(
             human.contains("enrichment: not attempted (profile snapshots no registry)\n"),
             "enrichment trailer: {human}"
         );
-        // P2D: the WINDOW line closes the live human render (the
+        // The WINDOW line closes the live human render (the
         // hand-fed fixture carries no capture facts — unknown, never
         // zeros).
         assert!(
@@ -2940,7 +2940,7 @@ mod tests {
         human_text.push_str(&crate::live::render_enrichment_line(
             &json_fixture().enrichment,
         ));
-        // P2D: the live human render closes with the WINDOW line.
+        // The live human render closes with the WINDOW line.
         human_text.push_str(&render_window_line(&live_window_of(&json_fixture())));
         assert_eq!(
             std::fs::read(&human).expect("read human out file"),
@@ -3740,7 +3740,7 @@ mod tests {
             text.contains("window: interrupted (partial window)"),
             "replay marks the stored cut window:\n{text}"
         );
-        // P2D: the v3 line stays byte-identical and state-only — no
+        // The v3 line stays byte-identical and state-only — no
         // full WINDOW line, no durations, no stop reason ever.
         assert!(
             text.ends_with("window: interrupted (partial window)\n"),
@@ -4147,7 +4147,7 @@ mod tests {
         assert!(stdout.is_empty());
     }
 
-    /// P2C: a stored v4 replay carries the renderer's WINDOW line —
+    /// A stored v4 replay carries the renderer's WINDOW line —
     /// and never the v3 state-only suffix alongside it.
     #[test]
     fn report_file_v4_replay_carries_window_line_only() {
@@ -4319,7 +4319,7 @@ mod tests {
         outcome
     }
 
-    /// P2D: clean partial completion and SIGINT both exit 3 but stay
+    /// Clean partial completion and SIGINT both exit 3 but stay
     /// distinguishable in live JSON (`interrupted` + `stop_reason`).
     #[test]
     fn live_json_distinguishes_clean_partial_vs_sigint() {
@@ -4375,7 +4375,7 @@ mod tests {
         assert_eq!(code, 3);
     }
 
-    /// P2D: the live `capture_window` mirrors the v4 window fields —
+    /// The live `capture_window` mirrors the v4 window fields —
     /// u64-as-string durations like the v4 codec, nullable stop.
     #[test]
     fn live_json_capture_window_values() {
@@ -4538,7 +4538,7 @@ mod tests {
         }
     }
 
-    /// P2D: `--exclude-selftest` end to end through the live finish —
+    /// `--exclude-selftest` end to end through the live finish —
     /// the canary key hides on both surfaces, the same-algorithm user
     /// workload stays visible, and the rendered totals satisfy
     /// `raw = visible + excluded`.
@@ -4642,7 +4642,7 @@ mod tests {
         }
     }
 
-    /// P2W: without a gated session the flag refuses loudly (no
+    /// Without a gated session the flag refuses loudly (no
     /// silent zero-row filtering) — an in-process caller handing an
     /// ungated outcome exits 1 with the gate named and renders
     /// nothing, on both surfaces.
@@ -4687,7 +4687,7 @@ mod tests {
         assert_eq!(workload_exit_code(&finished.report, false), 3);
     }
 
-    /// P2W: a refused session/v1 from the real producer — every row
+    /// A refused session/v1 from the real producer — every row
     /// retained `pre_live`, readiness carrying the R-vocabulary
     /// reason with no `live_since`, terminal failed. The refusal
     /// finish persists exactly these bytes.
@@ -4742,7 +4742,7 @@ mod tests {
         .expect("refused v1 assembles")
     }
 
-    /// P2W: a decided-refusal gate receipt (R-vocabulary reason, no
+    /// A decided-refusal gate receipt (R-vocabulary reason, no
     /// `live_since`) — the error-side input to the refusal finish.
     fn refused_receipt(reason: &str) -> crate::live::canary::CanaryReceipt {
         crate::live::canary::CanaryReceipt {
@@ -4797,7 +4797,7 @@ mod tests {
         assert!(errors.contains("as root"), "{errors}");
     }
 
-    /// P2W: a decided refusal through the gated finish — typed
+    /// A decided refusal through the gated finish — typed
     /// reason to stderr, exit 4, empty stdout (no normal report, no
     /// `live_since` on either stream), and the retained refusal
     /// evidence persisted to `--session-out` (all rows pre_live,
@@ -4854,7 +4854,7 @@ mod tests {
         assert_eq!(replay.terminal.state, ApiTerminalState::Failed);
     }
 
-    /// P2W: retention or cleanup failure on the refusal path
+    /// Retention or cleanup failure on the refusal path
     /// surfaces on stderr while exit 4 is preserved — a missing
     /// retention sample, a secondary cleanup error, and an
     /// unwritable session destination all keep the decided exit.
@@ -4954,7 +4954,7 @@ mod tests {
         );
     }
 
-    /// P2W: the raw session persists BEFORE filtering — with
+    /// The raw session persists BEFORE filtering — with
     /// `--exclude-selftest` the `--session-out` bytes still carry
     /// every raw row (the canary's pre-live key included) while the
     /// rendered JSON hides the proven rows and reports the totals.
@@ -5008,7 +5008,7 @@ mod tests {
         assert_eq!(doc["excluded_selftest"]["excluded_calls"], 32);
     }
 
-    /// P2W: gated renders name their scope and session — human
+    /// Gated renders name their scope and session — human
     /// carries the all-session scope line plus the readiness line
     /// (live_since + session id), JSON carries the readiness
     /// object; ungated renders carry none of these (frozen bytes).
@@ -5078,7 +5078,7 @@ mod tests {
         );
     }
 
-    /// P2W: a successful gated capture that cannot land its session
+    /// A successful gated capture that cannot land its session
     /// evidence exits 1 (the `--out` precedent) and renders
     /// nothing; a gate stopped before any decision persists
     /// nothing, says so, and renders the outcome as-is.
@@ -5137,7 +5137,7 @@ mod tests {
         );
     }
 
-    /// P2W: terminal failure AFTER readiness through the gated
+    /// Terminal failure AFTER readiness through the gated
     /// finish — a failed v1 with the live declaration intact
     /// (readiness passed, teardown failed): exit 3 with window
     /// evidence on both renders, `live_since` present (a failure
@@ -5970,7 +5970,7 @@ mod tests {
         }
     }
 
-    /// P2W: R4 (gate-time SIGINT) through the gated finish — an
+    /// R4 (gate-time SIGINT) through the gated finish — an
     /// interrupted v1 with NO live declaration: exit 3 with the
     /// R4 stop on both renders and `live_since` null (never
     /// declared). The lane leg pins the stimulus; this pins the

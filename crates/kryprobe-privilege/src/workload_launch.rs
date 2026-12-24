@@ -392,7 +392,7 @@ fn open_verified(path: &Path) -> std::io::Result<(std::fs::File, HelperIdentity)
             "helper is not a regular file",
         ));
     }
-    // Trusted-image rule (C2 A1): the owner is root (the installed
+    // Trusted-image rule: the owner is root (the installed
     // layout) or the caller's own euid (the dev layout: a
     // cargo-built helper next to the CLI), and NOBODY ELSE can write
     // it (no group/other write bits). A foreign-owned or
@@ -408,7 +408,7 @@ fn open_verified(path: &Path) -> std::io::Result<(std::fs::File, HelperIdentity)
             "helper image is not a trusted image",
         ));
     }
-    // Content pin (C2 A1): the sha256 of the SAME open file
+    // Content pin: the sha256 of the SAME open file
     // description that execs. Stat fields cannot see an equal-length
     // in-place rewrite; the digest can. Bounded (a hostile path must
     // not balloon the read); over-cap refuses like any untrusted

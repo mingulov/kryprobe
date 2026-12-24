@@ -37,7 +37,7 @@ pub enum ReportError {
         detail: String,
     },
     /// Live export saw an observation without a supported capture
-    /// profile: no honest boundary mapping exists (F01).
+    /// profile: no honest boundary mapping exists.
     UnsupportedCaptureProfile {
         /// Profile value found, or `"<missing>"`.
         profile: String,
@@ -783,7 +783,7 @@ mod tests {
 
     #[test]
     fn atomic_writer_skips_dest_equal_candidate() {
-        // A7: a candidate equal to the destination basename is
+        // A candidate equal to the destination basename is
         // skipped without an open attempt — otherwise an absent
         // destination would expose in-progress bytes AT the
         // destination. The skip consumes no retry budget: exactly a
@@ -817,7 +817,7 @@ mod tests {
 
     #[test]
     fn atomic_writer_failed_open_unlinks_nothing() {
-        // A7: cleanup arms only after `create_new` succeeds — a
+        // Cleanup arms only after `create_new` succeeds — a
         // colliding pre-existing entry survives (bounded retry moves
         // on) instead of being unlinked by the error path.
         let _guard = COUNTER_TEST_LOCK.lock().unwrap();

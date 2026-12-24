@@ -203,7 +203,7 @@ fn overlong_value_truncates_and_flags_entry() {
 
 #[test]
 fn overlong_name_truncates_and_flags_entry() {
-    // T07-08/R9: a 2000-char block key caps at the same 1024-char
+    // A 2000-char block key caps at the same 1024-char
     // field bound — the block stays (inventory, not proof) with
     // `truncated` set, never silently complete.
     let long = "n".repeat(2000);

@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn kattrloss_read_refuses_on_unreadable_map() {
-        // F02: a missing/unreadable `KATTRLOSS` map refuses measurement
+        // A missing/unreadable `KATTRLOSS` map refuses measurement
         // (never healthy-zero): bad-fd lookups fail before any byte is
         // read, and the error surfaces typed (topology first when the
         // host topology itself is unreadable).

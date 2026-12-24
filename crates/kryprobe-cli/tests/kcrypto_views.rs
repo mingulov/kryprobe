@@ -68,7 +68,7 @@ fn admitted_request() -> RequestContext {
 }
 
 // ---------------------------------------------------------------------------
-// C01: PID reuse is a new task lifetime.
+// PID reuse is a new task lifetime.
 // ---------------------------------------------------------------------------
 
 #[test]

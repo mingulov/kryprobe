@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! kcrypto lifecycle wire layouts (T06): userspace mirrors of the
+//! kcrypto lifecycle wire layouts: userspace mirrors of the
 //! BPF-side structs.
 //!
 //! Twin: `crates/bpf-kcrypto/src/bin/kcrypto_lifecycle.rs` (the BPF

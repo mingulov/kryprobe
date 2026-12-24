@@ -3,7 +3,7 @@
 //!
 //! - `canary_gate_afalg`: ambient immunity — a foreign-tgid AF_ALG noise
 //!   child hammers hash+skcipher across attach + window; the gate must still go
-//!   32/32 live with a clean terminal (F4).
+//!   32/32 live with a clean terminal.
 //! - `canary_gate_overcount`: B7 negative control — a second IN-PROCESS
 //!   issuer thread (same tgid, foreign to the canary site) fires digests
 //!   across attach + window; the gate must refuse R2 overcount (exit 4).
@@ -295,7 +295,7 @@ fn status_short(status: kryprobe_core::enums::CoverageStatus) -> &'static str {
     }
 }
 
-/// Terminal integrity cross-check (F4): the live legs assert the session
+/// Terminal integrity cross-check: the live legs assert the session
 /// terminal, not just the gate verdict — every verdict-relevant loss
 /// counter zero, the post-quiescent `ktot_gap` zero, a `Quiescent` fence
 /// receipt, and the measured-clean coverage shape. Prints every captured
@@ -591,7 +591,7 @@ fn canary_gate_overcount() {
                         cleanup_error, None,
                         "direct refusal carries no cleanup error"
                     );
-                    // P2B: the refusal retains its session/v1 (all
+                    // The refusal retains its session/v1 (all
                     // rows pre_live, terminal failed carrying R2).
                     let session = api_session.expect("R2 retains session/v1");
                     assert_eq!(session.readiness.failure_reason.as_deref(), Some(pristine));

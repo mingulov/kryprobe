@@ -418,7 +418,7 @@ fn twin_destroy_drift_refuses() {
 
 #[test]
 fn twin_reserved_pad_refuses() {
-    // T07-10: bytes 36–39 are the emitter-zeroed alignment pad — a
+    // Bytes 36–39 are the emitter-zeroed alignment pad — a
     // changed reserved word is wire drift on every half.
     let mut bad = alloc_entry(7, b"aes", 0, 0);
     bad[36] = 1;
@@ -481,7 +481,7 @@ fn first_seen_zero_link_counts_unlinked() {
     assert_eq!(tracker.admit_first_seen(0, "", false, false), None);
     assert_eq!(tracker.stats().unlinked_ops, 1);
     assert!(tracker.generations().is_empty());
-    // T07-R3-01: the zero-word op is an identity gap (a real
+    // The zero-word op is an identity gap (a real
     // operation with no admitted generation) — exactness voids.
     assert!(!tracker.reuse_exact(), "unlinked op voids exact reuse");
 }
@@ -590,7 +590,7 @@ fn destroy_unknown_base_counts() {
     assert_eq!(tracker.stats().unknown_releases, 1);
     assert_eq!(tracker.stats().colliding_releases, 0);
     assert!(tracker.generations().is_empty());
-    // T07-R3-02: the no-occupant case stays verdict-neutral
+    // The no-occupant case stays verdict-neutral
     // inventory (consistent with out-of-boundary digest traffic) —
     // exactness stands.
     assert!(tracker.reuse_exact(), "plain inventory keeps exactness");
@@ -962,7 +962,7 @@ fn config_after_retire_admits_fresh_never_merges() {
     assert_eq!(gens[1].id, 2, "fresh id, never merged");
     assert!(gens[1].first_seen);
     assert_eq!(gens[1].epoch, 1, "its own success bumps it");
-    // T07-02: the fresh lifetime's creation boundary was never
+    // The fresh lifetime's creation boundary was never
     // observed (config-admitted) — chaining is no longer exactly
     // provable, so exact reuse voids even though both ends here
     // are proved.
@@ -1052,7 +1052,7 @@ fn exactness_voids_at_admission_and_on_identity_refusals() {
 
 #[test]
 fn finish_dangling_destroy_marks_live_bound_ambiguous() {
-    // T07-06: a destroy entry whose return never arrives leaves
+    // A destroy entry whose return never arrives leaves
     // its end unknown — the still-live bound generation flags
     // ambiguous (stays live, end unproven) and exact reuse voids.
     let mut tracker = TransformTracker::new(16, 8, 8, true);
@@ -1102,7 +1102,7 @@ fn finish_dangling_destroy_after_proved_end_counts_only() {
 
 #[test]
 fn finish_dangling_alloc_and_config_count_without_taint() {
-    // T07-06: dangling alloc/config attempts finalize as unknown
+    // Dangling alloc/config attempts finalize as unknown
     // outcomes — counted, but no generation exists to taint (alloc)
     // and lifetime boundaries are unaffected (config excludes the
     // unknown change from the epoch).
@@ -2268,7 +2268,7 @@ fn transport_carries_marker(data: &[u8]) -> bool {
     })
 }
 
-/// Scan tapped raw transport for secret markers (T07-R3-04): index
+/// Scan tapped raw transport for secret markers: index
 /// of the first tripping record, or `None` when clean. Shared by
 /// the BPF privacy lane (pre-close tapped rounds + tapped close
 /// drain) and the close-tail negative control above.
@@ -2451,13 +2451,13 @@ fn lifecycle_canary_no_secret_bytes_in_views() {
         "marked aead setkey pairs: {:?}",
         post.edge_hits
     );
-    // T10: AEAD alloc is hooked (two binds: roundtrip + marker-tag).
+    // AEAD alloc is hooked (two binds: roundtrip + marker-tag).
     assert!(
         d(12) >= 2 && d(12) == d(13),
         "marked aead-alloc pairs: {:?}",
         post.edge_hits
     );
-    // T10: AEAD op lanes carry the roundtrip pair + the marker-tag
+    // AEAD op lanes carry the roundtrip pair + the marker-tag
     // pair (two encrypts, two decrypts, submit/return paired).
     assert!(
         d(18) >= 2 && d(18) == d(19),
@@ -2480,7 +2480,7 @@ fn lifecycle_canary_no_secret_bytes_in_views() {
         fresh.iter().any(|g| !g.first_seen && g.configs >= 1),
         "marked sk setkey joined its alloc-observed gen: {fresh:?}"
     );
-    // T10: AEAD gens are alloc-observed (authsize last — the
+    // AEAD gens are alloc-observed (authsize last — the
     // fixture keys then widths each transform).
     assert!(
         fresh.iter().any(|g| !g.first_seen
@@ -3199,7 +3199,7 @@ fn lifecycle_canary_extended_markers() {
     }
 }
 
-/// Host F05 proof (T07-04): a transform bound + keyed BEFORE the
+/// Host F05 proof: a transform bound + keyed BEFORE the
 /// sensor attaches is op-first-seen — its generation carries the
 /// runtime-selected driver (checked against the independent
 /// /proc/crypto winner oracle) with EMPTY creation provenance

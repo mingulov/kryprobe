@@ -1094,7 +1094,7 @@ fn snapshot_byte_exactness_against_fixture() {
     assert_eq!(tot.errors, sum.errors, "KTOT.errors == ΣKAGG");
     assert_eq!(tot.queued, sum.queued, "KTOT.queued == ΣKAGG");
     // Ring idents match first-seen identities: every IDENT joins a
-    // dumped row by hash with consistent head/lengths/window (C5).
+    // dumped row by hash with consistent head/lengths/window.
     let idents = decode_snapshot_idents(&snap);
     assert!(!idents.is_empty(), "snapshot must carry IDENTs");
     for ctl in idents.iter().filter(|c| c.kind == KCTL_IDENT) {

@@ -167,7 +167,7 @@ fn omission_id_roundtrip() {
 }
 
 // ---------------------------------------------------------------------------
-// C13: wire-leniency contract pin (`evidence::wire`, shared by every ns/count
+// Wire-leniency contract pin (`evidence::wire`, shared by every ns/count
 // field). Input parses any decimal `u64` spelling; output is always
 // canonical (the frozen schema pattern `^(0|[1-9][0-9]*)$`).
 // ---------------------------------------------------------------------------

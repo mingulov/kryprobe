@@ -466,9 +466,9 @@ pub struct TerminalReconcile {
     pub counted_who_calls: u64,
     /// Drain-stop queue drops (F3: read only at drain stop).
     pub queue_drops: u64,
-    /// Drain-stop backlog bytes (F3).
+    /// Drain-stop backlog bytes.
     pub backlog_bytes: u64,
-    /// Drain-stop busy flag (F3).
+    /// Drain-stop busy flag.
     pub busy: bool,
     /// The terminal fence never proved quiescence.
     pub fence_pending: bool,
@@ -690,7 +690,7 @@ pub struct LiveOutcome {
     /// the phased rows plus readiness and terminal receipts;
     /// decided refusals carry theirs on the error instead).
     pub api_session: Option<ApiReturnSession>,
-    /// Live capture-window facts (P2D): `Some` on governed live
+    /// Live capture-window facts: `Some` on governed live
     /// captures (set at finalize — the aggregate orchestrator
     /// joins the session/v1 interval and terminal here, the
     /// lifecycle driver sets its own walls); `None` on hand-fed
@@ -1849,7 +1849,7 @@ fn lifecycle_coverage(
     // single backend with zero such events completes the declared
     // boundary. (Round-3 minor: omitting `unknown_invoc_returns` /
     // `submit_refused` let a lone tainted return claim Complete.)
-    // Transform join-health (T07-05/R3) joins the same count:
+    // Transform join-health joins the same count:
     // unjoined/dangling/misjoined transform attempts and
     // uncertain-identity releases are correlation events too.
     // (T07-R2-08: D4 bound refusals, tainted/unlinked edges, and
@@ -3028,7 +3028,7 @@ fn drive_session_inner(
 /// versioned output contract (open gate — see the P2 report).
 const LIFECYCLE_DRAIN_BUDGET: usize = 8192;
 
-/// Sustained-drain rounds per tick (T07-R3-05): a tick re-polls
+/// Sustained-drain rounds per tick: a tick re-polls
 /// while records flow (or the writer holds one open) instead of
 /// napping between single drains — a 1,000-lifetime burst emits
 /// past one ringful in a few ms, and one drain per second drops
@@ -3364,7 +3364,7 @@ fn drive_lifecycle_session_inner(
         },
     );
     hop(controller, SessionState::Finalized, "lifecycle finalize")?;
-    // T11/P6: session-attributable kernel loss is the post-session
+    // Session-attributable kernel loss is the post-session
     // absolute minus the pre-arm baseline (saturating — a backwards
     // counter reads zero here AND voids coverage through the miss
     // join; the envelope carries this session's loss, not the
@@ -3415,7 +3415,7 @@ fn drive_lifecycle_session_inner(
         integrity,
         terminal_state: controller.state(),
         interrupted,
-        // T07-R2-09: the ledger's enrichment verdict rides the
+        // The ledger's enrichment verdict rides the
         // outcome to the user report (available/unavailable —
         // never dropped between sensor and render).
         enrichment: Some(ledger.enrichment.clone()),
@@ -4185,7 +4185,7 @@ fn run_live_session_inner(
 ) -> Result<(LiveOutcome, Option<canary::CanaryReceipt>), LiveError> {
     // P2A readiness clock: execution t0 at session entry (the earliest point
     // the library owns — main-to-here is sub-ms; Phase 3 stamps true exec).
-    // M6 (P2A-fix2): the gate-off path performs ZERO clock reads — the
+    // M6: the gate-off path performs ZERO clock reads — the
     // spans below are consumed only with the canary receipt, which needs
     // `gated`, so every stamp (t0 included) is skipped ungated.
     let exec_t0_ns = if gated {
@@ -4669,7 +4669,7 @@ mod tests {
 
     #[test]
     fn enrichment_line_renders_all_three_arms() {
-        // T07-R2-09: the public report surfaces the enrichment
+        // The public report surfaces the enrichment
         // verdict — available (with the entry-aware truncation
         // flag), unavailable (with the reason, never silent), or
         // not attempted (never a fabricated inventory).
@@ -6255,7 +6255,7 @@ mod tests {
 
     #[test]
     fn t0705_transform_loss_flips_counts_and_correlation() {
-        // T07-05/R3: transform-lifetime loss reaches the public
+        // Transform-lifetime loss reaches the public
         // report — D4 exhaustion flips counts to Partial (never a
         // clean verdict over missing identities), uncertain
         // identity flips correlation, and truth-only transform

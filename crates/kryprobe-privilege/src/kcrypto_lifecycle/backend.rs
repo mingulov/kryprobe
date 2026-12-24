@@ -904,7 +904,7 @@ pub fn pairing_context_for_record(record: &RequestRecord) -> Option<ContextIdent
 /// overflows. A void identity verdict (M2 — the sensor's kernel
 /// objects stopped matching the pre-arm baseline, so the session's
 /// evidence is unattributed) lands one count in state inserts.
-/// Transform-lifetime loss (T07-05/R3) joins the same buckets:
+/// Transform-lifetime loss joins the same buckets:
 /// refused/unadmitted/twisted transform evidence (resubmits,
 /// taint, D4 table/live refusals, twin drift, unreadable links)
 /// → state inserts; dangling-at-close attempts → unmatched
@@ -1281,7 +1281,7 @@ mod tests {
 
     #[test]
     fn t0705_transform_loss_lands_in_integrity_buckets() {
-        // T07-05/R3: transform-lifetime loss joins the integrity
+        // Transform-lifetime loss joins the integrity
         // summary — D4 refusals refuse silently no more, and every
         // uncertain-identity event lands in unknown generations.
         // Normal transform accounting (proved retires, joined

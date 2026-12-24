@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Lifecycle sensor: one owner, one drain, one terminal ledger (T06).
+//! Lifecycle sensor: one owner, one drain, one terminal ledger.
 //!
 //! [`SensorCore`] is the pure ingest path (ring records → decode →
 //! reducer → completed records), unit-tested without privilege.
@@ -1055,7 +1055,7 @@ impl LifecycleSensor {
         }
         let miss_current =
             snapshot_prog_misses(&self.configured.loaded).map_err(LedgerError::Misses)?;
-        // T07-09: the bring-up snapshot outcome reaches the
+        // The bring-up snapshot outcome reaches the
         // terminal ledger via the shared projection (same arms the
         // sensor test pins — available inventory vs an explicit
         // unavailable reason).
@@ -1207,7 +1207,7 @@ impl LifecycleSensor {
         Ok(self.drain_quiet_impl(false)?.0)
     }
 
-    /// Close drain with the raw transport tapped (T07-R3-04): the
+    /// Close drain with the raw transport tapped: the
     /// same quieting walk as [`Self::drain_quiet`], PLUS the walked
     /// record bytes (pre-decode — including decoder-refused
     /// records). The privacy lane test scans these WITH the

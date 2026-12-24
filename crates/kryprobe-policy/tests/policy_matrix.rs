@@ -1231,7 +1231,7 @@ fn completed_row_proves_execution_positive() {
 
 #[test]
 fn unobserved_delivery_and_completion_are_inconclusive_never_clean() {
-    // T02: a deny no observation matches, over a reconciled
+    // A deny no observation matches, over a reconciled
     // api-returns session (counts internally clean, delivery and
     // completion unmeasured) — absence cannot be proven, so the
     // verdict is inconclusive naming those dims, never clean. (The
@@ -1651,7 +1651,7 @@ fn operation_deny_vs_lifecycle_row_is_inconclusive() {
 
 #[test]
 fn doc_example_parses_exact() {
-    // 3B-M2: the `docs/policy.md` worked example parses — the guide
+    // The `docs/policy.md` worked example parses — the guide
     // cannot drift from the engine.
     let doc = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/policy.md");
     let text = std::fs::read_to_string(&doc).expect("policy guide reads");

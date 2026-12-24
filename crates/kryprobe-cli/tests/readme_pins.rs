@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! README pins (3B-H2): the exit-code table is the `USAGE` family
+//! README pins: the exit-code table is the `USAGE` family
 //! verbatim — README edits and CLI edits cannot drift apart.
 
 /// The exit codes, mirrored from `args::USAGE`.

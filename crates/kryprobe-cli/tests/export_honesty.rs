@@ -131,7 +131,7 @@ fn observations_of(records: &[serde_json::Value]) -> Vec<&serde_json::Value> {
         .collect()
 }
 
-/// F01: an error-class API return exports as a return at the API
+/// An error-class API return exports as a return at the API
 /// boundary — never a completed kernel execution with a measured
 /// duration and an exact errno.
 #[test]
@@ -157,7 +157,7 @@ fn error_return_exports_no_completion_latency_or_exact_errno() {
     );
 }
 
-/// F01: ok and queued rows keep their class outcome and selected
+/// Ok and queued rows keep their class outcome and selected
 /// driver without completion or latency claims.
 #[test]
 fn ok_and_queued_rows_export_class_without_completion() {
@@ -178,7 +178,7 @@ fn ok_and_queued_rows_export_class_without_completion() {
     }
 }
 
-/// F01: a wide aggregate window and an error with no native errno
+/// A wide aggregate window and an error with no native errno
 /// still export no duration and no errno.
 #[test]
 fn wide_window_error_exports_no_duration_or_errno() {
@@ -194,7 +194,7 @@ fn wide_window_error_exports_no_duration_or_errno() {
     assert!(payload["native_result"].is_null());
 }
 
-/// F01: totals carriers export as markers — returned at the API
+/// Totals carriers export as markers — returned at the API
 /// boundary with no outcome, latency, or errno. (The frozen
 /// operation record has no counts/row fields, so per-class counts
 /// stay in decoder JSON and human tables; the export must not invent
@@ -214,7 +214,7 @@ fn totals_export_carrier_without_outcome_or_latency() {
     assert!(payload["native_result"].is_null());
 }
 
-/// F02: unknown delivery/completion export as gap records and the end
+/// Unknown delivery/completion export as gap records and the end
 /// record references exactly those records by id; the stream is
 /// valid event-v0.
 fn complete_coverage() -> CoverageSummary {
@@ -290,7 +290,7 @@ fn assert_stream_valid(text: &str) {
     assert!(findings.is_empty(), "export validates: {findings:?}");
 }
 
-/// F02: capture → JSONL → `report FILE` never strengthens coverage.
+/// Capture → JSONL → `report FILE` never strengthens coverage.
 #[test]
 fn replay_never_strengthens_coverage() {
     let obs = decode_agg(agg_spec(KRES_ERR, 5, 0, 5));
@@ -333,7 +333,7 @@ fn replay_never_strengthens_coverage() {
     }
 }
 
-/// F02: an interrupted window forces PARTIAL with a continuity gap
+/// An interrupted window forces PARTIAL with a continuity gap
 /// even when every measured dimension held.
 #[test]
 fn interrupted_window_exports_continuity_gap_and_partial() {

@@ -49,7 +49,7 @@ fn two_report_destinations_are_ambiguous() {
     expect_usage(&["report", "--system", "--out", "first", "--out", "second"]);
 }
 
-// P2W: the gated session destination shares the same exactly-once
+// The gated session destination shares the same exactly-once
 // guard (a repeated --session-out is ambiguous, a missing value is
 // a usage error), and only the gated pair takes it.
 #[test]

@@ -521,7 +521,7 @@ fn w7_fold_loss_lanes_sums_per_class_saturating() {
 
 #[test]
 fn ledger_carries_enrichment_status_both_arms() {
-    // T07-09: the terminal ledger distinguishes an available
+    // The terminal ledger distinguishes an available
     // registry snapshot from a failed one WITH its reason —
     // capture never refuses on enrichment, but the report never
     // stays silent about its absence either.

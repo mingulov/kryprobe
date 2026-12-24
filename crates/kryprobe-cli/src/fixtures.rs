@@ -596,7 +596,7 @@ mod tests {
 
     #[test]
     fn blank_cells_render_unknown() {
-        // Missing/empty names render `unknown` (C10), never blank, never
+        // Missing/empty names render `unknown`, never blank, never
         // fabricated.
         let mut obs = agg_obs(
             1, "skcipher", "encrypt", "ok", "", "aesni", "process", 3, 30, 3, 0, 0,

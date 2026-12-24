@@ -149,7 +149,7 @@ pub fn assemble(input: AssemblyInput) -> Result<WorkloadReport, WorkloadBuildErr
                             .all(|row| lifecycle_capable(row.native.family, row.native.op))
                 }
             };
-            // P2C: v4 requires the full window (state + measured
+            // V4 requires the full window (state + measured
             // actual; requested is config and may be absent on
             // unbounded captures) with stop⟺state coherence, plus
             // the readiness/pre-live pairing. The actual duration

@@ -963,7 +963,7 @@ fn v4_readiness_window_correlation_refuses_complete_contradictions() {
     );
 }
 
-/// P2C: readiness without its pre-live count (and vice versa)
+/// Readiness without its pre-live count (and vice versa)
 /// refuses at assembly — the pair is both or neither.
 #[test]
 fn v4_readiness_pair_refuses_half_present() {
@@ -986,7 +986,7 @@ fn v4_readiness_pair_refuses_half_present() {
 
 #[test]
 fn v4_surfaces_carry_no_canary_material() {
-    // Privacy canaries (brief): key/IV/plaintext/AAD/tag/digest/
+    // Privacy canaries: key/IV/plaintext/AAD/tag/digest/
     // signature/RNG markers must appear in NO touched surface —
     // encoded bytes, human render, or refusal diagnostics.
     let canaries = [

@@ -564,7 +564,7 @@ impl KAgg {
 /// Aggregate counters + latency histogram (120B): `KAGG` and `KTOT` value.
 ///
 /// Field order is the brief's verbatim `VAgg { calls, bytes, ok, errors,
-/// queued, first_ns, last_ns, lat }` (C8). Counters saturate (never
+/// queued, first_ns, last_ns, lat }`. Counters saturate (never
 /// wrap); `first_ns` stamps the first SEEN exit edge per CPU lane (a
 /// fresh lane MUST stamp, else the userspace min-fold poisons — osslscope
 /// `count.rs` borrow (c)) and `last_ns` the
@@ -609,7 +609,7 @@ impl VAgg {
 /// `key_hash` joins [`kcrypto_ident_hash`] over the `KAGG` row's `(fam, op,
 /// alg, drv)`; `val0` packs the attribution head (see [`kctl_pack_head`]) for
 /// filtering without a map join; `val1` packs the NUL-scanned name lengths (see
-/// [`kctl_pack_lens`]); `val2` carries the first-seen `now` (C5); `val3` is
+/// [`kctl_pack_lens`]); `val2` carries the first-seen `now`; `val3` is
 /// reserved zero. First-seen creates the `KAGG` row (full identity lives in the
 /// map); the ring carries the hash after. The ring is name-free by
 /// construction.

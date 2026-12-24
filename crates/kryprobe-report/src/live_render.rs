@@ -922,7 +922,7 @@ fn boundary_for(obs: &NativeObservation) -> Result<&'static str, ReportError> {
     }
 }
 
-/// Gap context for one weaker session dimension (F02): explicit
+/// Gap context for one weaker session dimension: explicit
 /// fixed-vocabulary mapping, documented here because the frozen gap
 /// vocabulary has no direct completion dimension and no
 /// counter-reconciliation reason:
@@ -1032,7 +1032,7 @@ pub fn render_live_jsonl(
             },
         )?;
     }
-    // F02: every weaker dimension becomes a gap record so replay can
+    // Every weaker dimension becomes a gap record so replay can
     // only weaken coverage, never strengthen it. Record ids are
     // deterministic (`record:1` start, then observations, then gaps),
     // so the end record references exactly the emitted gaps.

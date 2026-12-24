@@ -63,7 +63,7 @@ impl std::error::Error for ObjectLocateError {}
 /// When `elevated`, env and CWD tiers are refused (H-SEC-01): only the
 /// exe-bundled tier is returned, possibly nothing.
 ///
-/// Generalized over the object file name (T06): the kcrypto and
+/// Generalized over the object file name: the kcrypto and
 /// lifecycle locators share this try order and differ only in which
 /// object they name.
 #[must_use]
@@ -220,7 +220,7 @@ pub(crate) fn verify_runtime_object(name: &str, bytes: &[u8]) -> Result<(), Stri
 /// with the path so callers never re-open. Untrusted (pin mismatch) candidates
 /// are misses, not errors.
 ///
-/// Generalized over the object file name (T06): both sensors share
+/// Generalized over the object file name: both sensors share
 /// this walk and differ only in which object they name.
 pub(crate) fn locate_object_bytes_for(
     file_name: &str,
