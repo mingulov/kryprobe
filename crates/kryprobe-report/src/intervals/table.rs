@@ -53,6 +53,8 @@ pub(super) enum Column {
     OriginKind,
     /// Whether the calls were made inside other calls.
     Layer,
+    /// Whether the kernel made the calls in no program: `kernel` or `program`.
+    Caller,
 }
 
 impl Column {
@@ -70,6 +72,7 @@ impl Column {
             Self::Result | Self::Outcome => "RESULT",
             Self::Origin | Self::OriginKind => "ORIGIN",
             Self::Layer => "LAYER",
+            Self::Caller => "CALLER",
         }
     }
 }
@@ -124,6 +127,8 @@ pub(super) struct Totals {
     filtered_calls: u64,
     /// The most rows that there is room for on a screen.
     room: Option<usize>,
+    /// The most rows that are kept; more go into one row.
+    rows_max: Option<usize>,
 }
 
 /// What rows of the table differ in.
@@ -171,6 +176,23 @@ impl Totals {
         }
     }
 
+    /// Only calls that are not inside others, with these columns.
+    pub(super) fn outer(columns: &'static [Column], view: View) -> Self {
+        Self {
+            view,
+            columns,
+            ..Self::default()
+        }
+    }
+
+    /// The same, with at most `rows_max` rows and one for all others.
+    pub(super) fn of_series(columns: &'static [Column], rows_max: usize) -> Self {
+        Self {
+            rows_max: Some(rows_max),
+            ..Self::outer(columns, View::default())
+        }
+    }
+
     /// Mentions so many calls that are in no row.
     pub(super) fn leave_out(&mut self, calls: u64) {
         self.filtered_calls = self.filtered_calls.saturating_add(calls);
@@ -179,6 +201,14 @@ impl Totals {
     /// Cells and calls of each row.
     pub(super) fn cells_and_calls(&self) -> impl Iterator<Item = (&[String], u64)> {
         (self.rows.iter()).map(|(key, sum)| (&key.cells[..], sum.calls))
+    }
+
+    /// Cells, calls and bytes of each row. No bytes: they are not known.
+    pub(super) fn numbers(&self) -> impl Iterator<Item = (&[String], u64, Option<u64>)> {
+        self.rows.iter().map(|(key, sum)| {
+            let bytes = (!sum.unknown_bytes).then_some(sum.bytes);
+            (&key.cells[..], sum.calls, bytes)
+        })
     }
 
     pub(super) fn add(&mut self, rows: &[Calls]) {
@@ -195,10 +225,14 @@ impl Totals {
                 }
             }
             let process = (row.tgid, row.process_start_ns);
-            let key = Key {
+            let mut key = Key {
                 cells: cells(row, self.columns, self.view),
                 process: self.view.all.then_some(process),
             };
+            let full = self.rows_max.is_some_and(|max| self.rows.len() >= max);
+            if full && !self.rows.contains_key(&key) {
+                key.cells.fill("(other)".to_owned());
+            }
             let sum = self.rows.entry(key).or_default();
             sum.calls = sum.calls.saturating_add(row.calls);
             sum.unknown_bytes |= row.bytes.is_none();
@@ -296,6 +330,12 @@ fn cells(row: &Calls, columns: &[Column], view: View) -> Vec<String> {
         Column::Operation => row.operation.clone(),
         Column::Result => row.error.as_ref().unwrap_or(&row.result).clone(),
         Column::Outcome => row.result.clone(),
+        Column::Caller => if of_nobody || row.context != "process" {
+            "kernel"
+        } else {
+            "program"
+        }
+        .to_owned(),
         Column::Layer => if row.is_outer() { "outer" } else { "inner" }.to_owned(),
         Column::OriginKind => row.origin.clone().unwrap_or_else(|| "unknown".to_owned()),
         Column::Origin => {

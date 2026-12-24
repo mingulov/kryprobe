@@ -3,6 +3,7 @@
 //! counters again and again, and reports what changed (ADR-0017, ADR-0018).
 
 mod ledger;
+mod metrics_file;
 mod session;
 mod sink;
 #[cfg(test)]
@@ -22,9 +23,11 @@ use kryprobe_report::intervals::{
     Loss, LossReason, Missed, Rotated, Start, View, render_interval,
 };
 use ledger::{Change, Ledger};
+use metrics_file::MetricsFile;
 use sink::{Destination, Sink};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 const NANOS: u64 = 1_000_000_000;
 
@@ -93,6 +96,8 @@ struct Setup<'a> {
     read_every_ns: u64,
     /// An interval with so many callers ends early.
     rows_max: usize,
+    /// File with the totals so far.
+    metrics_file: Option<&'a Path>,
     /// Tells whether a process is gone; `None` when that cannot be known.
     process_gone: Option<&'a dyn Fn(u32) -> bool>,
 }
@@ -426,6 +431,12 @@ fn capture(
     if human.is_none() {
         output.begin(&time).map_err(LiveError::Internal)?;
     }
+    let mut metrics_file = match (setup.metrics_file, output.start(1, &time)) {
+        (Some(path), IntervalRecord::Start(start)) => {
+            Some(MetricsFile::begin(path, start).map_err(LiveError::Internal)?)
+        }
+        _ => None,
+    };
     clock.begun();
     let interval_ns = match setup.interval_seconds {
         Some(seconds) => seconds.saturating_mul(NANOS),
@@ -556,6 +567,9 @@ fn capture(
         incomplete += u64::from(!interval.complete);
         time = end_time;
         start_ns = interval.end_ns;
+        if let Some(file) = &mut metrics_file {
+            file.add(&interval, &rows, &library_rows);
+        }
         if let Some(mut view) = output.human {
             if view.screen.is_some() {
                 // The window can have another size now.
@@ -603,6 +617,9 @@ fn capture(
                         "the file could not be written until the end".to_owned(),
                     ));
                 }
+            }
+            if let Some(detail) = metrics_file.as_ref().and_then(MetricsFile::failed) {
+                return Err(LiveError::Internal(format!("not up to date: {detail}")));
             }
             return Ok(outcome);
         }

@@ -77,7 +77,7 @@ pub(super) struct Capture {
     skipped: Option<(u64, u64)>,
     /// Intervals of this part that damaged lines belong to.
     unreadable: Option<Unreadable>,
-    loss: BTreeMap<LossReason, Option<u64>>,
+    pub(super) loss: BTreeMap<LossReason, Option<u64>>,
     finish: Finish,
 }
 
@@ -112,15 +112,45 @@ impl IntervalSummary {
         Self::read_into(tables, reader, view, filter)
     }
 
+    /// Reads and checks a stream, and calls `each` for every finished interval
+    /// with its rows that pass `filter`. `true` when the stream is complete.
+    ///
+    /// # Errors
+    ///
+    /// Like `read`; `each` was called for the intervals before that line.
+    pub fn for_each(
+        reader: impl BufRead,
+        filter: Filter,
+        mut each: impl FnMut(&Start, &Interval, &[Calls], &[Calls]),
+    ) -> Result<bool, InvalidStream> {
+        let state = Reader {
+            each: Some(&mut each),
+            ..Reader::default()
+        };
+        let none = Totals::outer(&[], View::default());
+        let tables = (none.clone(), none);
+        let summary = Self::read_with(state, tables, reader, View::default(), filter)?;
+        Ok(summary.is_complete())
+    }
+
     /// Like `read`, with other tables: one for the crypto API, one for the
     /// library.
     pub(super) fn read_into(
+        tables: (Totals, Totals),
+        reader: impl BufRead,
+        view: View,
+        filter: Filter,
+    ) -> Result<Self, InvalidStream> {
+        Self::read_with(Reader::default(), tables, reader, view, filter)
+    }
+
+    fn read_with(
+        mut state: Reader<'_>,
         (totals, library): (Totals, Totals),
         mut reader: impl BufRead,
         view: View,
         filter: Filter,
     ) -> Result<Self, InvalidStream> {
-        let mut state = Reader::default();
         state.summary.totals = totals;
         state.summary.library = library;
         state.summary.view = view;
@@ -463,8 +493,11 @@ impl Capture {
     }
 }
 
+/// What gets each finished interval: its capture, its API rows, its library rows.
+type Each<'a> = &'a mut dyn FnMut(&Start, &Interval, &[Calls], &[Calls]);
+
 #[derive(Default)]
-struct Reader {
+struct Reader<'a> {
     summary: IntervalSummary,
     /// Rows of the interval that is not sealed yet.
     pending: Vec<Calls>,
@@ -475,9 +508,10 @@ struct Reader {
     damaged: bool,
     /// The last part of each capture.
     parts: HashMap<String, usize>,
+    each: Option<Each<'a>>,
 }
 
-impl Reader {
+impl Reader<'_> {
     fn push(&mut self, line: &[u8]) -> Result<(), String> {
         let record: IntervalRecord = match serde_json::from_slice(line) {
             Ok(record) => record,
@@ -714,6 +748,9 @@ impl Reader {
                 let count = loss.or_insert(Some(0));
                 *count = count.map(|sum| sum.saturating_add(unknown));
             }
+        }
+        if let (Some(each), Some(capture)) = (&mut self.each, self.summary.captures.last()) {
+            each(&capture.start, interval, &rows, &library_rows);
         }
         if self.summary.view.verbose {
             let drivers = rows.iter().filter_map(|row| row.driver.as_ref());

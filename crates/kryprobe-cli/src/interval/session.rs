@@ -357,6 +357,7 @@ fn observe(
         caller_rows_max: u64::from(capacity.ctx),
         read_every_ns: READ_EVERY_NS,
         rows_max: INTERVAL_ROWS_MAX,
+        metrics_file: request.metrics_file.as_deref(),
         process_gone: host::in_initial_pid_namespace()
             .then_some(&host::process_is_gone as &dyn Fn(u32) -> bool),
     };

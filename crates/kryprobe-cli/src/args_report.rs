@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Options of `report`, `watch`, `run` and `diff`: one set for all of them.
+//! Options of `report`, `watch`, `run`, `diff` and `export`: one set for all.
 
-use crate::args::{Args, ArgsError, CaptureArgs, Command, FilterArgs, ReportFormat, usage};
+use crate::args::{
+    Args, ArgsError, CaptureArgs, Command, ExportFormat, FilterArgs, ReportFormat, usage,
+};
 use crate::args_sub::{
     KERNEL_CRYPTO_SOURCE, MAX_DURATION_SECS, check_workload_filters, check_workload_profile,
     output_paths_dependent, parse_group_by, parse_profile, same_output_file,
@@ -39,6 +41,7 @@ struct Options {
     interval: Option<u64>,
     format: Option<Format>,
     out: Option<PathBuf>,
+    metrics_file: Option<PathBuf>,
     /// Name and value of `--filter-NAME`.
     filters: Vec<(&'static str, String)>,
     // Those of the older reports.
@@ -53,7 +56,8 @@ struct Options {
 
 /// Options with a value: other names for the same, and the first is the one
 /// in messages.
-const WITH_VALUE: [&[&str]; 10] = [
+const WITH_VALUE: [&[&str]; 11] = [
+    &["--metrics-file"],
     &["--duration"],
     &["--interval"],
     &["--format"],
@@ -77,7 +81,8 @@ const WITHOUT_VALUE: [&[&str]; 9] = [
     &["--require-ready"],
 ];
 /// Options that only make sense for a capture.
-const OF_CAPTURES: [&str; 14] = [
+const OF_CAPTURES: [&str; 15] = [
+    "--metrics-file",
     "--no-library",
     "--system",
     "--duration",
@@ -241,6 +246,12 @@ impl Options {
             }
             "--kcrypto-profile" => self.profile = parse_profile(value, command)?,
             "--group-by" => self.group_by = Some(parse_group_by(value, command)?),
+            "--metrics-file" if value.starts_with('-') => {
+                return Err(usage(format!(
+                    "{command}: {name} needs the name of a file, got '{value}'"
+                )));
+            }
+            "--metrics-file" => self.metrics_file = Some(PathBuf::from(value)),
             "--out" if value == "-" => {
                 return Err(usage(format!(
                     "{command}: without {name} the report goes to standard output"
@@ -330,6 +341,18 @@ impl Options {
                  saves them"
             )));
         }
+        if self.metrics_file.is_some() && self.interval.is_none() {
+            return Err(usage(format!(
+                "{command}: --metrics-file needs --interval: it is written after each one"
+            )));
+        }
+        if let (Some(metrics), Some(out)) = (&self.metrics_file, &self.out)
+            && same_output_file(metrics, out)
+        {
+            return Err(usage(format!(
+                "{command}: --metrics-file and --out must be different files"
+            )));
+        }
         Ok(CaptureArgs {
             command,
             interval: self.interval,
@@ -339,6 +362,7 @@ impl Options {
             out: self.out.clone(),
             filter: self.filter(command)?,
             library: !self.given.contains(&"--no-library"),
+            metrics_file: self.metrics_file.clone(),
         })
     }
 
@@ -449,7 +473,7 @@ pub(crate) fn parse_run(args: &[String]) -> Result<Args, ArgsError> {
     let options = Options::read("run", args)?;
     let why = "is not possible: the capture lasts as long as the command";
     options.refuse("run", &["--duration", "--interval"], why)?;
-    options.refuse("run", &["--system"], "is for `report`")?;
+    options.refuse("run", &["--system", "--metrics-file"], "is for `report`")?;
     let format = options.format("run")?;
     if let Some(older) = options.of_older_report(format) {
         return Err(usage(format!("run: {older} is for `report`")));
@@ -504,6 +528,50 @@ pub(crate) fn parse_diff(args: &[String]) -> Result<Args, ArgsError> {
         new: options.file(1),
         view: options.view,
         filter: options.filter("diff")?,
+    }))
+}
+
+/// Writes a file in another format.
+pub(crate) fn parse_export(args: &[String]) -> Result<Args, ArgsError> {
+    // The formats have other names than those of reports.
+    let mut format = None;
+    let mut rest = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let value = match word.strip_prefix("--format") {
+            Some("") => words.next().map(String::as_str),
+            Some(value) => value.strip_prefix('='),
+            None => {
+                rest.push(word.clone());
+                continue;
+            }
+        };
+        format = Some(match value {
+            Some("cyclonedx") => ExportFormat::CycloneDx,
+            Some("otlp") => ExportFormat::Otlp,
+            _ => return Err(usage("export: want --format cyclonedx or --format otlp")),
+        });
+    }
+    let options = Options::read("export", &rest)?;
+    options.refuse(
+        "export",
+        &OF_CAPTURES,
+        "is not possible: `export` reads a file",
+    )?;
+    let for_reports = ["--exclude-selftest", "--wide", "--all", "--verbose"];
+    options.refuse("export", &for_reports, "is for `report`")?;
+    let Some(format) = format else {
+        return Err(usage("export: want --format cyclonedx or --format otlp"));
+    };
+    if options.words.len() != 1 {
+        return Err(usage(
+            "export: want one file of `report --json`, or - for standard input",
+        ));
+    }
+    Ok(options.with(Command::Export {
+        file: options.file(0),
+        format,
+        filter: options.filter("export")?,
     }))
 }
 
@@ -682,6 +750,7 @@ mod tests {
             out: None,
             filter: Filter::default(),
             library: true,
+            metrics_file: None,
         }
     }
 

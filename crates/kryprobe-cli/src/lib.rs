@@ -15,6 +15,7 @@ pub mod cmd_caps;
 pub mod cmd_check;
 mod cmd_diff;
 pub mod cmd_doctor;
+mod cmd_export;
 pub mod cmd_inspect;
 pub mod cmd_report;
 mod cmd_run;
@@ -115,6 +116,11 @@ pub fn run(argv: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             view,
             filter,
         } => cmd_diff::run(&old, &new, view, &filter, stdout, stderr),
+        Command::Export {
+            file,
+            format,
+            filter,
+        } => cmd_export::run(&file, format, &filter, stdout, stderr),
         Command::RngReference { file } => rng_reference::run(&file, stdout, stderr),
         Command::ReportLive {
             duration,

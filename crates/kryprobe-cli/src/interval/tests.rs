@@ -31,8 +31,39 @@ fn setup(duration_seconds: Option<u64>) -> Setup<'static> {
         caller_rows_max: 16_384,
         read_every_ns: u64::MAX,
         rows_max: usize::MAX,
+        metrics_file: None,
         process_gone: None,
     }
+}
+
+/// The numbers of the file are totals, and stay correct over intervals.
+#[test]
+fn the_metrics_file_adds_up_the_intervals() {
+    let directory = kryprobe_testkit::TempDir::named("metrics").expect("temporary directory");
+    let path = directory.path().join("kryprobe.prom");
+    let now = Cell::new(0);
+    let readings = vec![
+        reading(&[]),
+        reading(&[caller(1, 5)]),
+        reading(&[caller(1, 7), caller(2, 4)]),
+    ];
+    let with_file = Setup {
+        metrics_file: Some(&path),
+        ..setup(Some(20))
+    };
+    let (outcome, _) = play(&with_file, &mut Script::new(&now, readings), None);
+    assert_eq!(outcome.expect("finished").intervals, 2);
+    let text = std::fs::read_to_string(&path).expect("written");
+    let calls: Vec<_> = (text.lines())
+        .filter(|line| line.starts_with("kryprobe_calls_total{"))
+        .collect();
+    let of = |service: &str, count: &str| {
+        let line = calls.iter().find(|line| line.contains(service));
+        assert!(line.expect(service).ends_with(count), "{text}");
+    };
+    of("service=\"job1.service\"", "} 7");
+    of("service=\"job2.service\"", "} 4");
+    assert!(text.contains("kryprobe_intervals_total 2\n"), "{text}");
 }
 
 fn summary(text: &str) -> Result<IntervalSummary, InvalidStream> {

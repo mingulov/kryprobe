@@ -17,6 +17,7 @@ record (needs root, or `kryprobe caps grant` once):
 read saved files:
   report FILE              show a file
   diff OLD NEW             what is new, gone or different
+  export --format F FILE   as a CBOM or as metrics of OpenTelemetry
 
 prepare:
   doctor                   whether KryProbe can work on this computer
@@ -47,6 +48,7 @@ pub fn of_command(command: &str) -> Option<&'static str> {
         "watch" => WATCH,
         "run" => RUN,
         "diff" => DIFF,
+        "export" => EXPORT,
         "library-counts" => LIBRARY_COUNTS,
         "doctor" => DOCTOR,
         "caps" | "token" => CAPS,
@@ -73,6 +75,8 @@ privileges.
   --json           JSON lines, the format to save (same as --format jsonl)
   -o, --out FILE   write to FILE. With --interval --json, records are added to
                    it, and a renamed file (log rotation) starts a new one
+  --metrics-file FILE  with --interval: the totals so far for Prometheus, as
+                   node_exporter reads them. Replaced after each interval
   --wide           more columns: program, user, service, driver
   --all            all rows, each process for itself, and calls inside calls
   --no-library     without the calls of the crypto library: starts faster
@@ -182,6 +186,26 @@ example:
 
 exit codes: 0, also with differences; 3 a file is not complete, so something
   can be missing; 2 wrong usage or damaged file; 1 internal error.
+";
+
+const EXPORT: &str = "\
+usage: kryprobe export --format cyclonedx|otlp [filters] FILE
+
+Writes a file of `kryprobe report --json` to standard output in the format of
+another program. `-` is standard input.
+
+  --format cyclonedx   which crypto was in use, and by which programs: a CBOM in
+                       CycloneDX 1.6
+  --format otlp        metrics of OpenTelemetry: a line of JSON for each interval,
+                       at once when it is finished
+  filters              see `kryprobe report --help`
+
+examples:
+  kryprobe export --format cyclonedx crypto.jsonl > cbom.json
+  kryprobe report --interval 60s --json | kryprobe export --format otlp - >> FILE
+
+exit codes: 0 complete; 3 something is missing in the file; 2 wrong usage or
+  damaged file; 1 internal error.
 ";
 
 const LIBRARY_COUNTS: &str = "\
@@ -322,6 +346,7 @@ mod tests {
             "watch",
             "run",
             "diff",
+            "export",
             "library-counts",
             "doctor",
             "caps",
