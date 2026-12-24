@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Deterministic local stage archive for the six-payload stage.
+"""Packs the stage into the archive that `install.sh` installs from.
 
-The qualified v0.5.0 artifact is this archive: `packaging/install.sh`
-and the dracut module files plus the complete manifest-v4 stage tree
-under `stage/`. Extraction
-followed by `install.sh --stage <top>/stage` is the qualified install
-path. This builder never goes through `packaging/release/release.py`;
-the untouched releaser keeps its exact four-payload asset set and
-refuses six payloads.
+It has `packaging/install.sh`, the files of the dracut module and the
+complete stage under `stage/`. Unpack it and run
+`install.sh --stage <top>/stage`.
 
 Determinism: sorted members, zero mtime/uid/gid, empty uname/gname,
 fixed modes, gzip header without a name and with mtime 0. The same
