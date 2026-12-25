@@ -193,6 +193,10 @@ requests: when each began and ended, with latency. It covers ciphers and AEAD, n
 processes. It needs Linux 7.0, because older kernels lack the kind of probe (`fsession`) that sees
 the begin and end of a call as one. On them it ends with exit code 4 and says so.
 
+Do not use it to count calls. It sends each event to the program and loses many when requests come fast: of 60,000
+requests in a row it showed 16,998. Up to 0.13.0 the table does not say so; newer versions have a line `MISSED`.
+The ordinary report counts in the kernel and does not have this limit.
+
 ## Older records
 
 Up to 0.11.0 this page also had the test records of 0.1.0 to 0.6.0:

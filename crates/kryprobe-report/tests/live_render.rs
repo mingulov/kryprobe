@@ -709,6 +709,30 @@ fn skipped_probe_runs_are_named_above_the_trailer() {
 }
 
 #[test]
+fn lost_events_of_requests_are_named_above_the_trailer() {
+    // `request-lifecycle` counts events, so a lost one is a call too few. The
+    // other profile counts in the kernel: its table stays right.
+    let mut coverage = healthy_coverage();
+    for (name, value) in [
+        ("ring_drops", 1000),
+        ("retained_dropped", 200),
+        ("agg_residual_unexplained", 34),
+        ("agg_accepted", 5000),
+    ] {
+        let name = name.to_owned();
+        let counter = kryprobe_core::evidence::DimensionCounter { name, value };
+        coverage.detailed_events.counters.push(counter);
+    }
+    let line = "MISSED: 1234 events of requests were lost; the counts are too low\n";
+    let text = render_watch_tables(&[], &coverage, None, true);
+    assert!(text.contains(line), "{text}");
+    let plain = render_watch_tables(&[], &healthy_coverage(), None, true);
+    assert_eq!(text.replace(line, ""), plain);
+    let text = render_watch_tables(&[], &coverage, None, false);
+    assert!(!text.contains("events of requests"), "{text}");
+}
+
+#[test]
 fn watch_tables_carry_exact_fence_line() {
     // D4.3: the terminal kernel-fence outcome renders as its own
     // evidence line after TOTAL; None (no kcrypto fence closed)
